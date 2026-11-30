@@ -23,12 +23,13 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 * **PVH `hvm_start_info` Parsing:** Validates the hypervisor boot magic (`0x336ec578`) and version, reads the injected kernel command line (`console=ttyS0 virtio_mmio.device=...`), and parses the physical RAM map while protecting PVH metadata from allocation.
 * **CPU Tables, Boot Stack Guard Page & Exception Handling:** Loads a kernel **GDT** (*Global Descriptor Table* — defines kernel code/data segments), **TSS** (*Task State Segment* — holds separate 20 KiB emergency IST stacks for double faults and page faults), and **IDT** (*Interrupt Descriptor Table* — routes CPU traps/faults). At early boot, [`kernel/src/memory.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/memory.rs) splits the 2 MiB identity huge page under the 512 KiB boot stack, unmaps a 4 KiB **guard page**, and reloads `CR3`, so any stack overflow traps cleanly onto the dedicated `#PF` IST stack with `[FAULT] STACK OVERFLOW` instead of corrupting memory.
 * **Serial Console & Deadlock-Free Panic Handler:** Interrupt-safe `print!` / `println!` over `COM1` (`0x3F8`) and a re-entrancy-guarded `#[panic_handler]` that disables interrupts, forces the serial lock open if needed, prints `[KERNEL PANIC]`, and halts cleanly (`hlt`).
-* **Physical Frame Allocator, Paging & 1 MiB Hybrid Slab+Fallback Heap:** `PvhFrameAllocator` allocates contiguous 4 KiB physical frames safely above low memory (< 1 MiB), `__kernel_end`, and PVH metadata; `OffsetPageTable` maps a 1 MiB heap at `0x4444_4444_0000` backed by `HybridAllocator` (fast fixed-size `16..=2048`-byte **slab** free-lists — pre-sliced object buckets for small allocations — paired with `linked_list_allocator::Heap` fallback and lock-free `allocator::stats()` telemetry).
+* **Physical Frame Allocator, Paging & 4 MiB Hybrid Slab+Fallback Heap:** `PvhFrameAllocator` allocates contiguous 4 KiB physical frames safely above low memory (< 1 MiB), `__kernel_end`, and PVH metadata; `OffsetPageTable` maps a 4 MiB heap at `0x4444_4444_0000` backed by `HybridAllocator` (fast fixed-size `16..=2048`-byte **slab** free-lists — pre-sliced object buckets for small allocations — paired with `linked_list_allocator::Heap` fallback and lock-free `allocator::stats()` telemetry).
 * **VirtIO-MMIO Discovery & Zero-Copy DMA (`VirtIONetRaw` & `virtio-blk`):** Parses `virtio_mmio.device=...` entries from the PVH command line, probes each MMIO device via `virtio-drivers`, and tracks **DMA** (*Direct Memory Access* — hardware reading/writing RAM directly without the CPU copying bytes) stats (`virtio::dma_stats()`). Network I/O runs over **`VirtIONetRaw`** backed by a 64-byte cache-line-aligned **`PacketPool`** (`32 RX + 32 TX` 2048-byte ring slots in 128 KiB of contiguous `< 4 GiB` identity-mapped RAM), so **every network packet uses zero-copy DMA (`dma_bounce_copies == 0`)** without temporary bounce buffers. `virtio-blk` checks the `EMBERFS1` header on sector `0` at boot using safe bounce buffering for heap buffers.
 * **Read-Only `initfs` (`EMBERFS1`) Block Filesystem:** At boot, [`kernel/src/initfs.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/initfs.rs) reads an immutable flat filesystem (`EMBERFS1` — 512-byte superblock, up to 16 64-byte directory entries, and sector-aligned payloads) from `virtio-blk` into RAM once so `GET /static/<filename>` serves assets with zero disk I/O per request.
+* **Embedded `#![no_std]` WebAssembly (`wasmi` 2.0) Workload Runner:** [`kernel/src/wasm.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/wasm.rs) validates and pre-compiles `/handler.wasm` from `initfs` once at boot (`wasmi` `2.0` with `prefer-btree-collections`, `validate`, and `portable-dispatch`), then runs each HTTP request inside a fresh `Store` with **fuel metering** (instruction budget cap to stop infinite loops cleanly) and a `ResourceLimiter` (capping guest memory at `128 KiB` / 2 pages).
 * **Zero-Copy `smoltcp` IPv4/ARP/ICMP Networking:** `ZeroCopyNetDriver` connects `VirtIONetRaw` + `PacketPool` straight into `smoltcp` (`10.0.2.15/24`, gateway `10.0.2.2`), pre-posts all 32 RX DMA slots, reclaims completed TX slots lock-free, tracks RX/TX packet & byte counters (`net::stats()`), and verifies 3/3 live ICMP echo replies with `dma_bounce_copies == 0`.
 * **Cooperative `async/await` Executor & Monotonic Timer:** Implements a custom zero-allocation-on-wake intrusive FIFO executor (`Task` nodes linked directly via `RawWakerVTable` and `NonNull<Task>`, with zero external async crates) paired with an `_rdtsc()` monotonic clock (`time::sleep_ms`, `time::poll_timers`, and `executor::yield_now`).
-* **Observable Async HTTP/1.1 Server (Keep-Alive, Static Assets & Prometheus):** Logs exact boot-to-ready timing (`[BOOT] Cold-start ready in ...ms`) and runs 4 concurrent async workers on port `80`. Supports `Connection: keep-alive` and `Connection: close`, zero-allocation static `GET /` and `GET /health` routes, `GET /static/<filename>` from `initfs`, `X-Request-Id` tracing on dynamic responses, `GET /metrics` (JSON), and `GET /metrics/prometheus` (`text/plain; version=0.0.4`).
+* **Observable Async HTTP/1.1 Server (Keep-Alive, WASM, Static Assets & Prometheus):** Logs exact boot-to-ready timing (`[BOOT] Cold-start ready in ...ms`) and runs 4 concurrent async workers on port `80`. Supports `Connection: keep-alive` and `Connection: close`, zero-allocation static `GET /` and `GET /health` routes, `GET /wasm` (with optional `?a=&b=`), `GET /wasm/trap` (fuel exhaustion containment demo), `GET /static/<filename>`, `X-Request-Id` tracing on dynamic responses, `GET /metrics` (JSON), and `GET /metrics/prometheus` (`text/plain; version=0.0.4`).
 * **`cargo-unikernel` CLI & Firecracker Deployment Bundle (`tools/cargo-unikernel`):** Zero-dependency host CLI supporting `build`, `run`, `bench`, and `package`. Automatically packs `assets/` into `EMBERFS1` (`initfs.img`), boots QEMU `-M microvm`, benchmarks 200 concurrent HTTP/1.1 requests with zero-copy assertions, and packages `dist/` (`ember.elf`, `initfs.img`, `firecracker.json`, `run-firecracker.sh`, `Containerfile`, `bundle-manifest.json`) for Firecracker/OCI deployment.
 
 ---
@@ -39,28 +40,31 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 .
 ├── Cargo.toml                  # Workspace config for cargo-unikernel (excludes kernel)
 ├── rust-toolchain.toml         # Pins nightly-2026-05-22, x86_64-unknown-none, and llvm-tools-preview
-├── assets/                     # Static runtime files packed into EMBERFS1 (initfs.img)
+├── assets/                     # Static runtime & WASM files packed into EMBERFS1 (initfs.img)
 │   ├── about.txt               # Short plain-text runtime description
 │   ├── config.json             # Sample service configuration JSON
+│   ├── handler.wasm            # Pre-compiled WebAssembly handler (add, handle_request, spin_forever)
+│   ├── handler.wat             # Human-readable WAT source for handler.wasm
 │   └── index.html              # Minimal HTML status page
 ├── kernel/
 │   ├── .cargo/config.toml      # Sets x86_64-unknown-none, static relocation, small code model, and linker.ld
-│   ├── Cargo.toml              # Kernel dependencies (uart_16550, x86_64, lazy_static, spin, linked_list_allocator, virtio-drivers, smoltcp)
+│   ├── Cargo.toml              # Kernel dependencies (uart_16550, x86_64, lazy_static, spin, linked_list_allocator, virtio-drivers, smoltcp, wasmi)
 │   ├── build.rs                # Re-links kernel whenever linker.ld changes
 │   ├── linker.ld               # Links PVH ELF at 0x100000 with explicit PT_LOAD and PT_NOTE headers
 │   └── src/
-│       ├── boot.rs             # XEN_ELFNOTE_PHYS32_ENTRY note, 512 KiB stack, and 32->64-bit trampoline (_pvh_start)
+│       ├── boot.rs             # XEN_ELFNOTE_PHYS32_ENTRY note, 4 KiB guard + 512 KiB stack, and 32->64-bit trampoline
 │       ├── pvh.rs              # PVH hvm_start_info, cmdline, and memory map parser
-│       ├── main.rs             # kernel_main(start_info_addr), boot checks, initfs mount, ping/async tests, panic handler
-│       ├── gdt.rs              # GDT, TSS, 16-byte aligned IST double-fault stack, and segment reloads
+│       ├── main.rs             # kernel_main(start_info_addr), boot checks, initfs/wasm init, panic handler
+│       ├── gdt.rs              # GDT, TSS, 16-byte aligned IST stacks (double fault + page fault), and segment reloads
 │       ├── interrupts.rs       # IDT handlers for breakpoint, double fault, GPF, and page fault
-│       ├── memory.rs           # OffsetPageTable setup, PVH memory summary, PvhFrameAllocator & DMA allocator
-│       ├── allocator.rs        # 1 MiB HybridAllocator (16..=2048 B slabs + linked-list fallback) and stats()
+│       ├── memory.rs           # OffsetPageTable setup, 2 MiB huge-page split, PvhFrameAllocator & DMA allocator
+│       ├── allocator.rs        # 4 MiB HybridAllocator (16..=2048 B slabs + linked-list fallback) and stats()
 │       ├── packet_pool.rs      # Cache-line-aligned 128 KiB DMA PacketPool (32 RX + 32 TX 2048 B slots)
 │       ├── virtio.rs           # VirtIO-MMIO cmdline parser, EmberHal DMA stats, VirtIONetRaw & virtio-blk init
 │       ├── initfs.rs           # Read-only EMBERFS1 filesystem mounted once at boot from virtio-blk
+│       ├── wasm.rs             # Embedded wasmi 2.0 sandbox (fuel metering + 128 KiB ResourceLimiter)
 │       ├── net.rs              # ZeroCopyNetDriver (VirtIONetRaw + PacketPool -> smoltcp), NetStats, AsyncTcpSocket
-│       ├── http.rs             # 4-worker async HTTP/1.1 server (/, /health, /metrics, /metrics/prometheus, /static/*)
+│       ├── http.rs             # 4-worker async HTTP/1.1 server (/, /health, /wasm, /wasm/trap, /metrics, /static/*)
 │       ├── time.rs             # Monotonic TSC clock (CPUID/fallback), timer queue, and sleep_ms future
 │       ├── executor.rs         # Custom intrusive FIFO async/await executor (run_until_complete & run_forever_with)
 │       └── serial.rs           # Interrupt-safe COM1 (0x3F8) print! / println! macros
@@ -128,6 +132,8 @@ Run from the repository root:
   curl -i http://127.0.0.1:8080/health
   curl -i http://127.0.0.1:8080/metrics
   curl -i http://127.0.0.1:8080/metrics/prometheus
+  curl -i "http://127.0.0.1:8080/wasm?a=19&b=23"
+  curl -i http://127.0.0.1:8080/wasm/trap
   curl -i http://127.0.0.1:8080/static/index.html
   curl -i http://127.0.0.1:8080/static/config.json
   ```
@@ -145,37 +151,41 @@ Hello from ring0 (Ember microVM unikernel)
 [PVH] magic=0x336ec578 version=1 memmap_entries=6
 [PVH] cmdline = "console=ttyS0 virtio_mmio.device=512@0xfeb00e00:12 virtio_mmio.device=512@0xfeb00c00:11"
 [MEM] Usable regions: 2, total usable RAM: 127 MiB (130687 KiB)
-[MEM] Frame allocator start: 0x1bc000
-[MEM] Boot stack guard page unmapped at 0x11a000..0x11b000
+[MEM] Frame allocator start: 0x2e5000
+[MEM] Boot stack guard page unmapped at 0x259000..0x25a000
 [TIME] Monotonic TSC clock initialized (1000 ticks/us)
-[HEAP] Initialized 1024 KiB at 0x444444440000
+[HEAP] Initialized 4096 KiB at 0x444444440000
 [VIRTIO] mmio@0xfeb00e00 size=512 irq=12 version=Legacy type=Network
 [VIRTIO-NET] MAC = 52:54:00:12:34:56
 [VIRTIO] mmio@0xfeb00c00 size=512 irq=11 version=Legacy type=Block
-[VIRTIO-BLK] capacity = 7 sectors (3 KiB)
+[VIRTIO-BLK] capacity = 9 sectors (4 KiB)
 [VIRTIO-BLK] sector 0 signature = "EMBERFS1" (OK)
-[INITFS] Mounted EMBERFS1 (3 files, 724 bytes from virtio-blk)
+[INITFS] Mounted EMBERFS1 (5 files, 1326 bytes from virtio-blk)
 [INITFS]   /about.txt (108 bytes)
 [INITFS]   /config.json (64 bytes)
+[INITFS]   /handler.wasm (163 bytes)
+[INITFS]   /handler.wat (439 bytes)
 [INITFS]   /index.html (552 bytes)
+[WASM] Loaded & compiled /handler.wasm (163 bytes, fuel_limit=100000, mem_limit=128KiB)
 [NET] Interface up: ip=10.0.2.15/24 gw=10.0.2.2 mac=52:54:00:12:34:56
-[BOOT] Cold-start ready in 5.295ms (mode=production)
+[BOOT] Cold-start ready in 17.409ms (mode=production)
 [HTTP] Async HTTP/1.1 server listening on 10.0.2.15:80 (4 concurrent workers)
 
-=== Phase 6A Benchmark Summary (QEMU microvm TCG, mode=production) ===
-Cold-start:  5.295 ms (boot_ready_us=5295)
+=== Phase 7A Benchmark Summary (QEMU microvm TCG, mode=production) ===
+Cold-start:  17.409 ms (boot_ready_us=17409)
 Requests:    200/200 succeeded (0 errors) across 4 threads
-Elapsed:     18.02 ms
-Throughput:  11098.7 req/s
-Latency:     p50=0.31 ms, p99=2.01 ms
+Elapsed:     18.27 ms
+Throughput:  10946.8 req/s
+Latency:     p50=0.32 ms, p99=2.00 ms
 Static OK:   /static/index.html (552B), /static/config.json (64B)
-Metrics:     {"uptime_ms":35,"boot_ready_us":5295,"requests_served":204,"workers":4,"initfs_files":3,"rx_packets":247,"tx_packets":226,"rx_bytes":26672,"tx_bytes":39955,"dma_zero_copy_shares":505,"dma_bounce_copies":0,"tx_pool_free":32,"tx_pool_capacity":32,"rx_ring_depth":32,"slab_allocs":33,"fallback_allocs":21}
-PASS: 100% zero-copy DMA verified (dma_zero_copy_shares=505, dma_bounce_copies=0, initfs_files=3)
+WASM OK:     /wasm?a=19&b=23 -> {"runtime":"ember-wasmi","module":"/handler.wasm","message":"Hello from Ember no_std wasmi sandbox!","sum":42,"fuel_consumed":105,"req_id":203} | /wasm/trap -> 429 {"status":"trapped","reason":"out_of_fuel","fuel_budget":10000}
+Metrics:     {"uptime_ms":59,"boot_ready_us":17409,"requests_served":207,"workers":4,"initfs_files":5,"wasm_loaded":true,"wasm_invocations":1,"wasm_traps":1,"wasm_fuel_consumed":10104,"rx_packets":255,"tx_packets":238,"rx_bytes":27340,"tx_bytes":41420,"dma_zero_copy_shares":525,"dma_bounce_copies":0,"tx_pool_free":32,"tx_pool_capacity":32,"rx_ring_depth":32,"slab_allocs":178,"fallback_allocs":23}
+PASS: 100% zero-copy DMA + WASM sandbox verified (dma_zero_copy_shares=525, dma_bounce_copies=0, initfs_files=5, wasm_invocations=1, wasm_traps=1)
 ```
 
 ---
 
-## Cloud Unikernel Roadmap (v0.1 + Phase 6 Complete)
+## Cloud Unikernel Roadmap (v0.1 + Phases 6–7A Complete)
 
 - [x] **Phase 1 — Ring-0 Core:** GDT/TSS/IST, IDT exception handlers, COM1 serial, frame allocator, `OffsetPageTable`, kernel heap
 - [x] **Phase 2A — PVH Direct Boot:** Linker script with `PT_NOTE` (`XEN_ELFNOTE_PHYS32_ENTRY`), 32→64-bit trampoline, `hvm_start_info` parser, QEMU `-M microvm` runner
@@ -185,11 +195,11 @@ PASS: 100% zero-copy DMA verified (dma_zero_copy_shares=505, dma_bounce_copies=0
 - [x] **Phase 3B — Async HTTP/1.1 Server (`smoltcp` TCP):** 4-worker waker-driven HTTP server forwarded to `127.0.0.1:8080`
 - [x] **Phase 4 — Zero-Copy DMA Networking, Hybrid Slab Allocator & Benchmark:** Cache-line-aligned DMA `PacketPool`, `VirtIONetRaw` (`dma_bounce_copies == 0`), `HybridAllocator` (`16..=2048` B slabs + fallback), HTTP/1.1 keep-alive & zero-alloc static routes
 - [x] **Phase 5 — Production Cloud Runtime:** Read-only `EMBERFS1` `initfs`, cold-start timing, `X-Request-Id` tracing, Prometheus metrics, `/static/*` routes, and `cargo-unikernel` CLI with Firecracker/OCI `package` bundle
-- [x] **Phase 6A — True Sub-10ms Cold-Start Mode:** Gated synthetic boot self-tests (`int3`, heap/slab smoke loops, ICMP ping, 50 ms async timer checks) behind Cargo's `selftest` feature, cutting production cold-start from `61.255 ms` to **sub-6 ms** on QEMU TCG
+- [x] **Phase 6A — True Sub-10ms Cold-Start Mode:** Gated synthetic boot self-tests (`int3`, heap/slab smoke loops, ICMP ping, 50 ms async timer checks) behind Cargo's `selftest` feature
 - [x] **Phase 6B — Boot Stack Guard Page & `#PF` IST Stack:** 4 KiB guard page directly below the 512 KiB boot stack, 2 MiB huge-page split + `CR3` TLB flush, dedicated `PAGE_FAULT_IST_INDEX = 1`, and `cargo run -- test-guard-page` verification
+- [x] **Phase 7A — Embedded `no_std` WebAssembly (WASM) Workload Runner:** Embedded `wasmi` `2.0` (`prefer-btree-collections`, `validate`, `portable-dispatch`), 4 MiB heap, fuel metering & 128 KiB `ResourceLimiter`, `GET /wasm` and `GET /wasm/trap`
 
-## Post-v0.1 Roadmap
+## Post-v0.2 Roadmap
 
-- [ ] **WASM Guest Workload Runner:** Embed a `#![no_std]` WebAssembly runtime to run sandboxed multi-tenant functions inside Ember
 - [ ] **Firecracker KVM 1M+ pps Benchmark:** Profile hardware-virtualized KVM throughput and Local APIC interrupt-driven `hlt` idling on Linux
 - [ ] **OCI Push Integration:** Automate building and pushing `dist/Containerfile` artifacts directly to OCI container registries

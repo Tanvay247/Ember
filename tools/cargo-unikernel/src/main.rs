@@ -425,6 +425,7 @@ fn run_benchmark(
     port: u16,
     total_requests: usize,
     concurrency: usize,
+    expected_initfs_files: usize,
     selftest: bool,
 ) {
     assert!(concurrency > 0 && total_requests >= concurrency);
@@ -554,9 +555,12 @@ fn run_benchmark(
 
     let elapsed = bench_start.elapsed();
 
-    // Verify Phase 5 initfs static serving & observability routes cleanly after the benchmark.
+    // Verify initfs static serving, sandboxed WASM execution & fuel-trap containment, and observability.
     let index_resp = http_get(port, "/static/index.html").expect("GET /static/index.html failed");
     let config_resp = http_get(port, "/static/config.json").expect("GET /static/config.json failed");
+    let wasm_resp = http_get(port, "/wasm?a=19&b=23").expect("GET /wasm?a=19&b=23 failed");
+    let wasm_trap_resp = http_get(port, "/wasm/trap").expect("GET /wasm/trap failed");
+    let post_trap_health = http_get(port, "/health").expect("GET /health after trap failed");
     let prom_resp =
         http_get(port, "/metrics/prometheus").expect("GET /metrics/prometheus failed");
     let metrics_resp = http_get(port, "/metrics").expect("GET /metrics failed");
@@ -582,12 +586,43 @@ fn run_benchmark(
         "unexpected /static/config.json response: {config_resp:?}"
     );
 
+    let (wasm_hdr, wasm_body) = split_response(&wasm_resp);
+    let wasm_body = wasm_body.trim();
+    let wasm_fuel = extract_json_u64(wasm_body, "fuel_consumed").unwrap_or(0);
+    assert!(
+        wasm_hdr.starts_with("HTTP/1.1 200 OK")
+            && wasm_hdr.contains("Content-Type: application/json")
+            && wasm_hdr.contains("X-Request-Id:")
+            && wasm_body.contains("\"runtime\":\"ember-wasmi\"")
+            && wasm_body.contains("\"sum\":42")
+            && wasm_fuel > 0,
+        "unexpected /wasm?a=19&b=23 response: {wasm_resp:?}"
+    );
+
+    let (trap_hdr, trap_body) = split_response(&wasm_trap_resp);
+    let trap_body = trap_body.trim();
+    assert!(
+        trap_hdr.starts_with("HTTP/1.1 429 Too Many Requests")
+            && trap_body.contains("\"status\":\"trapped\"")
+            && trap_body.contains("\"reason\":\"out_of_fuel\""),
+        "unexpected /wasm/trap response: {wasm_trap_resp:?}"
+    );
+
+    let (health_hdr, health_body) = split_response(&post_trap_health);
+    assert!(
+        health_hdr.starts_with("HTTP/1.1 200 OK") && health_body.contains("\"status\":\"ok\""),
+        "kernel unhealthy after WASM trap: {post_trap_health:?}"
+    );
+
     let (prom_hdr, prom_body) = split_response(&prom_resp);
+    let expected_prom_initfs = format!("ember_initfs_files {expected_initfs_files}");
     assert!(
         prom_hdr.starts_with("HTTP/1.1 200 OK")
             && prom_hdr.contains("Content-Type: text/plain; version=0.0.4")
             && prom_body.contains("ember_dma_bounce_copies_total 0")
-            && prom_body.contains("ember_initfs_files 3"),
+            && prom_body.contains(&expected_prom_initfs)
+            && prom_body.contains("ember_wasm_invocations_total 1")
+            && prom_body.contains("ember_wasm_traps_total 1"),
         "unexpected /metrics/prometheus response: {prom_resp:?}"
     );
 
@@ -617,16 +652,19 @@ fn run_benchmark(
     let dma_bounce = extract_json_u64(metrics_body, "dma_bounce_copies").unwrap_or(u64::MAX);
     let boot_ready_us = extract_json_u64(metrics_body, "boot_ready_us").unwrap_or(0);
     let initfs_files = extract_json_u64(metrics_body, "initfs_files").unwrap_or(0);
+    let wasm_invocations = extract_json_u64(metrics_body, "wasm_invocations").unwrap_or(0);
+    let wasm_traps = extract_json_u64(metrics_body, "wasm_traps").unwrap_or(0);
     let cold_start_ms = boot_ready_us as f64 / 1000.0;
     let mode = if selftest { "selftest" } else { "production" };
 
-    println!("\n=== Phase 6A Benchmark Summary (QEMU microvm TCG, mode={mode}) ===");
+    println!("\n=== Phase 7A Benchmark Summary (QEMU microvm TCG, mode={mode}) ===");
     println!("Cold-start:  {cold_start_ms:.3} ms (boot_ready_us={boot_ready_us})");
     println!("Requests:    {succeeded}/{total_requests} succeeded ({errors} errors) across {concurrency} threads");
     println!("Elapsed:     {:.2} ms", elapsed_secs * 1000.0);
     println!("Throughput:  {:.1} req/s", rps);
     println!("Latency:     p50={p50_ms:.2} ms, p99={p99_ms:.2} ms");
     println!("Static OK:   /static/index.html ({}B), /static/config.json ({}B)", index_body.len(), config_body.len());
+    println!("WASM OK:     /wasm?a=19&b=23 -> {wasm_body} | /wasm/trap -> 429 {trap_body}");
     println!("Metrics:     {metrics_body}");
     println!("\n=== /metrics/prometheus ===\n{}", prom_body.trim());
 
@@ -639,14 +677,20 @@ fn run_benchmark(
         eprintln!("FAIL: benchmark had {errors} errors ({succeeded}/{total_requests})");
         std::process::exit(1);
     }
-    if dma_zc == 0 || dma_bounce != 0 || boot_ready_us == 0 || initfs_files < 3 {
+    if dma_zc == 0
+        || dma_bounce != 0
+        || boot_ready_us == 0
+        || initfs_files != expected_initfs_files as u64
+        || wasm_invocations < 1
+        || wasm_traps < 1
+    {
         eprintln!(
-            "FAIL: invalid telemetry (dma_zc={dma_zc}, dma_bounce={dma_bounce}, boot_ready_us={boot_ready_us}, initfs_files={initfs_files})"
+            "FAIL: invalid telemetry (dma_zc={dma_zc}, dma_bounce={dma_bounce}, boot_ready_us={boot_ready_us}, initfs_files={initfs_files}, wasm_invocations={wasm_invocations}, wasm_traps={wasm_traps})"
         );
         std::process::exit(1);
     }
     println!(
-        "\nPASS: 100% zero-copy DMA verified (dma_zero_copy_shares={dma_zc}, dma_bounce_copies=0, initfs_files={initfs_files})"
+        "\nPASS: 100% zero-copy DMA + WASM sandbox verified (dma_zero_copy_shares={dma_zc}, dma_bounce_copies=0, initfs_files={initfs_files}, wasm_invocations={wasm_invocations}, wasm_traps={wasm_traps})"
     );
 }
 
@@ -983,8 +1027,16 @@ fn main() {
             let (kernel_elf, _) = build_kernel(&root, true, features);
             let assets_dir = resolve_path(&root, &assets);
             let initfs_img = root.join("target").join("initfs.img");
-            pack_initfs(&assets_dir, &initfs_img);
-            run_benchmark(&kernel_elf, &initfs_img, port, requests, concurrency, selftest);
+            let manifest = pack_initfs(&assets_dir, &initfs_img);
+            run_benchmark(
+                &kernel_elf,
+                &initfs_img,
+                port,
+                requests,
+                concurrency,
+                manifest.len(),
+                selftest,
+            );
         }
         Subcommand::Package {
             selftest,

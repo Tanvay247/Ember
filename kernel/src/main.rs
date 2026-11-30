@@ -29,6 +29,7 @@ mod pvh;
 mod serial;
 mod time;
 mod virtio;
+mod wasm;
 
 static PANICKED: AtomicBool = AtomicBool::new(false);
 
@@ -110,6 +111,7 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     let virtio_net = devices.net.expect("virtio-net device missing");
 
     initfs::mount(&mut virtio_blk);
+    wasm::init_from_initfs();
 
     // Reset DMA stats after heap-backed virtio-blk reads so networking stats prove 0 bounce copies.
     virtio::reset_dma_stats();

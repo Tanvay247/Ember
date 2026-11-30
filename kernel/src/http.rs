@@ -7,7 +7,7 @@ use core::task::Poll;
 
 use crate::executor::Executor;
 use crate::net::AsyncTcpSocket;
-use crate::{allocator, initfs, net, println, time, virtio};
+use crate::{allocator, initfs, net, println, time, virtio, wasm};
 
 pub const NUM_WORKERS: usize = 4;
 const HTTP_PORT: u16 = 80;
@@ -113,10 +113,17 @@ fn select_static(
     Cow::Borrowed(if close { on_close } else { on_keep })
 }
 
-fn build_dynamic_response(content_type: &str, body: &[u8], req_id: u64, close: bool) -> Vec<u8> {
+fn build_dynamic_status_response(
+    status_line: &str,
+    content_type: &str,
+    body: &[u8],
+    req_id: u64,
+    close: bool,
+) -> Vec<u8> {
     let conn = if close { "close" } else { "keep-alive" };
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Request-Id: {}\r\nConnection: {}\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Request-Id: {}\r\nConnection: {}\r\n\r\n",
+        status_line,
         content_type,
         body.len(),
         req_id,
@@ -126,6 +133,99 @@ fn build_dynamic_response(content_type: &str, body: &[u8], req_id: u64, close: b
     out.extend_from_slice(header.as_bytes());
     out.extend_from_slice(body);
     out
+}
+
+fn build_dynamic_response(content_type: &str, body: &[u8], req_id: u64, close: bool) -> Vec<u8> {
+    build_dynamic_status_response("200 OK", content_type, body, req_id, close)
+}
+
+fn parse_wasm_args(raw_path: &str) -> (i32, i32) {
+    let mut a = 19i32;
+    let mut b = 23i32;
+    if let Some((_, query)) = raw_path.split_once('?') {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                match k {
+                    "a" => {
+                        if let Ok(parsed) = v.parse::<i32>() {
+                            a = parsed;
+                        }
+                    }
+                    "b" => {
+                        if let Ok(parsed) = v.parse::<i32>() {
+                            b = parsed;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (a, b)
+}
+
+fn build_wasm_response(raw_path: &str, req_id: u64, close: bool) -> (&'static str, Vec<u8>) {
+    let (a, b) = parse_wasm_args(raw_path);
+    match wasm::run_handler(req_id as u32, a, b) {
+        Ok(res) => {
+            let body = format!(
+                "{{\"runtime\":\"ember-wasmi\",\"module\":\"/handler.wasm\",\"message\":\"{}\",\"sum\":{},\"fuel_consumed\":{},\"req_id\":{}}}\n",
+                res.body.replace('"', "\\\""),
+                res.computed,
+                res.fuel_consumed,
+                req_id
+            );
+            (
+                "200 OK",
+                build_dynamic_response("application/json", body.as_bytes(), req_id, close),
+            )
+        }
+        Err(err) => {
+            let body = format!("{{\"error\":\"{}\"}}\n", err);
+            (
+                "500 Internal Server Error",
+                build_dynamic_status_response(
+                    "500 Internal Server Error",
+                    "application/json",
+                    body.as_bytes(),
+                    req_id,
+                    close,
+                ),
+            )
+        }
+    }
+}
+
+fn build_wasm_trap_response(req_id: u64, close: bool) -> (&'static str, Vec<u8>) {
+    match wasm::run_fuel_trap_test() {
+        Err((reason, _fuel_consumed)) => {
+            let body = format!(
+                "{{\"status\":\"trapped\",\"reason\":\"{}\",\"fuel_budget\":{}}}\n",
+                reason,
+                wasm::TRAP_TEST_FUEL
+            );
+            (
+                "429 Too Many Requests",
+                build_dynamic_status_response(
+                    "429 Too Many Requests",
+                    "application/json",
+                    body.as_bytes(),
+                    req_id,
+                    close,
+                ),
+            )
+        }
+        Ok(()) => (
+            "500 Internal Server Error",
+            build_dynamic_status_response(
+                "500 Internal Server Error",
+                "application/json",
+                b"{\"status\":\"unexpected_return\"}\n",
+                req_id,
+                close,
+            ),
+        ),
+    }
 }
 
 fn content_type_for_path(filename: &str) -> &'static str {
@@ -144,16 +244,21 @@ fn build_metrics_response(req_id: u64, close: bool) -> Vec<u8> {
     let net_stats = net::stats();
     let (dma_zero_copy_shares, dma_bounce_copies) = virtio::dma_stats();
     let alloc_stats = allocator::stats();
+    let wasm_stats = wasm::stats();
     let boot_ready_us = BOOT_READY_US.load(Ordering::Relaxed);
     let initfs_files = initfs::file_count();
 
     let body = format!(
-        "{{\"uptime_ms\":{},\"boot_ready_us\":{},\"requests_served\":{},\"workers\":{},\"initfs_files\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
+        "{{\"uptime_ms\":{},\"boot_ready_us\":{},\"requests_served\":{},\"workers\":{},\"initfs_files\":{},\"wasm_loaded\":{},\"wasm_invocations\":{},\"wasm_traps\":{},\"wasm_fuel_consumed\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
         time::now_ms(),
         boot_ready_us,
         req_id,
         NUM_WORKERS,
         initfs_files,
+        wasm_stats.loaded,
+        wasm_stats.invocations,
+        wasm_stats.traps,
+        wasm_stats.total_fuel_consumed,
         net_stats.rx_packets,
         net_stats.tx_packets,
         net_stats.rx_bytes,
@@ -173,6 +278,7 @@ fn build_prometheus_response(req_id: u64, close: bool) -> Vec<u8> {
     let net_stats = net::stats();
     let (dma_zero_copy_shares, dma_bounce_copies) = virtio::dma_stats();
     let alloc_stats = allocator::stats();
+    let wasm_stats = wasm::stats();
     let boot_ready_us = BOOT_READY_US.load(Ordering::Relaxed);
     let initfs_files = initfs::file_count();
 
@@ -185,7 +291,10 @@ fn build_prometheus_response(req_id: u64, close: bool) -> Vec<u8> {
          # TYPE ember_dma_zero_copy_shares_total counter\nember_dma_zero_copy_shares_total {}\n\
          # TYPE ember_dma_bounce_copies_total counter\nember_dma_bounce_copies_total {}\n\
          # TYPE ember_slab_allocs_total counter\nember_slab_allocs_total {}\n\
-         # TYPE ember_initfs_files gauge\nember_initfs_files {}\n",
+         # TYPE ember_initfs_files gauge\nember_initfs_files {}\n\
+         # TYPE ember_wasm_invocations_total counter\nember_wasm_invocations_total {}\n\
+         # TYPE ember_wasm_traps_total counter\nember_wasm_traps_total {}\n\
+         # TYPE ember_wasm_fuel_consumed_total counter\nember_wasm_fuel_consumed_total {}\n",
         time::now_ms(),
         boot_ready_us,
         req_id,
@@ -194,7 +303,10 @@ fn build_prometheus_response(req_id: u64, close: bool) -> Vec<u8> {
         dma_zero_copy_shares,
         dma_bounce_copies,
         alloc_stats.slab_allocs,
-        initfs_files
+        initfs_files,
+        wasm_stats.invocations,
+        wasm_stats.traps,
+        wasm_stats.total_fuel_consumed
     );
     build_dynamic_response("text/plain; version=0.0.4", body.as_bytes(), req_id, close)
 }
@@ -290,6 +402,14 @@ async fn http_worker(worker_id: usize, sockets: [AsyncTcpSocket; 2]) {
                                 method,
                                 raw_path,
                             ),
+                            ("GET", "/wasm") => {
+                                let (status, body) = build_wasm_response(raw_path, req_id, wants_close);
+                                (status, wants_close, Cow::Owned(body), method, raw_path)
+                            }
+                            ("GET", "/wasm/trap") => {
+                                let (status, body) = build_wasm_trap_response(req_id, wants_close);
+                                (status, wants_close, Cow::Owned(body), method, raw_path)
+                            }
                             ("GET", p) if p.starts_with("/static/") => {
                                 let filename = &p["/static/".len()..];
                                 match (!filename.is_empty())
