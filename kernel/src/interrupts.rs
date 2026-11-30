@@ -67,6 +67,28 @@ extern "x86-interrupt" fn page_fault_handler(
         crate::halt_forever();
     }
 
+    if error_code.contains(PageFaultErrorCode::INSTRUCTION_FETCH) {
+        println!(
+            "[FAULT] W^X VIOLATION (NX): attempted instruction fetch from non-executable page (cr2={:#x}, rip={:#x}, err={:?})",
+            cr2,
+            stack_frame.instruction_pointer.as_u64(),
+            error_code,
+        );
+        crate::halt_forever();
+    }
+
+    if error_code.contains(
+        PageFaultErrorCode::PROTECTION_VIOLATION | PageFaultErrorCode::CAUSED_BY_WRITE,
+    ) {
+        println!(
+            "[FAULT] W^X VIOLATION (RO): attempted write to read-only page (cr2={:#x}, rip={:#x}, err={:?})",
+            cr2,
+            stack_frame.instruction_pointer.as_u64(),
+            error_code,
+        );
+        crate::halt_forever();
+    }
+
     println!("EXCEPTION: PAGE FAULT");
     println!("Accessed Address: {:?}", fault_addr);
     println!("Error Code: {:?}", error_code);

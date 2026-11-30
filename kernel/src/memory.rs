@@ -1,5 +1,6 @@
 use spin::Mutex;
-use x86_64::registers::control::Cr3;
+use x86_64::registers::control::{Cr0, Cr0Flags, Cr3};
+use x86_64::registers::model_specific::{Efer, EferFlags};
 use x86_64::structures::paging::{
     FrameAllocator, OffsetPageTable, PageSize, PageTable, PageTableFlags, PhysFrame, Size4KiB,
 };
@@ -17,6 +18,11 @@ const MAX_IDENTITY_MAPPED_ADDR: u64 = 0x1_0000_0000;
 const MAX_FREE_DMA_RANGES: usize = 64;
 
 extern "C" {
+    static __text_start: u8;
+    static __text_end: u8;
+    static __rodata_start: u8;
+    static __rodata_end: u8;
+    static __data_start: u8;
     static __kernel_end: u8;
 }
 
@@ -48,39 +54,47 @@ unsafe fn active_level_4_table(physical_memory_offset: VirtAddr) -> &'static mut
     &mut *page_table_ptr
 }
 
-/// Splits any enclosing 2 MiB identity huge page into 512 x 4 KiB PTEs, unmaps
-/// `guard_vaddr`, and reloads `CR3` to flush stale 2 MiB TLB entries.
-pub fn unmap_guard_page(
-    guard_vaddr: VirtAddr,
-    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
-) -> Result<(), &'static str> {
-    if !guard_vaddr.is_aligned(Size4KiB::SIZE) {
-        return Err("guard page address is not 4 KiB aligned");
+fn flush_tlb_all() {
+    // Reload CR3 rather than relying solely on `invlpg` after splitting 2 MiB huge pages.
+    unsafe {
+        let (frame, flags) = Cr3::read();
+        Cr3::write(frame, flags);
     }
-    if guard_vaddr.as_u64() >= MAX_IDENTITY_MAPPED_ADDR {
-        return Err("guard page address outside 4 GiB identity map");
+}
+
+/// Ensures the 2 MiB identity huge page covering `vaddr` is split into an L1 (4 KiB)
+/// page table and returns a mutable reference to that L1 table.
+fn ensure_l1_table_for_addr(
+    vaddr: VirtAddr,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+) -> Result<&'static mut PageTable, &'static str> {
+    if !vaddr.is_aligned(Size4KiB::SIZE) {
+        return Err("virtual address is not 4 KiB aligned");
+    }
+    if vaddr.as_u64() >= MAX_IDENTITY_MAPPED_ADDR {
+        return Err("virtual address outside 4 GiB identity map");
     }
 
     // SAFETY: Physical memory [0, 4 GiB) is identity-mapped and single-core boot
     // guarantees exclusive access to the active page tables here.
     let l4 = unsafe { active_level_4_table(VirtAddr::new(0)) };
-    let l4_entry = &l4[guard_vaddr.p4_index()];
+    let l4_entry = &l4[vaddr.p4_index()];
     if !l4_entry.flags().contains(PageTableFlags::PRESENT) {
-        return Err("L4 entry for guard page is not present");
+        return Err("L4 entry is not present");
     }
 
     let l3 = unsafe { &mut *(l4_entry.addr().as_u64() as *mut PageTable) };
-    let l3_entry = &l3[guard_vaddr.p3_index()];
+    let l3_entry = &l3[vaddr.p3_index()];
     if !l3_entry.flags().contains(PageTableFlags::PRESENT)
         || l3_entry.flags().contains(PageTableFlags::HUGE_PAGE)
     {
-        return Err("L3 entry for guard page invalid");
+        return Err("L3 entry invalid or 1 GiB huge page");
     }
 
     let l2 = unsafe { &mut *(l3_entry.addr().as_u64() as *mut PageTable) };
-    let l2_entry = &mut l2[guard_vaddr.p2_index()];
+    let l2_entry = &mut l2[vaddr.p2_index()];
     if !l2_entry.flags().contains(PageTableFlags::PRESENT) {
-        return Err("L2 entry for guard page is not present");
+        return Err("L2 entry is not present");
     }
 
     if l2_entry.flags().contains(PageTableFlags::HUGE_PAGE) {
@@ -100,14 +114,126 @@ pub fn unmap_guard_page(
     }
 
     let l1 = unsafe { &mut *(l2_entry.addr().as_u64() as *mut PageTable) };
-    l1[guard_vaddr.p1_index()].set_unused();
+    Ok(l1)
+}
 
-    // Reload CR3 rather than relying solely on `invlpg` after splitting a 2 MiB huge page.
+fn apply_range_flags(
+    start: u64,
+    end: u64,
+    flags: PageTableFlags,
+    skip_range: Option<(u64, u64)>,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+) -> Result<usize, &'static str> {
+    let mut count = 0usize;
+    let mut addr = start;
+    while addr < end {
+        if let Some((skip_start, skip_end)) = skip_range {
+            if (skip_start..skip_end).contains(&addr) {
+                addr += Size4KiB::SIZE;
+                continue;
+            }
+        }
+        let vaddr = VirtAddr::new(addr);
+        let l1 = ensure_l1_table_for_addr(vaddr, frame_allocator)?;
+        let entry = &mut l1[vaddr.p1_index()];
+        if entry.flags().contains(PageTableFlags::PRESENT) {
+            entry.set_addr(PhysAddr::new(addr), flags);
+            count += 1;
+        }
+        addr += Size4KiB::SIZE;
+    }
+    Ok(count)
+}
+
+/// Summary of kernel page counts protected by hardware W^X permissions.
+pub struct WxSummary {
+    pub rx_pages: usize,
+    pub ro_nx_pages: usize,
+    pub rw_nx_pages: usize,
+}
+
+/// Enables `IA32_EFER.NXE` and `CR0.WP`, splits kernel 2 MiB huge pages into 4 KiB PTEs,
+/// applies strict W^X permissions across `.text`, `.rodata`, and `.data`/`.bss`, and reloads `CR3`.
+pub fn enforce_wx_permissions(
+    guard_range: (u64, u64),
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+) -> Result<WxSummary, &'static str> {
+    // Enable NXE before setting bit 63 (`NO_EXECUTE`) on any PTE.
     unsafe {
-        let (frame, flags) = Cr3::read();
-        Cr3::write(frame, flags);
+        Efer::update(|flags| flags.insert(EferFlags::NO_EXECUTE_ENABLE));
     }
 
+    let text_start = core::ptr::addr_of!(__text_start) as u64;
+    let text_end = core::ptr::addr_of!(__text_end) as u64;
+    let rodata_start = core::ptr::addr_of!(__rodata_start) as u64;
+    let rodata_end = core::ptr::addr_of!(__rodata_end) as u64;
+    let data_start = core::ptr::addr_of!(__data_start) as u64;
+    let kernel_end = core::ptr::addr_of!(__kernel_end) as u64;
+
+    for addr in [
+        text_start,
+        text_end,
+        rodata_start,
+        rodata_end,
+        data_start,
+        kernel_end,
+    ] {
+        if !addr.is_multiple_of(Size4KiB::SIZE) {
+            return Err("linker section boundary is not 4 KiB aligned");
+        }
+    }
+    if !(text_start <= text_end
+        && text_end <= rodata_start
+        && rodata_start <= rodata_end
+        && rodata_end <= data_start
+        && data_start <= kernel_end)
+    {
+        return Err("linker W^X section boundaries overlap or are out of order");
+    }
+
+    let rx_pages = apply_range_flags(
+        text_start,
+        text_end,
+        PageTableFlags::PRESENT,
+        None,
+        frame_allocator,
+    )?;
+    let ro_nx_pages = apply_range_flags(
+        rodata_start,
+        rodata_end,
+        PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE,
+        None,
+        frame_allocator,
+    )?;
+    let rw_nx_pages = apply_range_flags(
+        data_start,
+        kernel_end,
+        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
+        Some(guard_range),
+        frame_allocator,
+    )?;
+
+    unsafe {
+        Cr0::update(|flags| flags.insert(Cr0Flags::WRITE_PROTECT));
+    }
+    flush_tlb_all();
+
+    Ok(WxSummary {
+        rx_pages,
+        ro_nx_pages,
+        rw_nx_pages,
+    })
+}
+
+/// Splits any enclosing 2 MiB identity huge page into 512 x 4 KiB PTEs, unmaps
+/// `guard_vaddr`, and reloads `CR3` to flush stale 2 MiB TLB entries.
+pub fn unmap_guard_page(
+    guard_vaddr: VirtAddr,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+) -> Result<(), &'static str> {
+    let l1 = ensure_l1_table_for_addr(guard_vaddr, frame_allocator)?;
+    l1[guard_vaddr.p1_index()].set_unused();
+    flush_tlb_all();
     Ok(())
 }
 

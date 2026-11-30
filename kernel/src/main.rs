@@ -4,8 +4,10 @@
 
 extern crate alloc;
 
+#[cfg(any(feature = "selftest", feature = "wx-test"))]
+use alloc::boxed::Box;
 #[cfg(feature = "selftest")]
-use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -83,7 +85,15 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
         frame_allocator.min_allocatable_addr()
     );
 
-    let (guard_start, guard_end) = boot::boot_stack_guard_range();
+    let guard_range = boot::boot_stack_guard_range();
+    let wx = memory::enforce_wx_permissions(guard_range, &mut frame_allocator)
+        .expect("failed to enforce W^X permissions");
+    println!(
+        "[MEM] W^X enforced (EFER.NXE=1, CR0.WP=1): text={}p R+X, rodata={}p R+NX, data={}p R+W+NX",
+        wx.rx_pages, wx.ro_nx_pages, wx.rw_nx_pages
+    );
+
+    let (guard_start, guard_end) = guard_range;
     memory::unmap_guard_page(VirtAddr::new(guard_start), &mut frame_allocator)
         .expect("failed to unmap boot stack guard page");
     println!(
@@ -95,6 +105,9 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     trigger_guard_page_overflow();
 
     allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap initialization failed");
+
+    #[cfg(feature = "wx-test")]
+    run_wx_test(pvh_info.cmdline);
     memory::init_global_frame_allocator(frame_allocator);
     time::init();
     println!(
@@ -225,6 +238,31 @@ fn trigger_guard_page_overflow() {
 
     let _ = core::hint::black_box(recurse_stack(0));
     halt_forever();
+}
+
+#[cfg(feature = "wx-test")]
+#[inline(never)]
+fn run_wx_test(cmdline: &str) {
+    static WX_RO_PROBE: [u8; 8] = *b"EMBER_RO";
+
+    if cmdline.contains("ember.wx_test=rodata") {
+        println!("[TEST] Triggering intentional write to read-only .rodata...");
+        let ro_addr = core::hint::black_box(WX_RO_PROBE.as_ptr() as usize);
+        let ro_ptr = ro_addr as *mut u8;
+        unsafe {
+            core::ptr::write_volatile(ro_ptr, b'X');
+        }
+        halt_forever();
+    }
+
+    if cmdline.contains("ember.wx_test=nx") {
+        println!("[TEST] Triggering intentional execution from non-executable heap...");
+        let code = Box::new([0xC3u8, 0x90, 0x90, 0x90]); // ret; nop; nop; nop
+        let code_addr = core::hint::black_box(Box::into_raw(code) as usize);
+        let fn_ptr: extern "C" fn() = unsafe { core::mem::transmute(code_addr) };
+        fn_ptr();
+        halt_forever();
+    }
 }
 
 #[panic_handler]

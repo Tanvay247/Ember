@@ -21,7 +21,7 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 
 * **PVH Direct Boot ELF (`XEN_ELFNOTE_PHYS32_ENTRY`):** Custom linker script (`kernel/linker.ld`) emits a `PT_NOTE` program header pointing to `_pvh_start` at physical address `0x100000` (1 MiB). The 32-to-64-bit bootstrap trampoline zeroes `.bss`, builds 2 MiB-page identity-mapped tables for the first 4 GiB (covering RAM and high MMIO addresses like `0xfeb00e00`), enables Long Mode, and calls `kernel_main(start_info_addr)`.
 * **PVH `hvm_start_info` Parsing:** Validates the hypervisor boot magic (`0x336ec578`) and version, reads the injected kernel command line (`console=ttyS0 virtio_mmio.device=...`), and parses the physical RAM map while protecting PVH metadata from allocation.
-* **CPU Tables, Boot Stack Guard Page & Exception Handling:** Loads a kernel **GDT** (*Global Descriptor Table* — defines kernel code/data segments), **TSS** (*Task State Segment* — holds separate 20 KiB emergency IST stacks for double faults and page faults), and **IDT** (*Interrupt Descriptor Table* — routes CPU traps/faults). At early boot, [`kernel/src/memory.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/memory.rs) splits the 2 MiB identity huge page under the 512 KiB boot stack, unmaps a 4 KiB **guard page**, and reloads `CR3`, so any stack overflow traps cleanly onto the dedicated `#PF` IST stack with `[FAULT] STACK OVERFLOW` instead of corrupting memory.
+* **CPU Tables, Strict W^X Memory Protection & Guard Page (`EFER.NXE` + `CR0.WP`):** Loads a kernel **GDT** (*Global Descriptor Table* — defines kernel code/data segments), **TSS** (*Task State Segment* — holds separate 20 KiB emergency IST stacks for double faults and page faults), and **IDT** (*Interrupt Descriptor Table* — routes CPU traps/faults). At early boot, [`kernel/src/memory.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/memory.rs) enables `IA32_EFER.NXE` and `CR0.WP`, splits kernel 2 MiB huge pages into 4 KiB PTEs, and enforces **W^X** (*Write XOR Execute*): `.text` (`R+X`), `.rodata`/`.got`/`.note.Xen` (`R+NX`), `.data`/`.bss`/4 MiB heap (`R+W+NX`), plus an unmapped 4 KiB boot stack **guard page** so stack overflows and W^X violations trap cleanly onto the `#PF` IST stack.
 * **Serial Console & Deadlock-Free Panic Handler:** Interrupt-safe `print!` / `println!` over `COM1` (`0x3F8`) and a re-entrancy-guarded `#[panic_handler]` that disables interrupts, forces the serial lock open if needed, prints `[KERNEL PANIC]`, and halts cleanly (`hlt`).
 * **Physical Frame Allocator, Paging & 4 MiB Hybrid Slab+Fallback Heap:** `PvhFrameAllocator` allocates contiguous 4 KiB physical frames safely above low memory (< 1 MiB), `__kernel_end`, and PVH metadata; `OffsetPageTable` maps a 4 MiB heap at `0x4444_4444_0000` backed by `HybridAllocator` (fast fixed-size `16..=2048`-byte **slab** free-lists — pre-sliced object buckets for small allocations — paired with `linked_list_allocator::Heap` fallback and lock-free `allocator::stats()` telemetry).
 * **VirtIO-MMIO Discovery & Zero-Copy DMA (`VirtIONetRaw` & `virtio-blk`):** Parses `virtio_mmio.device=...` entries from the PVH command line, probes each MMIO device via `virtio-drivers`, and tracks **DMA** (*Direct Memory Access* — hardware reading/writing RAM directly without the CPU copying bytes) stats (`virtio::dma_stats()`). Network I/O runs over **`VirtIONetRaw`** backed by a 64-byte cache-line-aligned **`PacketPool`** (`32 RX + 32 TX` 2048-byte ring slots in 128 KiB of contiguous `< 4 GiB` identity-mapped RAM), so **every network packet uses zero-copy DMA (`dma_bounce_copies == 0`)** without temporary bounce buffers. `virtio-blk` checks the `EMBERFS1` header on sector `0` at boot using safe bounce buffering for heap buffers.
@@ -119,6 +119,10 @@ Run from the repository root:
   ```sh
   cargo run -- test-guard-page
   ```
+* **Verify hardware W^X enforcement (read-only `.rodata` write fault + non-executable heap fault):**
+  ```sh
+  cargo run -- test-wx
+  ```
 * **Package a production Firecracker + OCI deployment bundle into `dist/`:**
   ```sh
   cargo run -- package
@@ -134,6 +138,7 @@ Run from the repository root:
   cd kernel && cargo check
   cd kernel && cargo check --features selftest
   cd kernel && cargo check --features guard-page-test
+  cd kernel && cargo check --features wx-test
   ```
 * **Test HTTP & Rust-WASM endpoints from another terminal while QEMU is running:**
   ```sh
@@ -185,7 +190,7 @@ PASS: 100% zero-copy DMA + Rust-WASM guest verified (dma_zero_copy_shares=539, d
 
 ---
 
-## Cloud Unikernel Roadmap (v0.2 Complete)
+## Cloud Unikernel Roadmap (v0.3 Complete)
 
 - [x] **Phase 1 — Ring-0 Core:** GDT/TSS/IST, IDT exception handlers, COM1 serial, frame allocator, `OffsetPageTable`, kernel heap
 - [x] **Phase 2A — PVH Direct Boot:** Linker script with `PT_NOTE` (`XEN_ELFNOTE_PHYS32_ENTRY`), 32→64-bit trampoline, `hvm_start_info` parser, QEMU `-M microvm` runner
@@ -198,6 +203,7 @@ PASS: 100% zero-copy DMA + Rust-WASM guest verified (dma_zero_copy_shares=539, d
 - [x] **Phase 6A — True Sub-10ms Cold-Start Mode:** Gated synthetic boot self-tests (`int3`, heap/slab smoke loops, ICMP ping, 50 ms async timer checks) behind Cargo's `selftest` feature
 - [x] **Phase 6B — Boot Stack Guard Page & `#PF` IST Stack:** 4 KiB guard page directly below the 512 KiB boot stack, 2 MiB huge-page split + `CR3` TLB flush, dedicated `PAGE_FAULT_IST_INDEX = 1`, and `cargo run -- test-guard-page` verification
 - [x] **Phase 7 — Embedded WASM Workload Runner & Rust Guest SDK:** Embedded `wasmi` `2.0` (`prefer-btree-collections`, `validate`, `portable-dispatch`), 4 MiB heap, fuel metering & 128 KiB `ResourceLimiter`, `"ember"` host imports (`ember_uptime_ms`, `ember_log`), `#![no_std]` `guests/hello-wasm` crate, `GET /wasm`, `POST /wasm`, `GET /wasm/trap`, and `cargo run -- build-guest`
+- [x] **Phase 8A — Strict W^X Memory Hardening:** 4 KiB-aligned `.text` (`R+X`), `.rodata`/`.got`/`.note.Xen` (`R+NX`), `.data`/`.bss`/heap (`R+W+NX`), `IA32_EFER.NXE` + `CR0.WP`, and `cargo run -- test-wx` hardware fault verification
 
 ## Post-v0.2 Roadmap
 

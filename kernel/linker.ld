@@ -12,6 +12,7 @@ SECTIONS
 {
     . = 0x100000;
     __kernel_start = .;
+    __text_start = .;
 
     .boot ALIGN(4K) : {
         KEEP(*(.boot))
@@ -22,6 +23,10 @@ SECTIONS
         *(.text .text.*)
     } :text
 
+    . = ALIGN(4K);
+    __text_end = .;
+
+    __rodata_start = .;
     .rodata ALIGN(4K) : {
         *(.rodata .rodata.*)
     } :rodata
@@ -39,6 +44,10 @@ SECTIONS
         KEEP(*(.note.Xen))
     } :rodata :note
 
+    . = ALIGN(4K);
+    __rodata_end = .;
+
+    __data_start = .;
     .data ALIGN(4K) : {
         *(.data .data.*)
     } :data

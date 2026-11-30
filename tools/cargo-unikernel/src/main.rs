@@ -50,6 +50,9 @@ enum Subcommand {
     TestGuardPage {
         assets: PathBuf,
     },
+    TestWx {
+        assets: PathBuf,
+    },
 }
 
 fn qemu_binary() -> PathBuf {
@@ -314,7 +317,12 @@ fn pack_initfs(assets_dir: &Path, out_img: &Path) -> Vec<(String, usize)> {
     manifest
 }
 
-fn spawn_qemu_args(kernel_elf: &Path, initfs_img: &Path, port: u16) -> Command {
+fn spawn_qemu_args_with_append(
+    kernel_elf: &Path,
+    initfs_img: &Path,
+    port: u16,
+    append: &str,
+) -> Command {
     let mut cmd = Command::new(qemu_binary());
     cmd.arg("-M")
         .arg("microvm,x-option-roms=off,pit=off,pic=off,rtc=off,acpi=off,isa-serial=on,auto-kernel-cmdline=on")
@@ -323,7 +331,7 @@ fn spawn_qemu_args(kernel_elf: &Path, initfs_img: &Path, port: u16) -> Command {
         .arg("-kernel")
         .arg(kernel_elf)
         .arg("-append")
-        .arg("console=ttyS0")
+        .arg(append)
         .arg("-netdev")
         .arg(format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:80"))
         .arg("-device")
@@ -342,6 +350,10 @@ fn spawn_qemu_args(kernel_elf: &Path, initfs_img: &Path, port: u16) -> Command {
         .arg("-no-reboot")
         .arg("-nodefaults");
     cmd
+}
+
+fn spawn_qemu_args(kernel_elf: &Path, initfs_img: &Path, port: u16) -> Command {
+    spawn_qemu_args_with_append(kernel_elf, initfs_img, port, "console=ttyS0")
 }
 
 fn open_bench_stream(port: u16) -> Result<TcpStream, String> {
@@ -898,8 +910,13 @@ LABEL org.opencontainers.image.description="Ember Rust-native PVH x86_64 microVM
     );
 }
 
-fn run_guard_page_test(kernel_elf: &Path, initfs_img: &Path) {
-    let mut child = spawn_qemu_args(kernel_elf, initfs_img, DEFAULT_PORT)
+fn capture_fault_test_log(
+    kernel_elf: &Path,
+    initfs_img: &Path,
+    append: &str,
+    expected_marker: &str,
+) -> (Vec<String>, bool, bool) {
+    let mut child = spawn_qemu_args_with_append(kernel_elf, initfs_img, DEFAULT_PORT, append)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -929,7 +946,7 @@ fn run_guard_page_test(kernel_elf: &Path, initfs_img: &Path) {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut lines = Vec::new();
-    let mut caught_overflow = false;
+    let mut caught_expected = false;
     let mut hit_double_fault = false;
 
     loop {
@@ -937,15 +954,15 @@ fn run_guard_page_test(kernel_elf: &Path, initfs_img: &Path) {
         if now >= deadline {
             break;
         }
-        let timeout = if caught_overflow {
+        let timeout = if caught_expected {
             Duration::from_millis(50)
         } else {
             deadline.saturating_duration_since(now)
         };
         match rx.recv_timeout(timeout) {
             Ok(Some(line)) => {
-                if line.contains("[FAULT] STACK OVERFLOW: hit unmapped boot stack guard page") {
-                    caught_overflow = true;
+                if line.contains(expected_marker) {
+                    caught_expected = true;
                 }
                 if line.contains("EXCEPTION: DOUBLE FAULT")
                     || line.contains("EXCEPTION: GENERAL PROTECTION FAULT")
@@ -958,20 +975,23 @@ fn run_guard_page_test(kernel_elf: &Path, initfs_img: &Path) {
                     break;
                 }
             }
-            Ok(None) => break,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if caught_overflow {
-                    break;
-                }
-                break;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(None) | Err(_) => break,
         }
     }
 
     let _ = child.kill();
     let _ = child.wait();
     let _ = reader_handle.join();
+    (lines, caught_expected, hit_double_fault)
+}
+
+fn run_guard_page_test(kernel_elf: &Path, initfs_img: &Path) {
+    let (lines, caught_overflow, hit_double_fault) = capture_fault_test_log(
+        kernel_elf,
+        initfs_img,
+        "console=ttyS0",
+        "[FAULT] STACK OVERFLOW: hit unmapped boot stack guard page",
+    );
 
     println!("=== QEMU Guard-Page Test Log ===");
     for line in &lines {
@@ -995,6 +1015,47 @@ fn run_guard_page_test(kernel_elf: &Path, initfs_img: &Path) {
     println!("\nPASS: Stack overflow caught cleanly on dedicated #PF IST stack!");
 }
 
+fn run_wx_test(kernel_elf: &Path, initfs_img: &Path) {
+    let cases = [
+        (
+            "rodata",
+            "console=ttyS0 ember.wx_test=rodata",
+            "[TEST] Triggering intentional write to read-only .rodata",
+            "[FAULT] W^X VIOLATION (RO)",
+        ),
+        (
+            "nx",
+            "console=ttyS0 ember.wx_test=nx",
+            "[TEST] Triggering intentional execution from non-executable heap",
+            "[FAULT] W^X VIOLATION (NX)",
+        ),
+    ];
+
+    for (label, append, trigger_marker, fault_marker) in cases {
+        let (lines, caught_fault, hit_double_fault) =
+            capture_fault_test_log(kernel_elf, initfs_img, append, fault_marker);
+
+        println!("\n=== QEMU W^X Test Log ({label}) ===");
+        for line in &lines {
+            println!("{line}");
+        }
+
+        let has_wx = lines.iter().any(|l| l.contains("[MEM] W^X enforced"));
+        let has_trigger = lines.iter().any(|l| l.contains(trigger_marker));
+
+        if !has_wx || !has_trigger || !caught_fault || hit_double_fault {
+            eprintln!(
+                "FAIL: W^X '{label}' verification failed (wx={has_wx}, trigger={has_trigger}, fault={caught_fault}, double_fault_or_panic={hit_double_fault})"
+            );
+            std::process::exit(1);
+        }
+    }
+
+    println!(
+        "\nPASS: Hardware W^X verified (read-only .rodata + non-executable heap both enforced in Ring 0)!"
+    );
+}
+
 fn next_arg_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
     *i += 1;
     args.get(*i)
@@ -1016,16 +1077,18 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
                run             [--release] [--selftest] [--no-guest-build] [--port 8080] [--assets dir]\n\
                bench           [--selftest] [--no-guest-build] [--port 8080] [--requests 200] [--concurrency 4]\n\
                package         [--release] [--selftest] [--no-guest-build] [--out dist] [--assets dir]\n\
-               test-guard-page [--assets dir]                                                   Verify stack guard page #PF IST trap"
+               test-guard-page [--assets dir]                                                   Verify stack guard page #PF IST trap\n\
+               test-wx         [--assets dir]                                                   Verify hardware W^X (RO + NX)"
         );
         std::process::exit(0);
     }
 
     // Legacy flag fallback + default `run` when invoked with no subcommand.
     let (cmd_name, rest): (&str, &[String]) = match raw_args.first().map(String::as_str) {
-        Some(cmd @ ("build" | "build-guest" | "run" | "bench" | "package" | "test-guard-page")) => {
-            (cmd, &raw_args[1..])
-        }
+        Some(
+            cmd @ ("build" | "build-guest" | "run" | "bench" | "package" | "test-guard-page"
+            | "test-wx"),
+        ) => (cmd, &raw_args[1..]),
         Some("--elf-only") => ("build", &raw_args[1..]),
         Some("--bench") => ("bench", &raw_args[1..]),
         Some(_) => ("run", &raw_args[..]),
@@ -1098,6 +1161,7 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
             assets,
         },
         "test-guard-page" => Subcommand::TestGuardPage { assets },
+        "test-wx" => Subcommand::TestWx { assets },
         _ => unreachable!(),
     }
 }
@@ -1177,6 +1241,13 @@ fn main() {
             let initfs_img = root.join("target").join("initfs.img");
             pack_initfs(&assets_dir, &initfs_img);
             run_guard_page_test(&kernel_elf, &initfs_img);
+        }
+        Subcommand::TestWx { assets } => {
+            let (kernel_elf, _) = build_kernel(&root, true, &["wx-test"]);
+            let assets_dir = resolve_path(&root, &assets);
+            let initfs_img = root.join("target").join("initfs.img");
+            pack_initfs(&assets_dir, &initfs_img);
+            run_wx_test(&kernel_elf, &initfs_img);
         }
     }
 }
