@@ -6,7 +6,9 @@ use core::mem::ManuallyDrop;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+#[cfg(feature = "selftest")]
+use core::task::Poll;
+use core::task::{Context, RawWaker, RawWakerVTable, Waker};
 use spin::Mutex;
 
 use crate::time;
@@ -161,6 +163,7 @@ impl Executor {
     }
 
     /// Drives `poll_io()`, expired timers, and ready tasks until all spawned tasks complete.
+    #[cfg(feature = "selftest")]
     pub fn run_until_complete_with<F: FnMut()>(&mut self, mut poll_io: F) {
         while self.active_tasks > 0 {
             poll_io();
@@ -198,6 +201,7 @@ impl Executor {
     }
 
     /// Drives expired timers and ready tasks until all spawned tasks complete.
+    #[cfg(feature = "selftest")]
     pub fn run_until_complete(&mut self) {
         self.run_until_complete_with(|| {});
     }
@@ -241,10 +245,12 @@ impl Executor {
 }
 
 /// Future that yields control back to the cooperative executor once.
+#[cfg(feature = "selftest")]
 pub struct YieldNow {
     yielded: bool,
 }
 
+#[cfg(feature = "selftest")]
 impl Future for YieldNow {
     type Output = ();
 
@@ -260,6 +266,7 @@ impl Future for YieldNow {
 }
 
 /// Cooperatively yields to other ready tasks for one executor turn.
+#[cfg(feature = "selftest")]
 pub fn yield_now() -> YieldNow {
     YieldNow { yielded: false }
 }

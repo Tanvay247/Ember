@@ -39,10 +39,16 @@ pub fn spawn_server(executor: &mut Executor) {
     }
     let ready_us = time::now_us();
     BOOT_READY_US.store(ready_us, Ordering::Relaxed);
+    let mode = if cfg!(feature = "selftest") {
+        "selftest"
+    } else {
+        "production"
+    };
     println!(
-        "[BOOT] Cold-start ready in {}.{:03}ms",
+        "[BOOT] Cold-start ready in {}.{:03}ms (mode={})",
         ready_us / 1000,
-        ready_us % 1000
+        ready_us % 1000,
+        mode
     );
     println!(
         "[HTTP] Async HTTP/1.1 server listening on 10.0.2.15:{} ({} concurrent workers)",

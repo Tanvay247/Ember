@@ -117,6 +117,7 @@ static ALLOCATOR: HybridAllocator = HybridAllocator::new();
 
 pub struct AllocatorStats {
     pub slab_allocs: u64,
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     pub slab_deallocs: u64,
     pub fallback_allocs: u64,
 }

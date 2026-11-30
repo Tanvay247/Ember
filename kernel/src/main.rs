@@ -4,10 +4,13 @@
 
 extern crate alloc;
 
+#[cfg(feature = "selftest")]
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "selftest")]
+use core::sync::atomic::AtomicUsize;
 use x86_64::instructions::interrupts as x86_interrupts;
 use x86_64::VirtAddr;
 
@@ -52,8 +55,11 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     interrupts::init_idt();
     println!("[BOOT] IDT initialized");
 
-    x86_interrupts::int3();
-    println!("[BOOT] Returned cleanly from int3 breakpoint");
+    #[cfg(feature = "selftest")]
+    {
+        x86_interrupts::int3();
+        println!("[BOOT] Returned cleanly from int3 breakpoint");
+    }
 
     let pvh_info = unsafe { pvh::PvhBootInfo::parse(start_info_addr) }
         .expect("failed to parse PVH hvm_start_info");
@@ -85,6 +91,32 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
         allocator::HEAP_START
     );
 
+    #[cfg(feature = "selftest")]
+    run_heap_selftest();
+
+    let devices = virtio::probe_and_init_devices(pvh_info.cmdline);
+    let mut virtio_blk = devices.blk.expect("virtio-blk device missing");
+    let virtio_net = devices.net.expect("virtio-net device missing");
+
+    initfs::mount(&mut virtio_blk);
+
+    // Reset DMA stats after heap-backed virtio-blk reads so networking stats prove 0 bounce copies.
+    virtio::reset_dma_stats();
+    net::init_stack(virtio_net);
+
+    #[cfg(feature = "selftest")]
+    net::run_ping_test();
+
+    let mut exec = executor::Executor::new();
+    #[cfg(feature = "selftest")]
+    run_async_selftest(&mut exec);
+
+    http::spawn_server(&mut exec);
+    exec.run_forever_with(net::poll);
+}
+
+#[cfg(feature = "selftest")]
+fn run_heap_selftest() {
     let heap_value = Box::new(42u64);
     println!("[HEAP] Box<u64> = {} at {:p}", *heap_value, heap_value);
 
@@ -110,18 +142,10 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
         "[HEAP] Hybrid slab+fallback tests passed (slab_allocs={}, slab_deallocs={}, fallback_allocs={})",
         alloc_stats.slab_allocs, alloc_stats.slab_deallocs, alloc_stats.fallback_allocs
     );
+}
 
-    let devices = virtio::probe_and_init_devices(pvh_info.cmdline);
-    let mut virtio_blk = devices.blk.expect("virtio-blk device missing");
-    let virtio_net = devices.net.expect("virtio-net device missing");
-
-    initfs::mount(&mut virtio_blk);
-
-    // Reset DMA stats after heap-backed virtio-blk reads so networking stats prove 0 bounce copies.
-    virtio::reset_dma_stats();
-    net::run_ping_test_and_init_stack(virtio_net);
-
-    let mut exec = executor::Executor::new();
+#[cfg(feature = "selftest")]
+fn run_async_selftest(exec: &mut executor::Executor) {
     let completed = Arc::new(AtomicUsize::new(0));
     let timer_10ms_done = Arc::new(AtomicBool::new(false));
 
@@ -166,9 +190,6 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     assert_eq!(completed.load(Ordering::Relaxed), 3);
     assert!(timer_10ms_done.load(Ordering::Acquire));
     println!("[ASYNC] Phase 3A intrusive executor tests passed (3/3 tasks completed)");
-
-    http::spawn_server(&mut exec);
-    exec.run_forever_with(net::poll);
 }
 
 #[panic_handler]

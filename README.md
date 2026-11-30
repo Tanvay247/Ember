@@ -83,20 +83,25 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 
 Run from the repository root:
 
-* **Build and boot in QEMU `-M microvm` (packs `assets/` into `target/initfs.img` automatically):**
+* **Build and boot in QEMU `-M microvm` (fast production boot by default; packs `assets/` into `target/initfs.img`):**
   ```sh
   cargo run -- run
   # or simply:
   cargo run
   ```
-* **Compile only the PVH kernel ELF and verify `PT_NOTE` (`--release` optional):**
+* **Compile only the PVH kernel ELF and verify `PT_NOTE` (`--release` / `--selftest` optional):**
   ```sh
   cargo run -- build --release
   ```
 * **Run the automated 4-thread HTTP/1.1 zero-copy benchmark + `initfs` + Prometheus checks:**
   ```sh
+  # Fast production build (~5.3 ms cold start on QEMU TCG)
   cargo run -- bench
+
+  # Full self-test build (adds int3, heap/slab tests, 3x ICMP ping, and 50 ms async timer checks)
+  cargo run -- bench --selftest
   ```
+  > *Fast Boot vs. `--selftest`:* By default (`production` mode), Ember skips synthetic startup traps, heap allocation smoke loops, ICMP ping waits, and timer tests so HTTP traffic starts in **< 6 ms**. Pass `--selftest` to `build`, `run`, `bench`, or `package` to enable Cargo's `selftest` feature and run all boot diagnostics.
   > *Note on macOS vs. Linux:* On Apple Silicon macOS, QEMU runs `x86_64` code under **TCG** (pure software CPU emulation), while **Firecracker** on Linux runs natively on hardware via **KVM** (*Kernel-based Virtual Machine* — direct hardware virtualization).
 * **Package a production Firecracker + OCI deployment bundle into `dist/`:**
   ```sh
@@ -107,9 +112,10 @@ Run from the repository root:
   ```sh
   ./dist/run-firecracker.sh
   ```
-* **Type-check the kernel crate standalone:**
+* **Type-check the kernel crate standalone (both production and selftest modes):**
   ```sh
   cd kernel && cargo check
+  cd kernel && cargo check --features selftest
   ```
 * **Test HTTP endpoints from another terminal while QEMU is running:**
   ```sh
@@ -128,6 +134,15 @@ Run from the repository root:
 ## Verified QEMU `microvm` Benchmark Output (`cargo run -- bench`)
 
 ```text
+Hello from ring0 (Ember microVM unikernel)
+[BOOT] GDT initialized
+[BOOT] IDT initialized
+[PVH] magic=0x336ec578 version=1 memmap_entries=6
+[PVH] cmdline = "console=ttyS0 virtio_mmio.device=512@0xfeb00e00:12 virtio_mmio.device=512@0xfeb00c00:11"
+[MEM] Usable regions: 2, total usable RAM: 127 MiB (130687 KiB)
+[MEM] Frame allocator start: 0x1bc000
+[TIME] Monotonic TSC clock initialized (1000 ticks/us)
+[HEAP] Initialized 1024 KiB at 0x444444440000
 [VIRTIO] mmio@0xfeb00e00 size=512 irq=12 version=Legacy type=Network
 [VIRTIO-NET] MAC = 52:54:00:12:34:56
 [VIRTIO] mmio@0xfeb00c00 size=512 irq=11 version=Legacy type=Block
@@ -138,27 +153,23 @@ Run from the repository root:
 [INITFS]   /config.json (64 bytes)
 [INITFS]   /index.html (552 bytes)
 [NET] Interface up: ip=10.0.2.15/24 gw=10.0.2.2 mac=52:54:00:12:34:56
-[NET] ICMP echo reply from 10.0.2.2: seq=1 bytes=10 (OK)
-[NET] ICMP echo reply from 10.0.2.2: seq=2 bytes=10 (OK)
-[NET] ICMP echo reply from 10.0.2.2: seq=3 bytes=10 (OK)
-[NET] Phase 2/4 zero-copy ping test passed (3/3 replies, dma_zero_copy_shares=40, dma_bounce_copies=0)
-...
-[BOOT] Cold-start ready in 61.097ms
+[BOOT] Cold-start ready in 5.295ms (mode=production)
 [HTTP] Async HTTP/1.1 server listening on 10.0.2.15:80 (4 concurrent workers)
 
-=== Phase 5 Benchmark Summary (QEMU microvm TCG) ===
+=== Phase 6A Benchmark Summary (QEMU microvm TCG, mode=production) ===
+Cold-start:  5.295 ms (boot_ready_us=5295)
 Requests:    200/200 succeeded (0 errors) across 4 threads
-Elapsed:     18.13 ms
-Throughput:  11028.4 req/s
-Latency:     p50=0.31 ms, p99=2.11 ms
+Elapsed:     18.02 ms
+Throughput:  11098.7 req/s
+Latency:     p50=0.31 ms, p99=2.01 ms
 Static OK:   /static/index.html (552B), /static/config.json (64B)
-Metrics:     {"uptime_ms":91,"boot_ready_us":61097,"requests_served":204,"workers":4,"initfs_files":3,"rx_packets":246,"tx_packets":229,"rx_bytes":26616,"tx_bytes":40112,"dma_zero_copy_shares":507,"dma_bounce_copies":0,"tx_pool_free":32,"tx_pool_capacity":32,"rx_ring_depth":32,"slab_allocs":61,"fallback_allocs":22}
-PASS: 100% zero-copy DMA verified (dma_zero_copy_shares=507, dma_bounce_copies=0, initfs_files=3)
+Metrics:     {"uptime_ms":35,"boot_ready_us":5295,"requests_served":204,"workers":4,"initfs_files":3,"rx_packets":247,"tx_packets":226,"rx_bytes":26672,"tx_bytes":39955,"dma_zero_copy_shares":505,"dma_bounce_copies":0,"tx_pool_free":32,"tx_pool_capacity":32,"rx_ring_depth":32,"slab_allocs":33,"fallback_allocs":21}
+PASS: 100% zero-copy DMA verified (dma_zero_copy_shares=505, dma_bounce_copies=0, initfs_files=3)
 ```
 
 ---
 
-## Cloud Unikernel Roadmap (v0.1 Complete)
+## Cloud Unikernel Roadmap (v0.1 + Phase 6A Complete)
 
 - [x] **Phase 1 — Ring-0 Core:** GDT/TSS/IST, IDT exception handlers, COM1 serial, frame allocator, `OffsetPageTable`, kernel heap
 - [x] **Phase 2A — PVH Direct Boot:** Linker script with `PT_NOTE` (`XEN_ELFNOTE_PHYS32_ENTRY`), 32→64-bit trampoline, `hvm_start_info` parser, QEMU `-M microvm` runner
@@ -168,10 +179,11 @@ PASS: 100% zero-copy DMA verified (dma_zero_copy_shares=507, dma_bounce_copies=0
 - [x] **Phase 3B — Async HTTP/1.1 Server (`smoltcp` TCP):** 4-worker waker-driven HTTP server forwarded to `127.0.0.1:8080`
 - [x] **Phase 4 — Zero-Copy DMA Networking, Hybrid Slab Allocator & Benchmark:** Cache-line-aligned DMA `PacketPool`, `VirtIONetRaw` (`dma_bounce_copies == 0`), `HybridAllocator` (`16..=2048` B slabs + fallback), HTTP/1.1 keep-alive & zero-alloc static routes
 - [x] **Phase 5 — Production Cloud Runtime:** Read-only `EMBERFS1` `initfs`, cold-start timing, `X-Request-Id` tracing, Prometheus metrics, `/static/*` routes, and `cargo-unikernel` CLI with Firecracker/OCI `package` bundle
+- [x] **Phase 6A — True Sub-10ms Cold-Start Mode:** Gated synthetic boot self-tests (`int3`, heap/slab smoke loops, ICMP ping, 50 ms async timer checks) behind Cargo's `selftest` feature, cutting production cold-start from `61.255 ms` to **`5.295 ms`** on QEMU TCG
 
 ## Post-v0.1 Roadmap
 
 - [ ] **WASM Guest Workload Runner:** Embed a `#![no_std]` WebAssembly runtime to run sandboxed multi-tenant functions inside Ember
-- [ ] **Firecracker KVM 1M+ pps Benchmark:** Profile hardware-virtualized KVM throughput, Local APIC interrupt-driven `hlt` idling, and sub-10 ms cold start on Linux
+- [ ] **Firecracker KVM 1M+ pps Benchmark:** Profile hardware-virtualized KVM throughput and Local APIC interrupt-driven `hlt` idling on Linux
 - [ ] **Stack Guard Page:** Unmap a 4 KiB guard page below `BOOT_STACK` for immediate page-fault isolation on stack overflow
 - [ ] **OCI Push Integration:** Automate building and pushing `dist/Containerfile` artifacts directly to OCI container registries

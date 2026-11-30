@@ -23,19 +23,23 @@ const DEFAULT_BENCH_CONCURRENCY: usize = 4;
 enum Subcommand {
     Build {
         release: bool,
+        selftest: bool,
     },
     Run {
         release: bool,
+        selftest: bool,
         port: u16,
         assets: PathBuf,
     },
     Bench {
+        selftest: bool,
         port: u16,
         requests: usize,
         concurrency: usize,
         assets: PathBuf,
     },
     Package {
+        selftest: bool,
         out: PathBuf,
         assets: PathBuf,
     },
@@ -132,7 +136,7 @@ fn verify_pvh_elf(elf_path: &Path) -> u64 {
     bytes.len() as u64
 }
 
-fn build_kernel(root: &Path, release: bool) -> (PathBuf, u64) {
+fn build_kernel(root: &Path, release: bool, selftest: bool) -> (PathBuf, u64) {
     let kernel_dir = root.join("kernel");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut build_cmd = Command::new(cargo);
@@ -144,6 +148,9 @@ fn build_kernel(root: &Path, release: bool) -> (PathBuf, u64) {
     if release {
         build_cmd.arg("--release");
     }
+    if selftest {
+        build_cmd.args(["--features", "selftest"]);
+    }
 
     let status = build_cmd
         .status()
@@ -153,6 +160,7 @@ fn build_kernel(root: &Path, release: bool) -> (PathBuf, u64) {
     }
 
     let profile = if release { "release" } else { "debug" };
+    let mode = if selftest { "selftest" } else { "production" };
     let kernel_elf = kernel_dir
         .join("target")
         .join("x86_64-unknown-none")
@@ -160,9 +168,10 @@ fn build_kernel(root: &Path, release: bool) -> (PathBuf, u64) {
         .join("ember");
     let size_bytes = verify_pvh_elf(&kernel_elf);
     println!(
-        "Kernel ELF ready (PVH): {} ({:.1} KiB, PT_NOTE verified)",
+        "Kernel ELF ready (PVH): {} ({:.1} KiB, mode={}, PT_NOTE verified)",
         kernel_elf.display(),
-        size_bytes as f64 / 1024.0
+        size_bytes as f64 / 1024.0,
+        mode
     );
     (kernel_elf, size_bytes)
 }
@@ -409,6 +418,7 @@ fn run_benchmark(
     port: u16,
     total_requests: usize,
     concurrency: usize,
+    selftest: bool,
 ) {
     assert!(concurrency > 0 && total_requests >= concurrency);
 
@@ -600,8 +610,11 @@ fn run_benchmark(
     let dma_bounce = extract_json_u64(metrics_body, "dma_bounce_copies").unwrap_or(u64::MAX);
     let boot_ready_us = extract_json_u64(metrics_body, "boot_ready_us").unwrap_or(0);
     let initfs_files = extract_json_u64(metrics_body, "initfs_files").unwrap_or(0);
+    let cold_start_ms = boot_ready_us as f64 / 1000.0;
+    let mode = if selftest { "selftest" } else { "production" };
 
-    println!("\n=== Phase 5 Benchmark Summary (QEMU microvm TCG) ===");
+    println!("\n=== Phase 6A Benchmark Summary (QEMU microvm TCG, mode={mode}) ===");
+    println!("Cold-start:  {cold_start_ms:.3} ms (boot_ready_us={boot_ready_us})");
     println!("Requests:    {succeeded}/{total_requests} succeeded ({errors} errors) across {concurrency} threads");
     println!("Elapsed:     {:.2} ms", elapsed_secs * 1000.0);
     println!("Throughput:  {:.1} req/s", rps);
@@ -630,8 +643,8 @@ fn run_benchmark(
     );
 }
 
-fn package_bundle(root: &Path, out_dir: &Path, assets_dir: &Path) {
-    let (kernel_elf, elf_bytes) = build_kernel(root, true);
+fn package_bundle(root: &Path, out_dir: &Path, assets_dir: &Path, selftest: bool) {
+    let (kernel_elf, elf_bytes) = build_kernel(root, true, selftest);
     fs::create_dir_all(out_dir)
         .unwrap_or_else(|e| panic!("failed to create {}: {e}", out_dir.display()));
 
@@ -717,7 +730,7 @@ LABEL org.opencontainers.image.description="Ember Rust-native PVH x86_64 microVM
         .map(|(name, size)| format!("{{\"name\":\"{name}\",\"bytes\":{size}}}"))
         .collect();
     let manifest_json = format!(
-        "{{\n  \"name\": \"ember\",\n  \"target\": \"x86_64-unknown-none\",\n  \"abi\": \"PVH\",\n  \"elf_file\": \"ember.elf\",\n  \"elf_bytes\": {elf_bytes},\n  \"initfs_file\": \"initfs.img\",\n  \"initfs_bytes\": {initfs_bytes},\n  \"initfs_format\": \"EMBERFS1\",\n  \"assets\": [{}]\n}}\n",
+        "{{\n  \"name\": \"ember\",\n  \"target\": \"x86_64-unknown-none\",\n  \"abi\": \"PVH\",\n  \"selftest\": {selftest},\n  \"elf_file\": \"ember.elf\",\n  \"elf_bytes\": {elf_bytes},\n  \"initfs_file\": \"initfs.img\",\n  \"initfs_bytes\": {initfs_bytes},\n  \"initfs_format\": \"EMBERFS1\",\n  \"assets\": [{}]\n}}\n",
         files_json.join(", ")
     );
     fs::write(out_dir.join("bundle-manifest.json"), manifest_json)
@@ -747,10 +760,10 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
         println!(
             "cargo-unikernel — Ember microVM build, benchmark, and packaging CLI\n\n\
              Subcommands:\n\
-               build   [--release]                                       Compile PVH ELF and verify PT_NOTE\n\
-               run     [--release] [--port 8080] [--assets assets]       Pack initfs and boot QEMU -M microvm\n\
-               bench   [--port 8080] [--requests 200] [--concurrency 4]  Run concurrent keep-alive benchmark & checks\n\
-               package [--release] [--out dist] [--assets assets]        Build release Firecracker & OCI bundle"
+               build   [--release] [--selftest]                               Compile PVH ELF and verify PT_NOTE\n\
+               run     [--release] [--selftest] [--port 8080] [--assets dir]  Pack initfs and boot QEMU -M microvm\n\
+               bench   [--selftest] [--port 8080] [--requests 200] [--concurrency 4]  Run concurrent benchmark & checks\n\
+               package [--release] [--selftest] [--out dist] [--assets dir]   Build release Firecracker & OCI bundle"
         );
         std::process::exit(0);
     }
@@ -765,6 +778,7 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
     };
 
     let mut release = false;
+    let mut selftest = false;
     let mut port = DEFAULT_PORT;
     let mut assets = PathBuf::from(DEFAULT_ASSETS);
     let mut out = PathBuf::from(DEFAULT_DIST);
@@ -775,6 +789,7 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
     while i < rest.len() {
         match rest[i].as_str() {
             "--release" => release = true,
+            "--selftest" => selftest = true,
             "--port" => {
                 port = next_arg_value(rest, &mut i, "--port")
                     .parse()
@@ -802,19 +817,25 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
     }
 
     match cmd_name {
-        "build" => Subcommand::Build { release },
+        "build" => Subcommand::Build { release, selftest },
         "run" => Subcommand::Run {
             release,
+            selftest,
             port,
             assets,
         },
         "bench" => Subcommand::Bench {
+            selftest,
             port,
             requests,
             concurrency,
             assets,
         },
-        "package" => Subcommand::Package { out, assets },
+        "package" => Subcommand::Package {
+            selftest,
+            out,
+            assets,
+        },
         _ => unreachable!(),
     }
 }
@@ -825,36 +846,42 @@ fn main() {
     let root = repo_root();
 
     match cmd {
-        Subcommand::Build { release } => {
-            let _ = build_kernel(&root, release);
+        Subcommand::Build { release, selftest } => {
+            let _ = build_kernel(&root, release, selftest);
         }
         Subcommand::Run {
             release,
+            selftest,
             port,
             assets,
         } => {
-            let (kernel_elf, _) = build_kernel(&root, release);
+            let (kernel_elf, _) = build_kernel(&root, release, selftest);
             let assets_dir = resolve_path(&root, &assets);
             let initfs_img = root.join("target").join("initfs.img");
             pack_initfs(&assets_dir, &initfs_img);
             run_interactive(&kernel_elf, &initfs_img, port);
         }
         Subcommand::Bench {
+            selftest,
             port,
             requests,
             concurrency,
             assets,
         } => {
-            let (kernel_elf, _) = build_kernel(&root, true);
+            let (kernel_elf, _) = build_kernel(&root, true, selftest);
             let assets_dir = resolve_path(&root, &assets);
             let initfs_img = root.join("target").join("initfs.img");
             pack_initfs(&assets_dir, &initfs_img);
-            run_benchmark(&kernel_elf, &initfs_img, port, requests, concurrency);
+            run_benchmark(&kernel_elf, &initfs_img, port, requests, concurrency, selftest);
         }
-        Subcommand::Package { out, assets } => {
+        Subcommand::Package {
+            selftest,
+            out,
+            assets,
+        } => {
             let out_dir = resolve_path(&root, &out);
             let assets_dir = resolve_path(&root, &assets);
-            package_bundle(&root, &out_dir, &assets_dir);
+            package_bundle(&root, &out_dir, &assets_dir, selftest);
         }
     }
 }

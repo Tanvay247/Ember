@@ -5,17 +5,23 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::{icmp, tcp};
+#[cfg(feature = "selftest")]
+use smoltcp::phy::ChecksumCapabilities;
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+#[cfg(feature = "selftest")]
+use smoltcp::socket::icmp;
+use smoltcp::socket::tcp;
 use smoltcp::time::Instant;
-use smoltcp::wire::{
-    EthernetAddress, HardwareAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr, Ipv4Address,
-};
+#[cfg(feature = "selftest")]
+use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr};
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address};
 use spin::Mutex;
 
 use crate::packet_pool::{PacketPool, SLOT_SIZE, SlotId, TX_SLOTS};
+#[cfg(feature = "selftest")]
+use crate::virtio;
 use crate::virtio::{EmberVirtioNet, NET_QUEUE_SIZE};
-use crate::{println, time, virtio};
+use crate::{println, time};
 
 static NET_STACK: Mutex<Option<NetStack>> = Mutex::new(None);
 
@@ -307,20 +313,34 @@ fn create_interface(device: &mut ZeroCopyNetDriver, mac: [u8; 6]) -> Interface {
     iface
 }
 
-/// Runs the ICMP ping test AND promotes the same live `ZeroCopyNetDriver` into `NET_STACK`,
+/// Initializes `ZeroCopyNetDriver` and promotes the live network stack into `NET_STACK`,
 /// preserving the already-posted 32 DMA RX ring descriptors with zero re-allocation.
-pub fn run_ping_test_and_init_stack(virtio_net: EmberVirtioNet) {
+pub fn init_stack(virtio_net: EmberVirtioNet) {
     let mac = virtio_net.mac_address();
     let mut device = ZeroCopyNetDriver::new(virtio_net);
-    let mut iface = create_interface(&mut device, mac);
+    let iface = create_interface(&mut device, mac);
+    let sockets = SocketSet::new(vec![]);
 
     println!(
         "[NET] Interface up: ip=10.0.2.15/24 gw=10.0.2.2 mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
     );
 
+    *NET_STACK.lock() = Some(NetStack {
+        device,
+        iface,
+        sockets,
+    });
+}
+
+/// Runs the ICMP ping self-test on the initialized `NET_STACK` and verifies zero DMA bounce copies.
+#[cfg(feature = "selftest")]
+pub fn run_ping_test() {
     const ECHO_IDENT: u16 = 0x22b;
     const PING_PAYLOAD: &[u8] = b"ember-ping";
+
+    let mut guard = NET_STACK.lock();
+    let stack = guard.as_mut().expect("NET_STACK not initialized");
 
     let rx_buf = icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 8], vec![0; 512]);
     let tx_buf = icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 8], vec![0; 512]);
@@ -329,9 +349,7 @@ pub fn run_ping_test_and_init_stack(virtio_net: EmberVirtioNet) {
         .bind(icmp::Endpoint::Ident(ECHO_IDENT))
         .expect("failed to bind ICMP socket");
 
-    let mut sockets = SocketSet::new(vec![]);
-    let icmp_handle = sockets.add(icmp_socket);
-
+    let icmp_handle = stack.sockets.add(icmp_socket);
     let gateway_ip = IpAddress::v4(10, 0, 2, 2);
     let mut replies_received = 0u16;
 
@@ -346,16 +364,18 @@ pub fn run_ping_test_and_init_stack(virtio_net: EmberVirtioNet) {
         echo_repr.emit(&mut icmp_pkt, &ChecksumCapabilities::default());
 
         {
-            let sock = sockets.get_mut::<icmp::Socket>(icmp_handle);
+            let sock = stack.sockets.get_mut::<icmp::Socket>(icmp_handle);
             sock.send_slice(&pkt_bytes, gateway_ip)
                 .expect("failed to enqueue ICMP echo request");
         }
 
         let mut got_reply = false;
         for _ in 0..500_000 {
-            iface.poll(time::smoltcp_now(), &mut device, &mut sockets);
+            stack
+                .iface
+                .poll(time::smoltcp_now(), &mut stack.device, &mut stack.sockets);
 
-            let sock = sockets.get_mut::<icmp::Socket>(icmp_handle);
+            let sock = stack.sockets.get_mut::<icmp::Socket>(icmp_handle);
             if sock.can_recv() {
                 if let Ok((data, from)) = sock.recv() {
                     if let Ok(reply_pkt) = Icmpv4Packet::new_checked(data) {
@@ -395,12 +415,7 @@ pub fn run_ping_test_and_init_stack(virtio_net: EmberVirtioNet) {
         zc_shares, bounce_copies
     );
 
-    sockets.remove(icmp_handle);
-    *NET_STACK.lock() = Some(NetStack {
-        device,
-        iface,
-        sockets,
-    });
+    stack.sockets.remove(icmp_handle);
 }
 
 /// Polls the `smoltcp` interface once and immediately releases `NET_STACK`.
