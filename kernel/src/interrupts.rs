@@ -1,9 +1,38 @@
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use lazy_static::lazy_static;
 use x86_64::structures::idt::{
     InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode,
 };
 
-use crate::{gdt, println};
+use crate::{apic, gdt, println, virtio};
+
+static NET_IRQ_PENDING: AtomicBool = AtomicBool::new(false);
+static VIRTIO_NET_IRQS: AtomicU64 = AtomicU64::new(0);
+static LAPIC_TIMER_IRQS: AtomicU64 = AtomicU64::new(0);
+static APIC_SPURIOUS_IRQS: AtomicU64 = AtomicU64::new(0);
+
+/// Hardware IRQ telemetry counters updated lock-free from IDT handlers.
+#[derive(Debug, Clone, Copy)]
+pub struct IrqStats {
+    pub virtio_net_irqs: u64,
+    pub lapic_timer_irqs: u64,
+    #[allow(dead_code)]
+    pub spurious_irqs: u64,
+}
+
+/// Returns current hardware IRQ counters.
+pub fn irq_stats() -> IrqStats {
+    IrqStats {
+        virtio_net_irqs: VIRTIO_NET_IRQS.load(Ordering::Relaxed),
+        lapic_timer_irqs: LAPIC_TIMER_IRQS.load(Ordering::Relaxed),
+        spurious_irqs: APIC_SPURIOUS_IRQS.load(Ordering::Relaxed),
+    }
+}
+
+/// Atomically consumes and clears the pending VirtIO-Net IRQ flag.
+pub fn take_net_irq_pending() -> bool {
+    NET_IRQ_PENDING.swap(false, Ordering::AcqRel)
+}
 
 lazy_static! {
     static ref IDT: InterruptDescriptorTable = {
@@ -12,7 +41,6 @@ lazy_static! {
         idt.breakpoint.set_handler_fn(breakpoint_handler);
         idt.general_protection_fault
             .set_handler_fn(general_protection_fault_handler);
-        idt.page_fault.set_handler_fn(page_fault_handler);
 
         unsafe {
             idt.double_fault
@@ -22,6 +50,10 @@ lazy_static! {
                 .set_handler_fn(page_fault_handler)
                 .set_stack_index(gdt::PAGE_FAULT_IST_INDEX);
         }
+
+        idt[apic::VIRTIO_NET_VECTOR as usize].set_handler_fn(virtio_net_irq_handler);
+        idt[apic::LAPIC_TIMER_VECTOR as usize].set_handler_fn(lapic_timer_irq_handler);
+        idt[apic::APIC_SPURIOUS_VECTOR as usize].set_handler_fn(apic_spurious_irq_handler);
 
         idt
     };
@@ -101,4 +133,22 @@ extern "x86-interrupt" fn double_fault_handler(
     _error_code: u64,
 ) -> ! {
     panic!("EXCEPTION: DOUBLE FAULT\n{:#?}", stack_frame);
+}
+
+// Lock-free, allocation-free hardware IRQ handlers (no mutexes or serial prints).
+extern "x86-interrupt" fn virtio_net_irq_handler(_stack_frame: InterruptStackFrame) {
+    let _ = virtio::ack_net_interrupt_from_isr();
+    NET_IRQ_PENDING.store(true, Ordering::Release);
+    VIRTIO_NET_IRQS.fetch_add(1, Ordering::Relaxed);
+    apic::eoi();
+}
+
+extern "x86-interrupt" fn lapic_timer_irq_handler(_stack_frame: InterruptStackFrame) {
+    LAPIC_TIMER_IRQS.fetch_add(1, Ordering::Relaxed);
+    apic::eoi();
+}
+
+extern "x86-interrupt" fn apic_spurious_irq_handler(_stack_frame: InterruptStackFrame) {
+    APIC_SPURIOUS_IRQS.fetch_add(1, Ordering::Relaxed);
+    // Spurious interrupts must not send LAPIC EOI (Intel SDM Vol. 3A).
 }

@@ -17,6 +17,7 @@ use x86_64::instructions::interrupts as x86_interrupts;
 use x86_64::VirtAddr;
 
 mod allocator;
+mod apic;
 mod boot;
 mod executor;
 mod gdt;
@@ -122,6 +123,8 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
 
     let t_virtio = time::now_us();
     let devices = virtio::probe_and_init_devices(pvh_info.cmdline);
+    let net_irq = devices.net_irq;
+    assert!(devices.net_mmio_base != 0, "virtio-net MMIO base missing");
     let mut virtio_blk = devices.blk.expect("virtio-blk device missing");
     let virtio_net = devices.net.expect("virtio-net device missing");
     let virtio_us = time::now_us().saturating_sub(t_virtio);
@@ -147,9 +150,28 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     #[cfg(feature = "selftest")]
     run_async_selftest(&mut exec);
 
+    let t_apic = time::now_us();
+    let apic_info = apic::init();
+    // Clear any pre-IRQ VirtIO status (e.g., from selftest ping) before edge-triggered routing.
+    let _ = virtio::ack_net_interrupt_from_isr();
+    apic::route_ioapic_irq(net_irq, apic::VIRTIO_NET_VECTOR, apic_info.lapic_id);
+    apic::start_periodic_timer(1_000_000);
+    let apic_us = time::now_us().saturating_sub(t_apic);
     println!(
-        "[BOOT] Stage timings (us): wx={} heap={} virtio={} initfs={} wasm={} net={}",
-        wx_us, heap_us, virtio_us, initfs_us, wasm_us, net_us
+        "[APIC] LAPIC@{:#x} (id={}, ver={:#x}) + IOAPIC@{:#x} ready (virtio-net gsi={} -> vec={:#x}, timer -> vec={:#x})",
+        apic_info.lapic_base,
+        apic_info.lapic_id,
+        apic_info.lapic_version,
+        apic_info.ioapic_base,
+        net_irq,
+        apic::VIRTIO_NET_VECTOR,
+        apic::LAPIC_TIMER_VECTOR
+    );
+    x86_interrupts::enable();
+
+    println!(
+        "[BOOT] Stage timings (us): wx={} heap={} virtio={} initfs={} wasm={} net={} apic={}",
+        wx_us, heap_us, virtio_us, initfs_us, wasm_us, net_us, apic_us
     );
     http::spawn_server(&mut exec);
     exec.run_forever_with(net::poll);

@@ -14,12 +14,15 @@ use crate::memory;
 const IDENTITY_MAP_LIMIT: u64 = 0x1_0000_0000;
 const BLK_TEST_SIGNATURE: &[u8] = b"EMBERFS1";
 pub const NET_QUEUE_SIZE: usize = 64;
+const VIRTIO_MMIO_INTERRUPT_STATUS_OFFSET: u64 = 0x60;
+const VIRTIO_MMIO_INTERRUPT_ACK_OFFSET: u64 = 0x64;
 
 pub type EmberVirtioNet = VirtIONetRaw<EmberHal, MmioTransport<'static>, NET_QUEUE_SIZE>;
 pub type EmberVirtioBlk = VirtIOBlk<EmberHal, MmioTransport<'static>>;
 
 static DMA_ZERO_COPY_SHARES: AtomicU64 = AtomicU64::new(0);
 static DMA_BOUNCE_COPIES: AtomicU64 = AtomicU64::new(0);
+static NET_MMIO_BASE: AtomicU64 = AtomicU64::new(0);
 
 /// Returns `(dma_zero_copy_shares, dma_bounce_copies)` observed by `EmberHal::share`.
 pub fn dma_stats() -> (u64, u64) {
@@ -35,9 +38,32 @@ pub fn reset_dma_stats() {
     DMA_BOUNCE_COPIES.store(0, Ordering::Relaxed);
 }
 
+/// Acknowledges any pending `virtio-net` MMIO interrupt directly without taking locks.
+///
+/// Safe to invoke both from the IDT interrupt handler (`IF=0`) and during pre-enable cleanup.
+#[inline]
+pub fn ack_net_interrupt_from_isr() -> u32 {
+    let base = NET_MMIO_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return 0;
+    }
+
+    // SAFETY: `NET_MMIO_BASE` is verified to lie inside the 4 GiB identity map before being stored.
+    unsafe {
+        let status =
+            core::ptr::read_volatile((base + VIRTIO_MMIO_INTERRUPT_STATUS_OFFSET) as *const u32);
+        if status != 0 {
+            core::ptr::write_volatile((base + VIRTIO_MMIO_INTERRUPT_ACK_OFFSET) as *mut u32, status);
+        }
+        status
+    }
+}
+
 /// Initialized VirtIO devices discovered from the PVH command line.
 pub struct VirtioDevices {
     pub net: Option<EmberVirtioNet>,
+    pub net_mmio_base: u64,
+    pub net_irq: u32,
     pub blk: Option<EmberVirtioBlk>,
 }
 
@@ -187,6 +213,8 @@ pub fn probe_and_init_devices(cmdline: &str) -> VirtioDevices {
     );
 
     let mut net_dev = None;
+    let mut net_mmio_base = 0u64;
+    let mut net_irq = 0u32;
     let mut blk_dev = None;
 
     for dev in devices {
@@ -203,13 +231,17 @@ pub fn probe_and_init_devices(cmdline: &str) -> VirtioDevices {
 
         match dev_type {
             DeviceType::Network => {
-                let net = EmberVirtioNet::new(transport)
+                let mut net = EmberVirtioNet::new(transport)
                     .expect("failed to initialize virtio-net");
+                net.enable_interrupts();
                 let mac = net.mac_address();
                 println!(
                     "[VIRTIO-NET] MAC = {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                     mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
                 );
+                NET_MMIO_BASE.store(dev.base, Ordering::Release);
+                net_mmio_base = dev.base;
+                net_irq = dev.irq;
                 net_dev = Some(net);
             }
             DeviceType::Block => {
@@ -245,6 +277,8 @@ pub fn probe_and_init_devices(cmdline: &str) -> VirtioDevices {
 
     VirtioDevices {
         net: net_dev,
+        net_mmio_base,
+        net_irq,
         blk: blk_dev,
     }
 }

@@ -719,6 +719,8 @@ fn run_benchmark(
         prom_hdr.starts_with("HTTP/1.1 200 OK")
             && prom_hdr.contains("Content-Type: text/plain; version=0.0.4")
             && prom_body.contains("ember_dma_bounce_copies_total 0")
+            && prom_body.contains("ember_virtio_net_irqs_total")
+            && prom_body.contains("ember_lapic_timer_irqs_total")
             && prom_body.contains(&expected_prom_initfs)
             && prom_body.contains("ember_wasm_compile_us")
             && prom_body.contains("ember_wasm_invocations_total 2")
@@ -761,6 +763,8 @@ fn run_benchmark(
     let wasm_invocations = extract_json_u64(metrics_body, "wasm_invocations").unwrap_or(0);
     let wasm_traps = extract_json_u64(metrics_body, "wasm_traps").unwrap_or(0);
     let wasm_host_calls = extract_json_u64(metrics_body, "wasm_host_calls").unwrap_or(0);
+    let virtio_net_irqs = extract_json_u64(metrics_body, "virtio_net_irqs").unwrap_or(0);
+    let lapic_timer_irqs = extract_json_u64(metrics_body, "lapic_timer_irqs").unwrap_or(0);
     let cold_start_ms = boot_ready_us as f64 / 1000.0;
     let wasm_compile_ms = wasm_compile_us as f64 / 1000.0;
     let elf_kib = elf_bytes as f64 / 1024.0;
@@ -777,7 +781,7 @@ fn run_benchmark(
         }
     }
 
-    println!("\n=== Phase 8B Benchmark Summary (QEMU microvm TCG, mode={mode}) ===");
+    println!("\n=== Phase 9A Benchmark Summary (QEMU microvm TCG, mode={mode}) ===");
     println!("ELF size:     {elf_kib:.1} KiB ({elf_bytes} bytes)");
     println!("Cold-start:   {cold_start_ms:.3} ms (boot_ready_us={boot_ready_us})");
     println!("WASM compile: {wasm_compile_ms:.3} ms (lazy first request, wasm_compile_us={wasm_compile_us})");
@@ -785,6 +789,7 @@ fn run_benchmark(
     println!("Elapsed:      {:.2} ms", elapsed_secs * 1000.0);
     println!("Throughput:   {:.1} req/s", rps);
     println!("Latency:      p50={p50_ms:.2} ms, p99={p99_ms:.2} ms");
+    println!("IRQs:         virtio_net={virtio_net_irqs}, lapic_timer={lapic_timer_irqs}");
     println!("Static OK:    /static/index.html ({}B), /static/config.json ({}B)", index_body.len(), config_body.len());
     println!("WASM GET:     /wasm?a=19&b=23 -> {wasm_body}");
     println!("WASM POST:    /wasm -> {wasm_post_body}");
@@ -809,14 +814,16 @@ fn run_benchmark(
         || wasm_invocations < 2
         || wasm_host_calls < 2
         || wasm_traps < 1
+        || virtio_net_irqs == 0
+        || lapic_timer_irqs == 0
     {
         eprintln!(
-            "FAIL: invalid telemetry (dma_zc={dma_zc}, dma_bounce={dma_bounce}, boot_ready_us={boot_ready_us}, wasm_compile_us={wasm_compile_us}, initfs_files={initfs_files}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps})"
+            "FAIL: invalid telemetry (dma_zc={dma_zc}, dma_bounce={dma_bounce}, boot_ready_us={boot_ready_us}, wasm_compile_us={wasm_compile_us}, initfs_files={initfs_files}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps}, virtio_net_irqs={virtio_net_irqs}, lapic_timer_irqs={lapic_timer_irqs})"
         );
         std::process::exit(1);
     }
     println!(
-        "\nPASS: 100% zero-copy DMA + Rust-WASM guest verified (dma_zero_copy_shares={dma_zc}, dma_bounce_copies=0, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps})"
+        "\nPASS: 100% zero-copy DMA + hardware IRQs + Rust-WASM guest verified (dma_zero_copy_shares={dma_zc}, dma_bounce_copies=0, virtio_net_irqs={virtio_net_irqs}, lapic_timer_irqs={lapic_timer_irqs}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps})"
     );
 }
 

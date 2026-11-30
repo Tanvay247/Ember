@@ -420,6 +420,7 @@ pub fn run_ping_test() {
 
 /// Polls the `smoltcp` interface once and immediately releases `NET_STACK`.
 pub fn poll() {
+    let _ = crate::interrupts::take_net_irq_pending();
     let mut guard = NET_STACK.lock();
     if let Some(stack) = guard.as_mut() {
         stack
