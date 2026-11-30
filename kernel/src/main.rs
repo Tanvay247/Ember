@@ -2,20 +2,33 @@
 #![no_std]
 #![no_main]
 
-use bootloader_api::{entry_point, BootInfo};
+extern crate alloc;
+
+use alloc::{boxed::Box, format, string::String, vec::Vec};
+use bootloader_api::config::Mapping;
+use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
 use core::fmt::Write;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 use x86_64::instructions::interrupts as x86_interrupts;
+use x86_64::VirtAddr;
 
+mod allocator;
 mod gdt;
 mod interrupts;
+mod memory;
 #[macro_use]
 mod serial;
 
 static PANICKED: AtomicBool = AtomicBool::new(false);
 
-entry_point!(kernel_main);
+pub static BOOTLOADER_CONFIG: BootloaderConfig = {
+    let mut config = BootloaderConfig::new_default();
+    config.mappings.physical_memory = Some(Mapping::Dynamic);
+    config
+};
+
+entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 
 /// Halts the CPU between interrupts in an idle loop.
 pub fn halt_loop() -> ! {
@@ -30,7 +43,7 @@ pub fn halt_forever() -> ! {
     halt_loop();
 }
 
-fn kernel_main(_boot_info: &'static mut BootInfo) -> ! {
+fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     println!("[BOOT] Ember starting early init...");
 
     gdt::init();
@@ -44,6 +57,46 @@ fn kernel_main(_boot_info: &'static mut BootInfo) -> ! {
 
     x86_interrupts::int3();
     println!("[BOOT] Returned cleanly from int3 breakpoint");
+
+    memory::print_memory_summary(&boot_info.memory_regions);
+
+    let phys_mem_offset = VirtAddr::new(
+        boot_info
+            .physical_memory_offset
+            .into_option()
+            .expect("bootloader did not map physical memory"),
+    );
+    println!(
+        "[MEM] Physical memory offset: {:#x}",
+        phys_mem_offset.as_u64()
+    );
+
+    let mut mapper = unsafe { memory::init(phys_mem_offset) };
+    let mut frame_allocator =
+        unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_regions) };
+
+    allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap initialization failed");
+    println!(
+        "[HEAP] Initialized {} KiB at {:#x}",
+        allocator::HEAP_SIZE / 1024,
+        allocator::HEAP_START
+    );
+
+    let heap_value = Box::new(42u64);
+    println!("[HEAP] Box<u64> = {} at {:p}", *heap_value, heap_value);
+
+    let mut numbers = Vec::with_capacity(500);
+    for i in 0..500usize {
+        numbers.push(i);
+    }
+    let sum: usize = numbers.iter().sum();
+    assert_eq!(sum, 499 * 500 / 2);
+    println!("[HEAP] Vec<usize> len={} sum={}", numbers.len(), sum);
+
+    let greeting: String = format!("Ember heap ready ({} bytes)", allocator::HEAP_SIZE);
+    println!("[HEAP] String = \"{}\"", greeting);
+
+    println!("[HEAP] Heap allocation tests passed");
 
     halt_loop();
 }

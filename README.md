@@ -1,51 +1,139 @@
 # Ember
 
-A bare-metal Rust `x86_64` unikernel built on `bootloader_api` `0.11`, focused on clean early-boot safety, minimal overhead, and fast iteration in QEMU.
+## What is Ember?
 
-## Workspace Layout
+**Ember** is a small, early-stage operating system **kernel** (the core program that controls a computer's hardware) written from scratch in Rust for `x86_64` PCs.
+
+Unlike normal apps that run inside Windows, macOS, or Linux, Ember runs **bare-metal** — directly on the computer's hardware with no underlying operating system beneath it. Right now, Ember boots cleanly in **QEMU** (a program that pretends to be a real PC so we can safely test our OS), sets up core CPU safety tables, prints diagnostic messages, and tests physical memory allocation.
+
+---
+
+## Why Rust?
+
+* **Memory safety without guesswork:** Rust catches whole classes of memory bugs at compile time, before the kernel ever runs.
+* **No garbage collector:** There is no background runtime pausing the system to clean up memory, which keeps behavior predictable.
+* **Direct hardware control:** Rust lets us talk directly to CPU registers and hardware ports when needed (`unsafe` blocks stay small and isolated).
+* **`no_std` support:** **`no_std`** means building without Rust's standard library (which expects an existing OS for files, threads, and heap memory), so our code can run straight on bare metal.
+
+---
+
+## What Works Right Now (Verified)
+
+Every item below is built and verified in the current codebase:
+
+* **Booting in QEMU via a Bootloader:** Uses a **bootloader** (a small startup program that loads our kernel into memory when the PC turns on — specifically `bootloader` `0.11`) to package a bootable disk image (`boot-bios.img`) and launch it in **QEMU** (a virtual PC emulator).
+* **CPU Setup with GDT and TSS:** Initializes the **GDT** (*Global Descriptor Table* — a table that tells the CPU which memory segments hold kernel code and data) and **TSS** (*Task State Segment* — a CPU structure holding a dedicated emergency stack so a severe crash doesn't overflow the main stack), and cleanly reloads CPU segment registers (`CS`, `SS`, `DS`, `ES`).
+* **Catching CPU Errors with the IDT:** Sets up the **IDT** (*Interrupt Descriptor Table* — a lookup table telling the CPU which function to run when an event or error happens) with handlers for:
+  * **Breakpoints (`int3`):** Intentional pause/test traps triggered by the CPU.
+  * **Double faults:** Critical backup errors caught on a separate emergency stack.
+  * **General protection faults & page faults:** Illegal CPU or memory access errors that print diagnostic details and halt safely.
+* **Printing Logs over Serial (UART):** Sends text logs over the **serial/UART** port (a simple, reliable hardware text port at `COM1` / `0x3F8` that QEMU prints straight to your terminal). Writes temporarily pause **interrupts** (signals that pause the CPU to handle urgent events) so two parts of the kernel never get stuck waiting on the same lock.
+* **Safe Crash Handling (`#[panic_handler]`):** If the kernel panics, it disables interrupts, avoids recursive panic loops, safely breaks any held serial lock, prints `[KERNEL PANIC]` with the error details, and puts the CPU to sleep (`hlt`).
+* **Physical Memory Map & Frame Allocation:** Reads the hardware memory map passed by the bootloader, prints how much usable RAM is available, and allocates 4 KiB physical memory **frames** (fixed 4,096-byte chunks of physical RAM) sequentially via `BootInfoFrameAllocator` (skipping low memory below 1 MiB).
+* **Virtual Memory Paging & Kernel Heap (`Box`, `Vec`, `String`):** Uses **paging** (a CPU system that translates fake "virtual" addresses into real "physical" RAM addresses) via `OffsetPageTable` (`bootloader_api` maps all physical RAM at a dynamic offset), maps a 100 KiB heap at `0x4444_4444_0000`, and enables Rust's `alloc` types (`Box`, `Vec`, `String`) using `linked_list_allocator`. Crash and interrupt handlers stay heap-free so they can never deadlock on the heap lock.
+
+---
+
+## Project Folder Structure
 
 ```text
 .
-├── Cargo.toml                  # Host workspace (tools/make_image, excludes kernel)
-├── rust-toolchain.toml         # Pinned nightly-2026-05-22 + x86_64-unknown-none + llvm-tools-preview
+├── Cargo.toml                  # Workspace config for host tools (keeps the bare-metal kernel separate)
+├── rust-toolchain.toml         # Pins the exact nightly Rust compiler, target, and tools needed to build
 ├── kernel/
-│   ├── .cargo/config.toml      # Sets default target = "x86_64-unknown-none"
-│   ├── Cargo.toml              # ember kernel crate (#![no_std], #![no_main])
+│   ├── .cargo/config.toml      # Tells Cargo to compile the kernel for bare-metal x86_64 (`x86_64-unknown-none`)
+│   ├── Cargo.toml              # Kernel dependencies (`bootloader_api`, `x86_64`, `uart_16550`, `spin`, `lazy_static`, `linked_list_allocator`)
 │   └── src/
-│       ├── main.rs             # Entry point, boot checkpoints, panic handler, hlt loops
-│       ├── gdt.rs              # GDT (code/data/TSS), IST double-fault stack, segment reloads
-│       ├── interrupts.rs       # IDT (breakpoint, double fault, GPF, page fault)
-│       └── serial.rs           # Interrupt-safe COM1 (0x3F8) serial macros
+│       ├── main.rs             # Kernel entry point, bootloader config, boot checkpoints, heap tests, panic handler
+│       ├── allocator.rs        # Maps the 100 KiB kernel heap and sets up the global `#[global_allocator]`
+│       ├── gdt.rs              # Sets up the GDT, TSS, and emergency double-fault stack
+│       ├── interrupts.rs       # Sets up the IDT and handlers for breakpoints, double faults, GPFs, and page faults
+│       ├── memory.rs           # Initializes `OffsetPageTable`, summarizes RAM, and implements `BootInfoFrameAllocator`
+│       └── serial.rs           # Provides `print!` and `println!` macros over the COM1 serial port
 └── tools/
-    └── make_image/             # Host tool: builds kernel, writes boot-bios.img, runs QEMU
+    └── make_image/
+        ├── Cargo.toml          # Dependencies for the host disk-image builder (`bootloader` 0.11)
+        └── src/main.rs         # Builds the kernel, creates `boot-bios.img`, and launches QEMU
 ```
 
-## Toolchain & Build
+---
 
-Ember targets Rust's built-in `x86_64-unknown-none` target and pins `nightly-2026-05-22` (with `x86_64-unknown-none` and `llvm-tools-preview`) in `rust-toolchain.toml`.
+## How to Run Ember
 
-Build the kernel, generate `boot-bios.img`, and boot in QEMU (`-serial stdio -display none -no-reboot`):
+### Prerequisites
 
-```sh
-cargo run
+* **Rust (`rustup`):** Install Rust via [rustup.rs](https://rustup.rs/). The included `rust-toolchain.toml` file automatically installs and selects the exact pinned nightly compiler (`nightly-2026-05-22`), the bare-metal `x86_64-unknown-none` target, and `llvm-tools-preview`.
+* **QEMU:** Install `qemu-system-x86_64` (for example, `brew install qemu` on macOS or your Linux distro's QEMU package).
+
+### Commands
+
+Run these from the root of the repository:
+
+* **Build the kernel, create `boot-bios.img`, and boot it in QEMU:**
+  ```sh
+  cargo run
+  ```
+* **Only build the kernel and `boot-bios.img` (without starting QEMU):**
+  ```sh
+  cargo run -- --image-only
+  ```
+* **Build in release (optimized) mode and boot in QEMU:**
+  ```sh
+  cargo run -- --release
+  ```
+* **Quickly type-check just the kernel code for errors:**
+  ```sh
+  cd kernel && cargo check
+  ```
+
+> **Exiting QEMU:** Once Ember finishes its startup checks, it puts the virtual CPU to sleep to save host CPU. Press **`Ctrl+C`** in your terminal to stop QEMU and return to the prompt.
+
+---
+
+## What You Will See When It Boots
+
+After the bootloader finishes loading Ember, you will see serial output like this in your terminal:
+
+```text
+[BOOT] Ember starting early init...
+[BOOT] GDT initialized
+[BOOT] IDT initialized
+[BOOT OK]
+Ember kernel initialized
+EXCEPTION: BREAKPOINT
+InterruptStackFrame {
+    instruction_pointer: VirtAddr(
+        0x1000000eb41,
+    ),
+    code_segment: 8,
+    cpu_flags: 0x6,
+    stack_pointer: VirtAddr(
+        0x18000014d18,
+    ),
+    stack_segment: 16,
+}
+[BOOT] Returned cleanly from int3 breakpoint
+[MEM] Usable regions: 3, total usable RAM: 120 MiB (123067 KiB)
+[MEM] Physical memory offset: 0x28000000000
+[HEAP] Initialized 100 KiB at 0x444444440000
+[HEAP] Box<u64> = 42 at 0x444444440000
+[HEAP] Vec<usize> len=500 sum=124750
+[HEAP] String = "Ember heap ready (102400 bytes)"
+[HEAP] Heap allocation tests passed
 ```
 
-Additional commands:
+**What this output proves:**
+* **Early CPU setup worked:** The kernel initialized serial logging, loaded its GDT and IDT, and printed `[BOOT OK]` without crashing or reboot-looping.
+* **Interrupt handling works end-to-end:** Triggering a test `int3` breakpoint jumped into our IDT handler, printed the CPU register state, and returned cleanly back to `kernel_main`.
+* **Paging and heap allocation work:** Ember read the bootloader's physical memory map and dynamic physical memory offset (`0x28000000000`), mapped a 100 KiB heap at `0x444444440000`, and successfully allocated a `Box<u64>`, a 500-element `Vec<usize>`, and a formatted `String`.
 
-```sh
-cargo run -- --image-only   # Build kernel and boot-bios.img without launching QEMU
-cargo run -- --release      # Build kernel in release mode and boot
-cd kernel && cargo check    # Type-check the kernel crate standalone
-```
+---
 
-## Current Status
+## Roadmap (What We Plan to Build Next)
 
-- [x] Bare-metal `x86_64-unknown-none` kernel foundation (`bootloader_api` 0.11)
-- [x] Isolated host `make_image` builder and single-command QEMU BIOS boot
-- [x] GDT + TSS + IST double-fault stack with full segment register reloads (`CS`, `SS`, `DS`, `ES`)
-- [x] IDT handlers for breakpoint (`int3`), double fault, general protection fault, and page fault
-- [x] Deadlock-free COM1 serial output (`without_interrupts`) and panic handler
-- [ ] Physical memory map & frame allocator
-- [ ] Heap allocator
-- [ ] Async executor
-- [ ] Virtio networking
+Everything below is **Planned / Not Yet Built**:
+
+- [ ] **Timer & keyboard drivers** *(Planned — configure hardware interrupt controllers to handle clock ticks and keyboard input)*
+- [ ] **Multitasking / async executor** *(Planned — switch between or cooperatively run multiple tasks)*
+- [ ] **Basic shell or text UI** *(Planned — an interactive prompt over serial or screen output)*
+- [ ] **Filesystem & Virtio storage/networking** *(Planned — read/write files and talk to virtual disk/network devices)*
