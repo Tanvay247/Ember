@@ -10,7 +10,7 @@ lazy_static = { version = "1.4", features = ["spin_no_std"] }
 spin = "0.9"
 linked_list_allocator = "0.10"
 virtio-drivers = { version = "0.13", default-features = false, features = ["alloc"] }
-smoltcp = { version = "0.14", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-icmp", "socket-tcp", "socket-udp", "auto-icmp-echo-reply"] }
+smoltcp = { version = "0.14", default-features = false, features = ["alloc", "async", "medium-ethernet", "proto-ipv4", "socket-icmp", "socket-tcp", "socket-udp", "auto-icmp-echo-reply"] }
 
 [profile.dev]
 panic = "abort"

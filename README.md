@@ -27,7 +27,8 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 * **VirtIO-MMIO Discovery (`virtio-net` & `virtio-blk`):** Parses `virtio_mmio.device=...` entries from the PVH command line (supporting both QEMU byte sizes and Firecracker `K`/`M` sizes), probes each MMIO device via `virtio-drivers`, implements a DMA `Hal` (zero-copy for identity-mapped RAM and safe bounce buffers for heap buffers), logs the `virtio-net` MAC address, and verifies `virtio-blk` sector `0` reads (`EMBER-VIRTIO-BLK-OK`).
 * **`smoltcp` IPv4/ARP/ICMP Networking & Live Ping:** Wraps `VirtIONet` in a `smoltcp::phy::Device` adapter (recycling every RX buffer back to the ring), configures IPv4 `10.0.2.15/24` with default gateway `10.0.2.2`, resolves ARP automatically, and verifies 3 live ICMP Echo Request/Reply round-trips (`seq = 1..3`) with `auto-icmp-echo-reply` active.
 * **Cooperative `async/await` Executor & Monotonic Timer:** Implements a custom zero-allocation-on-wake intrusive FIFO executor (`Task` nodes linked directly via `RawWakerVTable` and `NonNull<Task>`, with zero external async crates) paired with an `_rdtsc()` monotonic clock (`time::sleep_ms`, `time::poll_timers`, and `executor::yield_now`).
-* **Direct `microvm` Runner (`tools/make_image`):** Builds the PVH ELF with zero external Rust crates, writes a 64 KiB test disk image in `target/virtio-blk-test.img`, and launches QEMU `-M microvm` with both `virtio-net-device` and `virtio-blk-device` attached so QEMU injects both `virtio_mmio.device=...` entries into the PVH command line.
+* **Live Async HTTP/1.1 Server:** Runs 4 concurrent async worker tasks on port `80` (`AsyncTcpSocket` backed by `smoltcp` `register_recv_waker`/`register_send_waker`), serving `GET /`, `GET /health`, `GET /metrics` (live `uptime_ms` and `requests_served`), and `404`/`400` responses, then cleanly flushing and recycling sockets.
+* **Direct `microvm` Runner (`tools/make_image`):** Builds the PVH ELF with zero external Rust crates, writes a 64 KiB test disk image in `target/virtio-blk-test.img`, and launches QEMU `-M microvm` with `virtio-net-device` (`hostfwd=tcp:127.0.0.1:8080-:80`) and `virtio-blk-device` attached.
 
 ---
 
@@ -51,9 +52,10 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 │       ├── memory.rs           # OffsetPageTable setup, PVH memory summary, PvhFrameAllocator & DMA allocator
 │       ├── allocator.rs        # Maps 1 MiB kernel heap and initializes #[global_allocator]
 │       ├── virtio.rs           # VirtIO-MMIO cmdline parser, EmberHal DMA bridge, virtio-net & virtio-blk init
-│       ├── net.rs              # smoltcp Device adapter, IPv4 interface, and live ICMP ping test
+│       ├── net.rs              # smoltcp Device adapter, shared NetStack, AsyncTcpSocket, and ICMP ping test
+│       ├── http.rs             # 4-worker async HTTP/1.1 server (/, /health, /metrics)
 │       ├── time.rs             # Monotonic TSC clock (CPUID/fallback), timer queue, and sleep_ms future
-│       ├── executor.rs         # Custom intrusive FIFO async/await executor, RawWakerVTable, and yield_now
+│       ├── executor.rs         # Custom intrusive FIFO async/await executor (run_until_complete & run_forever_with)
 │       └── serial.rs           # Interrupt-safe COM1 (0x3F8) print! / println! macros
 └── tools/
     └── make_image/
@@ -89,6 +91,12 @@ Run from the repository root:
 * **Type-check the kernel crate standalone:**
   ```sh
   cd kernel && cargo check
+  ```
+* **Test the live HTTP server from another terminal while QEMU is running:**
+  ```sh
+  curl -i http://127.0.0.1:8080/
+  curl -i http://127.0.0.1:8080/health
+  curl -i http://127.0.0.1:8080/metrics
   ```
 
 > **Exiting QEMU:** Ember puts the vCPU to sleep (`hlt`) after running its startup checks. Press **`Ctrl+C`** in your terminal to stop QEMU.
@@ -140,8 +148,13 @@ InterruptStackFrame {
 [ASYNC] task=yield step=3
 [ASYNC] task=timer_10ms woke at 70ms (finished before timer_30ms)
 [ASYNC] task=timer_30ms woke at 89ms
-[ASYNC] task=timer_30ms completed at 109ms
+[ASYNC] task=timer_30ms completed at 98ms
 [ASYNC] Phase 3A intrusive executor tests passed (3/3 tasks completed)
+[HTTP] Async HTTP/1.1 server listening on 10.0.2.15:80 (4 concurrent workers)
+[HTTP] worker=0 GET / -> 200 OK (126B, total=1)
+[HTTP] worker=0 GET /health -> 200 OK (140B, total=2)
+[HTTP] worker=0 GET /metrics -> 200 OK (140B, total=3)
+[HTTP] worker=0 GET /unknown -> 404 Not Found (105B, total=4)
 ```
 
 ---
@@ -153,6 +166,6 @@ InterruptStackFrame {
 - [x] **Phase 2B — VirtIO-MMIO Discovery & Drivers:** Parse `virtio_mmio.device=...` from PVH `cmdline`, implement `EmberHal` DMA bridge, initialize `virtio-net` & `virtio-blk`
 - [x] **Phase 2C — `smoltcp` Networking & Live Ping:** `VirtioNetDevice` adapter with RX recycling, IPv4 `10.0.2.15/24`, ARP, and 3/3 live ICMP echo replies from `10.0.2.2`
 - [x] **Phase 3A — Intrusive `async/await` Executor & Timer:** Custom intrusive FIFO `ReadyQueue`, zero-allocation `RawWakerVTable`, TSC monotonic clock, and `sleep_ms` / `yield_now`
-- [ ] **Phase 3B — Async HTTP Server (`smoltcp` TCP):** Concurrent HTTP server driven inside `Executor::run_until_complete_with`
+- [x] **Phase 3B — Async HTTP/1.1 Server (`smoltcp` TCP):** 4-worker waker-driven HTTP server forwarded to `127.0.0.1:8080`
 - [ ] **Phase 4 — Local APIC & Interrupt-Driven I/O:** Local APIC timer/EOI, VirtIO IRQ notifications, `hlt`-idling event loop, and zero-copy DMA pools
 - [ ] **Phase 5 — Firecracker Production Deployment:** Linux/KVM Firecracker boot verification, sub-10 ms cold boot profiling, and snapshot/restore

@@ -201,6 +201,43 @@ impl Executor {
     pub fn run_until_complete(&mut self) {
         self.run_until_complete_with(|| {});
     }
+
+    /// Continuously drives `poll_io()`, expired timers, and ready tasks forever.
+    pub fn run_forever_with<F: FnMut()>(&mut self, mut poll_io: F) -> ! {
+        loop {
+            poll_io();
+            time::poll_timers();
+
+            let batch = READY_QUEUE.lock().len();
+            let mut polled_any = false;
+
+            for _ in 0..batch {
+                let Some(task) = READY_QUEUE.lock().dequeue() else {
+                    break;
+                };
+                polled_any = true;
+
+                // SAFETY: Cooperative single-core polling guarantees only one mutable borrow
+                // of `task.future` at a time.
+                let future_slot = unsafe { &mut *task.future.get() };
+                let Some(future) = future_slot.as_mut() else {
+                    continue;
+                };
+
+                let waker = make_waker(Arc::clone(&task));
+                let mut cx = Context::from_waker(&waker);
+                if future.as_mut().poll(&mut cx).is_ready() {
+                    *future_slot = None;
+                    task.completed.store(true, Ordering::Release);
+                    self.active_tasks -= 1;
+                }
+            }
+
+            if !polled_any {
+                core::hint::spin_loop();
+            }
+        }
+    }
 }
 
 /// Future that yields control back to the cooperative executor once.

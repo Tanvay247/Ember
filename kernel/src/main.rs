@@ -15,6 +15,7 @@ mod allocator;
 mod boot;
 mod executor;
 mod gdt;
+mod http;
 mod interrupts;
 mod memory;
 mod net;
@@ -101,7 +102,7 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     let devices = virtio::probe_and_init_devices(pvh_info.cmdline);
     let _virtio_blk = devices.blk.expect("virtio-blk device missing");
     let virtio_net = devices.net.expect("virtio-net device missing");
-    let _virtio_net = net::run_ping_test(virtio_net);
+    let virtio_net = net::run_ping_test(virtio_net);
 
     let mut exec = executor::Executor::new();
     let completed = Arc::new(AtomicUsize::new(0));
@@ -149,7 +150,9 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     assert!(timer_10ms_done.load(Ordering::Acquire));
     println!("[ASYNC] Phase 3A intrusive executor tests passed (3/3 tasks completed)");
 
-    halt_loop();
+    net::init_stack(virtio_net);
+    http::spawn_server(&mut exec);
+    exec.run_forever_with(net::poll);
 }
 
 #[panic_handler]

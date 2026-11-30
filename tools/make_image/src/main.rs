@@ -81,6 +81,8 @@ fn main() {
     let blk_image = repo_root.join("target").join("virtio-blk-test.img");
     ensure_test_block_image(&blk_image);
 
+    println!("[HOST] HTTP forwarded at http://127.0.0.1:8080/ (Ctrl+C to stop)");
+
     let qemu_status = Command::new(qemu_binary())
         .arg("-M")
         .arg("microvm,x-option-roms=off,pit=off,pic=off,rtc=off,acpi=off,isa-serial=on,auto-kernel-cmdline=on")
@@ -91,7 +93,7 @@ fn main() {
         .arg("-append")
         .arg("console=ttyS0")
         .arg("-netdev")
-        .arg("user,id=net0")
+        .arg("user,id=net0,hostfwd=tcp:127.0.0.1:8080-:80")
         .arg("-device")
         .arg("virtio-net-device,netdev=net0")
         .arg("-drive")

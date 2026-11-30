@@ -1,16 +1,21 @@
 use alloc::vec;
 use core::cell::RefCell;
-use smoltcp::iface::{Config, Interface, SocketSet};
+use core::future::poll_fn;
+use core::task::Poll;
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::icmp;
+use smoltcp::socket::{icmp, tcp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{
     EthernetAddress, HardwareAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr, Ipv4Address,
 };
+use spin::Mutex;
 use virtio_drivers::device::net::RxBuffer;
 
 use crate::virtio::EmberVirtioNet;
 use crate::{println, time};
+
+static NET_STACK: Mutex<Option<NetStack>> = Mutex::new(None);
 
 /// `smoltcp::phy::Device` adapter around `virtio_drivers::device::net::VirtIONet`.
 pub struct VirtioNetDevice {
@@ -114,14 +119,17 @@ impl Device for VirtioNetDevice {
     }
 }
 
-/// Brings up the IPv4 interface (`10.0.2.15/24`, gw `10.0.2.2`) and verifies 3 ICMP pings.
-pub fn run_ping_test(net: EmberVirtioNet) -> EmberVirtioNet {
-    let mac = net.mac_address();
-    let hw_addr = HardwareAddress::Ethernet(EthernetAddress(mac));
-    let mut device = VirtioNetDevice::new(net);
+/// Shared network stack holding the VirtIO device, IPv4 interface, and socket table.
+pub struct NetStack {
+    device: VirtioNetDevice,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+}
 
+fn create_interface(device: &mut VirtioNetDevice, mac: [u8; 6]) -> Interface {
+    let hw_addr = HardwareAddress::Ethernet(EthernetAddress(mac));
     let config = Config::new(hw_addr);
-    let mut iface = Interface::new(config, &mut device, time::smoltcp_now());
+    let mut iface = Interface::new(config, device, time::smoltcp_now());
     iface.update_ip_addrs(|addrs| {
         addrs
             .push(IpCidr::new(IpAddress::v4(10, 0, 2, 15), 24))
@@ -131,6 +139,14 @@ pub fn run_ping_test(net: EmberVirtioNet) -> EmberVirtioNet {
         .routes_mut()
         .add_default_ipv4_route(Ipv4Address::new(10, 0, 2, 2))
         .expect("failed to add default IPv4 route");
+    iface
+}
+
+/// Brings up the IPv4 interface (`10.0.2.15/24`, gw `10.0.2.2`) and verifies 3 ICMP pings.
+pub fn run_ping_test(net: EmberVirtioNet) -> EmberVirtioNet {
+    let mac = net.mac_address();
+    let mut device = VirtioNetDevice::new(net);
+    let mut iface = create_interface(&mut device, mac);
 
     println!(
         "[NET] Interface up: ip=10.0.2.15/24 gw=10.0.2.2 mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -171,8 +187,7 @@ pub fn run_ping_test(net: EmberVirtioNet) -> EmberVirtioNet {
 
         let mut got_reply = false;
         for _ in 0..500_000 {
-            // Note: with `auto-icmp-echo-reply` enabled, `iface.poll` automatically replies to
-            // incoming ICMP Echo Requests addressed to 10.0.2.15 (e.g., Firecracker TAP `ping`).
+            // With `auto-icmp-echo-reply` enabled, `iface.poll` also replies to incoming pings.
             iface.poll(time::smoltcp_now(), &mut device, &mut sockets);
 
             let sock = sockets.get_mut::<icmp::Socket>(icmp_handle);
@@ -210,4 +225,170 @@ pub fn run_ping_test(net: EmberVirtioNet) -> EmberVirtioNet {
     assert_eq!(replies_received, 3);
     println!("[NET] Phase 2 network ping test passed (3/3 replies)");
     device.dev.into_inner()
+}
+
+/// Initializes the global `NET_STACK` for async TCP/HTTP serving.
+pub fn init_stack(virtio_net: EmberVirtioNet) {
+    let mac = virtio_net.mac_address();
+    let mut device = VirtioNetDevice::new(virtio_net);
+    let iface = create_interface(&mut device, mac);
+    let sockets = SocketSet::new(vec![]);
+
+    *NET_STACK.lock() = Some(NetStack {
+        device,
+        iface,
+        sockets,
+    });
+}
+
+/// Polls the `smoltcp` interface once and immediately releases `NET_STACK`.
+pub fn poll() {
+    let mut guard = NET_STACK.lock();
+    if let Some(stack) = guard.as_mut() {
+        stack
+            .iface
+            .poll(time::smoltcp_now(), &mut stack.device, &mut stack.sockets);
+    }
+}
+
+/// Allocates a new `tcp::Socket` with the requested RX/TX capacities and registers it.
+pub fn add_tcp_socket(rx_capacity: usize, tx_capacity: usize) -> SocketHandle {
+    let rx_buffer = tcp::SocketBuffer::new(vec![0; rx_capacity]);
+    let tx_buffer = tcp::SocketBuffer::new(vec![0; tx_capacity]);
+    let socket = tcp::Socket::new(rx_buffer, tx_buffer);
+
+    let mut guard = NET_STACK.lock();
+    let stack = guard.as_mut().expect("NET_STACK not initialized");
+    stack.sockets.add(socket)
+}
+
+fn with_socket<R>(handle: SocketHandle, f: impl FnOnce(&mut tcp::Socket<'static>) -> R) -> R {
+    let mut guard = NET_STACK.lock();
+    let stack = guard.as_mut().expect("NET_STACK not initialized");
+    let socket = stack.sockets.get_mut::<tcp::Socket<'static>>(handle);
+    f(socket)
+}
+
+/// Waker-driven async TCP socket wrapper backed by `NET_STACK`.
+pub struct AsyncTcpSocket {
+    handle: SocketHandle,
+}
+
+impl AsyncTcpSocket {
+    pub fn new(rx_capacity: usize, tx_capacity: usize) -> Self {
+        Self {
+            handle: add_tcp_socket(rx_capacity, tx_capacity),
+        }
+    }
+
+    /// Listens on `port` and resolves once a client connection reaches an active/readable state.
+    pub async fn accept(&self, port: u16) {
+        poll_fn(|cx| {
+            with_socket(self.handle, |socket| match socket.state() {
+                tcp::State::Closed | tcp::State::TimeWait => {
+                    if socket.state() == tcp::State::TimeWait {
+                        socket.abort();
+                    }
+                    socket.listen(port).expect("tcp listen failed");
+                    socket.register_recv_waker(cx.waker());
+                    Poll::Pending
+                }
+                tcp::State::Listen | tcp::State::SynReceived => {
+                    socket.register_recv_waker(cx.waker());
+                    Poll::Pending
+                }
+                _ => Poll::Ready(()),
+            })
+        })
+        .await;
+    }
+
+    /// Reads available bytes into `buf`, returning `0` on EOF.
+    pub async fn read(&self, buf: &mut [u8]) -> usize {
+        poll_fn(|cx| {
+            with_socket(self.handle, |socket| {
+                if socket.can_recv() {
+                    let n = socket.recv_slice(buf).expect("tcp recv_slice failed");
+                    Poll::Ready(n)
+                } else if !socket.may_recv() {
+                    Poll::Ready(0)
+                } else {
+                    socket.register_recv_waker(cx.waker());
+                    Poll::Pending
+                }
+            })
+        })
+        .await
+    }
+
+    /// Queues all bytes in `data` onto the TCP transmit buffer.
+    pub async fn write_all(&self, mut data: &[u8]) -> Result<(), &'static str> {
+        while !data.is_empty() {
+            let written = poll_fn(|cx| {
+                with_socket(self.handle, |socket| {
+                    if !socket.may_send() {
+                        return Poll::Ready(Err("tcp socket closed before write completed"));
+                    }
+                    if socket.can_send() {
+                        let n = socket.send_slice(data).expect("tcp send_slice failed");
+                        Poll::Ready(Ok(n))
+                    } else {
+                        socket.register_send_waker(cx.waker());
+                        Poll::Pending
+                    }
+                })
+            })
+            .await?;
+
+            data = &data[written..];
+        }
+        Ok(())
+    }
+
+    /// Flushes queued TX data, sends FIN, waits briefly for peer ACK, and resets to `Closed`.
+    pub async fn flush_and_close(&self) {
+        const CLOSE_TIMEOUT_MS: u64 = 200;
+
+        let flush_deadline_us = time::now_us().saturating_add(CLOSE_TIMEOUT_MS * 1000);
+        poll_fn(|cx| {
+            with_socket(self.handle, |socket| {
+                if socket.send_queue() == 0 || !socket.may_send() {
+                    Poll::Ready(())
+                } else if time::now_us() >= flush_deadline_us {
+                    Poll::Ready(())
+                } else {
+                    socket.register_send_waker(cx.waker());
+                    time::register_timer(flush_deadline_us, cx.waker().clone());
+                    Poll::Pending
+                }
+            })
+        })
+        .await;
+
+        with_socket(self.handle, |socket| {
+            socket.close();
+        });
+
+        let close_deadline_us = time::now_us().saturating_add(CLOSE_TIMEOUT_MS * 1000);
+        poll_fn(|cx| {
+            with_socket(self.handle, |socket| match socket.state() {
+                tcp::State::Closed => Poll::Ready(()),
+                tcp::State::TimeWait => {
+                    // Remote ACKed our FIN and sent its FIN; reset immediately for reuse.
+                    socket.abort();
+                    Poll::Ready(())
+                }
+                _ if time::now_us() >= close_deadline_us => {
+                    socket.abort();
+                    Poll::Ready(())
+                }
+                _ => {
+                    socket.register_recv_waker(cx.waker());
+                    time::register_timer(close_deadline_us, cx.waker().clone());
+                    Poll::Pending
+                }
+            })
+        })
+        .await;
+    }
 }
