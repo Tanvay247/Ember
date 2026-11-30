@@ -31,6 +31,9 @@ enum Subcommand {
         selftest: bool,
         no_guest_build: bool,
         port: u16,
+        guest_ip: Option<String>,
+        guest_gw: Option<String>,
+        guest_port: Option<u16>,
         assets: PathBuf,
     },
     Bench {
@@ -44,6 +47,9 @@ enum Subcommand {
     Package {
         selftest: bool,
         no_guest_build: bool,
+        guest_ip: Option<String>,
+        guest_gw: Option<String>,
+        guest_port: Option<u16>,
         out: PathBuf,
         assets: PathBuf,
     },
@@ -57,6 +63,129 @@ enum Subcommand {
         port: u16,
         assets: PathBuf,
     },
+    TestConfig {
+        assets: PathBuf,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct NetworkSpec {
+    ip: [u8; 4],
+    prefix_len: u8,
+    gateway: [u8; 4],
+    guest_port: u16,
+}
+
+impl NetworkSpec {
+    fn qemu_default() -> Self {
+        Self {
+            ip: [10, 0, 2, 15],
+            prefix_len: 24,
+            gateway: [10, 0, 2, 2],
+            guest_port: 80,
+        }
+    }
+
+    fn firecracker_default() -> Self {
+        Self {
+            ip: [172, 16, 0, 2],
+            prefix_len: 24,
+            gateway: [172, 16, 0, 1],
+            guest_port: 80,
+        }
+    }
+
+    fn parse_ipv4(raw: &str) -> [u8; 4] {
+        let octets: Vec<u8> = raw
+            .split('.')
+            .map(|p| {
+                p.parse::<u8>()
+                    .unwrap_or_else(|_| panic!("invalid IPv4 address '{raw}'"))
+            })
+            .collect();
+        assert_eq!(octets.len(), 4, "invalid IPv4 address '{raw}'");
+        [octets[0], octets[1], octets[2], octets[3]]
+    }
+
+    fn parse_cidr(raw: &str) -> ([u8; 4], Option<u8>) {
+        if let Some((ip_part, prefix_part)) = raw.split_once('/') {
+            let ip = Self::parse_ipv4(ip_part);
+            let prefix = prefix_part
+                .parse::<u8>()
+                .unwrap_or_else(|_| panic!("invalid prefix length in '{raw}'"));
+            assert!((1..=32).contains(&prefix), "invalid prefix in '{raw}'");
+            (ip, Some(prefix))
+        } else {
+            (Self::parse_ipv4(raw), None)
+        }
+    }
+
+    fn apply_overrides(
+        &mut self,
+        guest_ip: Option<&str>,
+        guest_gw: Option<&str>,
+        guest_port: Option<u16>,
+    ) {
+        if let Some(raw_ip) = guest_ip {
+            let (ip, prefix) = Self::parse_cidr(raw_ip);
+            self.ip = ip;
+            if let Some(p) = prefix {
+                self.prefix_len = p;
+            }
+        }
+        if let Some(raw_gw) = guest_gw {
+            self.gateway = Self::parse_ipv4(raw_gw);
+        }
+        if let Some(port) = guest_port {
+            assert!(port > 0, "--guest-port must be 1..=65535");
+            self.guest_port = port;
+        }
+    }
+
+    fn fmt_ip(ip: [u8; 4]) -> String {
+        format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+    }
+
+    fn ip_str(&self) -> String {
+        Self::fmt_ip(self.ip)
+    }
+
+    fn cidr_str(&self) -> String {
+        format!("{}/{}", self.ip_str(), self.prefix_len)
+    }
+
+    fn gateway_str(&self) -> String {
+        Self::fmt_ip(self.gateway)
+    }
+
+    fn netmask_str(&self) -> String {
+        let mask_bits = if self.prefix_len == 32 {
+            !0u32
+        } else {
+            !0u32 << (32 - self.prefix_len)
+        };
+        Self::fmt_ip(mask_bits.to_be_bytes())
+    }
+
+    fn network_cidr_str(&self) -> String {
+        let mask_bits = if self.prefix_len == 32 {
+            !0u32
+        } else {
+            !0u32 << (32 - self.prefix_len)
+        };
+        let net_bits = u32::from_be_bytes(self.ip) & mask_bits;
+        format!("{}/{}", Self::fmt_ip(net_bits.to_be_bytes()), self.prefix_len)
+    }
+
+    fn boot_args_suffix(&self) -> String {
+        format!(
+            "ip={}::{}:{}::eth0:off ember.port={}",
+            self.ip_str(),
+            self.gateway_str(),
+            self.netmask_str(),
+            self.guest_port
+        )
+    }
 }
 
 fn qemu_binary() -> PathBuf {
@@ -321,12 +450,29 @@ fn pack_initfs(assets_dir: &Path, out_img: &Path) -> Vec<(String, usize)> {
     manifest
 }
 
-fn spawn_qemu_args_with_append(
+fn spawn_qemu_args_with_net(
     kernel_elf: &Path,
     initfs_img: &Path,
     port: u16,
     append: &str,
+    net: Option<&NetworkSpec>,
 ) -> Command {
+    let full_append = match net {
+        Some(spec) if !append.is_empty() => format!("{append} {}", spec.boot_args_suffix()),
+        Some(spec) => spec.boot_args_suffix(),
+        None => append.to_string(),
+    };
+    let netdev_arg = match net {
+        Some(spec) => format!(
+            "user,id=net0,net={},host={},hostfwd=tcp:127.0.0.1:{port}-{}:{}",
+            spec.network_cidr_str(),
+            spec.gateway_str(),
+            spec.ip_str(),
+            spec.guest_port
+        ),
+        None => format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:80"),
+    };
+
     let mut cmd = Command::new(qemu_binary());
     cmd.arg("-M")
         .arg("microvm,x-option-roms=off,pit=off,pic=off,rtc=off,acpi=off,isa-serial=on,auto-kernel-cmdline=on")
@@ -335,9 +481,9 @@ fn spawn_qemu_args_with_append(
         .arg("-kernel")
         .arg(kernel_elf)
         .arg("-append")
-        .arg(append)
+        .arg(full_append)
         .arg("-netdev")
-        .arg(format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:80"))
+        .arg(netdev_arg)
         .arg("-device")
         .arg("virtio-net-device,netdev=net0")
         .arg("-drive")
@@ -356,8 +502,13 @@ fn spawn_qemu_args_with_append(
     cmd
 }
 
-fn spawn_qemu_args(kernel_elf: &Path, initfs_img: &Path, port: u16) -> Command {
-    spawn_qemu_args_with_append(kernel_elf, initfs_img, port, "console=ttyS0")
+fn spawn_qemu_args_with_append(
+    kernel_elf: &Path,
+    initfs_img: &Path,
+    port: u16,
+    append: &str,
+) -> Command {
+    spawn_qemu_args_with_net(kernel_elf, initfs_img, port, append, None)
 }
 
 fn open_bench_stream(port: u16) -> Result<TcpStream, String> {
@@ -496,9 +647,22 @@ fn split_response(resp: &str) -> (&str, &str) {
         .unwrap_or((resp, ""))
 }
 
-fn run_interactive(kernel_elf: &Path, initfs_img: &Path, port: u16) {
-    println!("[HOST] HTTP forwarded at http://127.0.0.1:{port}/ (Ctrl+C to stop)");
-    let status = spawn_qemu_args(kernel_elf, initfs_img, port)
+fn run_interactive(
+    kernel_elf: &Path,
+    initfs_img: &Path,
+    port: u16,
+    net: Option<&NetworkSpec>,
+) {
+    if let Some(spec) = net {
+        println!(
+            "[HOST] HTTP forwarded at http://127.0.0.1:{port}/ -> {}:{} (Ctrl+C to stop)",
+            spec.ip_str(),
+            spec.guest_port
+        );
+    } else {
+        println!("[HOST] HTTP forwarded at http://127.0.0.1:{port}/ (Ctrl+C to stop)");
+    }
+    let status = spawn_qemu_args_with_net(kernel_elf, initfs_img, port, "console=ttyS0", net)
         .status()
         .expect("failed to launch qemu-system-x86_64");
     if !status.success() {
@@ -510,12 +674,13 @@ fn spawn_and_wait_http_ready(
     kernel_elf: &Path,
     initfs_img: &Path,
     port: u16,
+    net: Option<&NetworkSpec>,
 ) -> (
     std::process::Child,
     Vec<String>,
     std::thread::JoinHandle<String>,
 ) {
-    let mut child = spawn_qemu_args(kernel_elf, initfs_img, port)
+    let mut child = spawn_qemu_args_with_net(kernel_elf, initfs_img, port, "console=ttyS0", net)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -586,7 +751,7 @@ fn run_benchmark(
     assert!(concurrency > 0 && total_requests >= concurrency);
 
     let (mut child, startup_log, drain_handle) =
-        spawn_and_wait_http_ready(kernel_elf, initfs_img, port);
+        spawn_and_wait_http_ready(kernel_elf, initfs_img, port, None);
 
     println!("=== QEMU Startup Log ===");
     for line in &startup_log {
@@ -851,7 +1016,13 @@ fn run_benchmark(
     );
 }
 
-fn package_bundle(root: &Path, out_dir: &Path, assets_dir: &Path, selftest: bool) {
+fn package_bundle(
+    root: &Path,
+    out_dir: &Path,
+    assets_dir: &Path,
+    selftest: bool,
+    net: &NetworkSpec,
+) {
     let features: &[&str] = if selftest { &["selftest"] } else { &[] };
     let (kernel_elf, elf_bytes) = build_kernel(root, true, features);
     fs::create_dir_all(out_dir)
@@ -867,50 +1038,62 @@ fn package_bundle(root: &Path, out_dir: &Path, assets_dir: &Path, selftest: bool
         .expect("failed to stat initfs.img")
         .len();
 
-    let firecracker_json = r#"{
-  "boot-source": {
+    let boot_args = format!("console=ttyS0 reboot=k panic=1 {}", net.boot_args_suffix());
+    let firecracker_json = format!(
+        r#"{{
+  "boot-source": {{
     "kernel_image_path": "./ember.elf",
-    "boot_args": "console=ttyS0 reboot=k panic=1"
-  },
+    "boot_args": "{boot_args}"
+  }},
   "drives": [
-    {
+    {{
       "drive_id": "initfs",
       "path_on_host": "./initfs.img",
       "is_root_device": false,
       "is_read_only": true
-    }
+    }}
   ],
   "network-interfaces": [
-    {
+    {{
       "iface_id": "eth0",
       "guest_mac": "52:54:00:12:34:56",
       "host_dev_name": "tap0"
-    }
+    }}
   ],
-  "machine-config": {
+  "machine-config": {{
     "vcpu_count": 1,
     "mem_size_mib": 128,
     "smt": false
-  }
-}
-"#;
+  }}
+}}
+"#
+    );
     fs::write(out_dir.join("firecracker.json"), firecracker_json)
         .expect("failed to write firecracker.json");
 
-    let run_script = r#"#!/usr/bin/env bash
+    let gw_cidr = format!("{}/{}", net.gateway_str(), net.prefix_len);
+    let health_url = if net.guest_port == 80 {
+        format!("http://{}/health", net.ip_str())
+    } else {
+        format!("http://{}:{}/health", net.ip_str(), net.guest_port)
+    };
+    let run_script = format!(
+        r#"#!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 if ! ip link show tap0 >/dev/null 2>&1; then
   sudo ip tuntap add dev tap0 mode tap
-  sudo ip addr add 10.0.2.2/24 dev tap0
+  sudo ip addr add {gw_cidr} dev tap0
   sudo ip link set tap0 up
 fi
 
+echo "Ember guest HTTP endpoint: {health_url}"
 exec firecracker --no-api --config-file firecracker.json
-"#;
+"#
+    );
     let run_script_path = out_dir.join("run-firecracker.sh");
     fs::write(&run_script_path, run_script).expect("failed to write run-firecracker.sh");
     #[cfg(unix)]
@@ -938,18 +1121,24 @@ LABEL org.opencontainers.image.description="Ember Rust-native PVH x86_64 microVM
         .iter()
         .map(|(name, size)| format!("{{\"name\":\"{name}\",\"bytes\":{size}}}"))
         .collect();
+    let guest_ip = net.cidr_str();
+    let guest_gw = net.gateway_str();
+    let http_port = net.guest_port;
     let manifest_json = format!(
-        "{{\n  \"name\": \"ember\",\n  \"target\": \"x86_64-unknown-none\",\n  \"abi\": \"PVH\",\n  \"selftest\": {selftest},\n  \"elf_file\": \"ember.elf\",\n  \"elf_bytes\": {elf_bytes},\n  \"initfs_file\": \"initfs.img\",\n  \"initfs_bytes\": {initfs_bytes},\n  \"initfs_format\": \"EMBERFS1\",\n  \"assets\": [{}]\n}}\n",
+        "{{\n  \"name\": \"ember\",\n  \"target\": \"x86_64-unknown-none\",\n  \"abi\": \"PVH\",\n  \"selftest\": {selftest},\n  \"guest_ip\": \"{guest_ip}\",\n  \"guest_gw\": \"{guest_gw}\",\n  \"http_port\": {http_port},\n  \"elf_file\": \"ember.elf\",\n  \"elf_bytes\": {elf_bytes},\n  \"initfs_file\": \"initfs.img\",\n  \"initfs_bytes\": {initfs_bytes},\n  \"initfs_format\": \"EMBERFS1\",\n  \"assets\": [{}]\n}}\n",
         files_json.join(", ")
     );
     fs::write(out_dir.join("bundle-manifest.json"), manifest_json)
         .expect("failed to write bundle-manifest.json");
 
     println!(
-        "Packaged Firecracker/OCI bundle at {} (ember.elf={}B, initfs.img={}B)",
+        "Packaged Firecracker/OCI bundle at {} (ember.elf={}B, initfs.img={}B, ip={}, gw={}, port={})",
         out_dir.display(),
         elf_bytes,
-        initfs_bytes
+        initfs_bytes,
+        guest_ip,
+        guest_gw,
+        http_port
     );
 }
 
@@ -1141,7 +1330,7 @@ fn run_idle_test(kernel_elf: &Path, elf_bytes: u64, initfs_img: &Path, port: u16
     const IDLE_SLEEP_MS: u64 = 1500;
 
     let (mut child, startup_log, drain_handle) =
-        spawn_and_wait_http_ready(kernel_elf, initfs_img, port);
+        spawn_and_wait_http_ready(kernel_elf, initfs_img, port, None);
 
     println!("=== QEMU Startup Log ===");
     for line in &startup_log {
@@ -1238,6 +1427,82 @@ fn run_idle_test(kernel_elf: &Path, elf_bytes: u64, initfs_img: &Path, port: u16
     );
 }
 
+fn run_config_test(kernel_elf: &Path, elf_bytes: u64, initfs_img: &Path) {
+    const HOST_PORT: u16 = 8098;
+    let spec = NetworkSpec {
+        ip: [10, 10, 0, 42],
+        prefix_len: 24,
+        gateway: [10, 10, 0, 1],
+        guest_port: 8088,
+    };
+
+    let (mut child, startup_log, drain_handle) =
+        spawn_and_wait_http_ready(kernel_elf, initfs_img, HOST_PORT, Some(&spec));
+
+    println!("=== QEMU Startup Log (custom PVH cmdline) ===");
+    for line in &startup_log {
+        println!("{line}");
+    }
+
+    let health_resp = http_get(HOST_PORT, "/health").expect("GET /health on custom config failed");
+    let metrics_resp = http_get(HOST_PORT, "/metrics").expect("GET /metrics on custom config failed");
+    let wasm_post_resp = http_post(HOST_PORT, "/wasm", b"dynamic config ok")
+        .expect("POST /wasm on custom config failed");
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = drain_handle.join();
+
+    let (health_hdr, health_body) = split_response(&health_resp);
+    let health_body = health_body.trim();
+    assert!(
+        health_hdr.starts_with("HTTP/1.1 200 OK") && health_body.contains("\"status\":\"ok\""),
+        "unexpected /health response: {health_resp:?}"
+    );
+
+    let (metrics_hdr, metrics_body) = split_response(&metrics_resp);
+    let metrics_body = metrics_body.trim();
+    let dma_bounce = extract_json_u64(metrics_body, "dma_bounce_copies").unwrap_or(u64::MAX);
+    assert!(
+        metrics_hdr.starts_with("HTTP/1.1 200 OK")
+            && metrics_body.contains("\"ip\":\"10.10.0.42/24\"")
+            && metrics_body.contains("\"gateway\":\"10.10.0.1\"")
+            && metrics_body.contains("\"http_port\":8088")
+            && dma_bounce == 0,
+        "unexpected /metrics config telemetry: {metrics_resp:?}"
+    );
+
+    let (wasm_hdr, wasm_body) = split_response(&wasm_post_resp);
+    let wasm_body = wasm_body.trim();
+    assert!(
+        wasm_hdr.starts_with("HTTP/1.1 200 OK")
+            && wasm_body.contains("\"echo_upper\":\"DYNAMIC CONFIG OK\""),
+        "unexpected POST /wasm response: {wasm_post_resp:?}"
+    );
+
+    let has_cfg_log = startup_log
+        .iter()
+        .any(|l| l.contains("[CFG] ip=10.10.0.42/24 gw=10.10.0.1 http_port=8088 (source=cmdline)"));
+    let has_http_log = startup_log
+        .iter()
+        .any(|l| l.contains("[HTTP] Async HTTP/1.1 server listening on 10.10.0.42:8088"));
+    assert!(
+        has_cfg_log && has_http_log,
+        "missing expected [CFG] or [HTTP] startup log lines"
+    );
+
+    println!("\n=== Phase 10A Dynamic Config Summary (QEMU microvm TCG) ===");
+    println!("ELF size:    {:.1} KiB ({elf_bytes} bytes)", elf_bytes as f64 / 1024.0);
+    println!("Cmdline:     console=ttyS0 {}", spec.boot_args_suffix());
+    println!("Forwarded:   http://127.0.0.1:{HOST_PORT}/ -> 10.10.0.42:8088");
+    println!("GET /health: 200 OK {health_body}");
+    println!("POST /wasm:  200 OK {wasm_body}");
+    println!("Metrics:     {metrics_body}");
+    println!(
+        "\nPASS: Dynamic PVH cmdline network config verified (ip=10.10.0.42/24, gw=10.10.0.1, port=8088, dma_bounce_copies=0)!"
+    );
+}
+
 fn next_arg_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
     *i += 1;
     args.get(*i)
@@ -1256,12 +1521,13 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
              Subcommands:\n\
                build           [--release] [--selftest]                                         Compile PVH ELF and verify PT_NOTE\n\
                build-guest                                                                      Compile Rust WASM guest into assets/handler.wasm\n\
-               run             [--release] [--selftest] [--no-guest-build] [--port 8080] [--assets dir]\n\
+               run             [--release] [--selftest] [--no-guest-build] [--port 8080] [--guest-ip cidr] [--guest-gw ip] [--guest-port p]\n\
                bench           [--selftest] [--no-guest-build] [--port 8080] [--requests 200] [--concurrency 4]\n\
-               package         [--release] [--selftest] [--no-guest-build] [--out dist] [--assets dir]\n\
+               package         [--release] [--selftest] [--no-guest-build] [--guest-ip cidr] [--guest-gw ip] [--guest-port p] [--out dist]\n\
                test-guard-page [--assets dir]                                                   Verify stack guard page #PF IST trap\n\
                test-wx         [--assets dir]                                                   Verify hardware W^X (RO + NX)\n\
-               test-idle       [--port 8080] [--assets dir]                                     Verify tickless sti;hlt idle sleep"
+               test-idle       [--port 8080] [--assets dir]                                     Verify tickless sti;hlt idle sleep\n\
+               test-config     [--assets dir]                                                   Verify dynamic PVH cmdline IP/GW/port"
         );
         std::process::exit(0);
     }
@@ -1270,7 +1536,7 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
     let (cmd_name, rest): (&str, &[String]) = match raw_args.first().map(String::as_str) {
         Some(
             cmd @ ("build" | "build-guest" | "run" | "bench" | "package" | "test-guard-page"
-            | "test-wx" | "test-idle"),
+            | "test-wx" | "test-idle" | "test-config"),
         ) => (cmd, &raw_args[1..]),
         Some("--elf-only") => ("build", &raw_args[1..]),
         Some("--bench") => ("bench", &raw_args[1..]),
@@ -1282,6 +1548,9 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
     let mut selftest = false;
     let mut no_guest_build = false;
     let mut port = DEFAULT_PORT;
+    let mut guest_ip: Option<String> = None;
+    let mut guest_gw: Option<String> = None;
+    let mut guest_port: Option<u16> = None;
     let mut assets = PathBuf::from(DEFAULT_ASSETS);
     let mut out = PathBuf::from(DEFAULT_DIST);
     let mut requests = DEFAULT_BENCH_REQUESTS;
@@ -1297,6 +1566,19 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
                 port = next_arg_value(rest, &mut i, "--port")
                     .parse()
                     .expect("invalid --port");
+            }
+            "--guest-ip" => {
+                guest_ip = Some(next_arg_value(rest, &mut i, "--guest-ip").to_string());
+            }
+            "--guest-gw" => {
+                guest_gw = Some(next_arg_value(rest, &mut i, "--guest-gw").to_string());
+            }
+            "--guest-port" => {
+                guest_port = Some(
+                    next_arg_value(rest, &mut i, "--guest-port")
+                        .parse()
+                        .expect("invalid --guest-port"),
+                );
             }
             "--assets" => {
                 assets = PathBuf::from(next_arg_value(rest, &mut i, "--assets"));
@@ -1327,6 +1609,9 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
             selftest,
             no_guest_build,
             port,
+            guest_ip,
+            guest_gw,
+            guest_port,
             assets,
         },
         "bench" => Subcommand::Bench {
@@ -1340,12 +1625,16 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
         "package" => Subcommand::Package {
             selftest,
             no_guest_build,
+            guest_ip,
+            guest_gw,
+            guest_port,
             out,
             assets,
         },
         "test-guard-page" => Subcommand::TestGuardPage { assets },
         "test-wx" => Subcommand::TestWx { assets },
         "test-idle" => Subcommand::TestIdle { port, assets },
+        "test-config" => Subcommand::TestConfig { assets },
         _ => unreachable!(),
     }
 }
@@ -1368,6 +1657,9 @@ fn main() {
             selftest,
             no_guest_build,
             port,
+            guest_ip,
+            guest_gw,
+            guest_port,
             assets,
         } => {
             if !no_guest_build {
@@ -1378,7 +1670,19 @@ fn main() {
             let assets_dir = resolve_path(&root, &assets);
             let initfs_img = root.join("target").join("initfs.img");
             pack_initfs(&assets_dir, &initfs_img);
-            run_interactive(&kernel_elf, &initfs_img, port);
+            let custom_net =
+                if guest_ip.is_some() || guest_gw.is_some() || guest_port.is_some() {
+                    let mut spec = NetworkSpec::qemu_default();
+                    spec.apply_overrides(
+                        guest_ip.as_deref(),
+                        guest_gw.as_deref(),
+                        guest_port,
+                    );
+                    Some(spec)
+                } else {
+                    None
+                };
+            run_interactive(&kernel_elf, &initfs_img, port, custom_net.as_ref());
         }
         Subcommand::Bench {
             selftest,
@@ -1410,6 +1714,9 @@ fn main() {
         Subcommand::Package {
             selftest,
             no_guest_build,
+            guest_ip,
+            guest_gw,
+            guest_port,
             out,
             assets,
         } => {
@@ -1418,7 +1725,9 @@ fn main() {
             }
             let out_dir = resolve_path(&root, &out);
             let assets_dir = resolve_path(&root, &assets);
-            package_bundle(&root, &out_dir, &assets_dir, selftest);
+            let mut spec = NetworkSpec::firecracker_default();
+            spec.apply_overrides(guest_ip.as_deref(), guest_gw.as_deref(), guest_port);
+            package_bundle(&root, &out_dir, &assets_dir, selftest, &spec);
         }
         Subcommand::TestGuardPage { assets } => {
             let (kernel_elf, _) = build_kernel(&root, true, &["guard-page-test"]);
@@ -1441,6 +1750,14 @@ fn main() {
             let initfs_img = root.join("target").join("initfs.img");
             pack_initfs(&assets_dir, &initfs_img);
             run_idle_test(&kernel_elf, elf_bytes, &initfs_img, port);
+        }
+        Subcommand::TestConfig { assets } => {
+            let _ = build_wasm_guest(&root);
+            let (kernel_elf, elf_bytes) = build_kernel(&root, true, &[]);
+            let assets_dir = resolve_path(&root, &assets);
+            let initfs_img = root.join("target").join("initfs.img");
+            pack_initfs(&assets_dir, &initfs_img);
+            run_config_test(&kernel_elf, elf_bytes, &initfs_img);
         }
     }
 }

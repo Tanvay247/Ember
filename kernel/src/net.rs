@@ -17,6 +17,7 @@ use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr};
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address};
 use spin::Mutex;
 
+use crate::config::RuntimeConfig;
 use crate::packet_pool::{PacketPool, SLOT_SIZE, SlotId, TX_SLOTS};
 #[cfg(feature = "selftest")]
 use crate::virtio;
@@ -297,33 +298,55 @@ pub struct NetStack {
     sockets: SocketSet<'static>,
 }
 
-fn create_interface(device: &mut ZeroCopyNetDriver, mac: [u8; 6]) -> Interface {
+fn create_interface(device: &mut ZeroCopyNetDriver, mac: [u8; 6], cfg: &RuntimeConfig) -> Interface {
     let hw_addr = HardwareAddress::Ethernet(EthernetAddress(mac));
     let config = Config::new(hw_addr);
     let mut iface = Interface::new(config, device, time::smoltcp_now());
     iface.update_ip_addrs(|addrs| {
         addrs
-            .push(IpCidr::new(IpAddress::v4(10, 0, 2, 15), 24))
+            .push(IpCidr::new(
+                IpAddress::v4(cfg.ipv4[0], cfg.ipv4[1], cfg.ipv4[2], cfg.ipv4[3]),
+                cfg.prefix_len,
+            ))
             .expect("failed to configure IPv4 CIDR");
     });
     iface
         .routes_mut()
-        .add_default_ipv4_route(Ipv4Address::new(10, 0, 2, 2))
+        .add_default_ipv4_route(Ipv4Address::new(
+            cfg.gateway[0],
+            cfg.gateway[1],
+            cfg.gateway[2],
+            cfg.gateway[3],
+        ))
         .expect("failed to add default IPv4 route");
     iface
 }
 
 /// Initializes `ZeroCopyNetDriver` and promotes the live network stack into `NET_STACK`,
 /// preserving the already-posted 32 DMA RX ring descriptors with zero re-allocation.
-pub fn init_stack(virtio_net: EmberVirtioNet) {
+pub fn init_stack(virtio_net: EmberVirtioNet, cfg: &RuntimeConfig) {
     let mac = virtio_net.mac_address();
     let mut device = ZeroCopyNetDriver::new(virtio_net);
-    let iface = create_interface(&mut device, mac);
+    let iface = create_interface(&mut device, mac, cfg);
     let sockets = SocketSet::new(vec![]);
 
     println!(
-        "[NET] Interface up: ip=10.0.2.15/24 gw=10.0.2.2 mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+        "[NET] Interface up: ip={}.{}.{}.{}/{} gw={}.{}.{}.{} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        cfg.ipv4[0],
+        cfg.ipv4[1],
+        cfg.ipv4[2],
+        cfg.ipv4[3],
+        cfg.prefix_len,
+        cfg.gateway[0],
+        cfg.gateway[1],
+        cfg.gateway[2],
+        cfg.gateway[3],
+        mac[0],
+        mac[1],
+        mac[2],
+        mac[3],
+        mac[4],
+        mac[5]
     );
 
     *NET_STACK.lock() = Some(NetStack {
@@ -335,7 +358,7 @@ pub fn init_stack(virtio_net: EmberVirtioNet) {
 
 /// Runs the ICMP ping self-test on the initialized `NET_STACK` and verifies zero DMA bounce copies.
 #[cfg(feature = "selftest")]
-pub fn run_ping_test() {
+pub fn run_ping_test(cfg: &RuntimeConfig) {
     const ECHO_IDENT: u16 = 0x22b;
     const PING_PAYLOAD: &[u8] = b"ember-ping";
 
@@ -350,7 +373,12 @@ pub fn run_ping_test() {
         .expect("failed to bind ICMP socket");
 
     let icmp_handle = stack.sockets.add(icmp_socket);
-    let gateway_ip = IpAddress::v4(10, 0, 2, 2);
+    let gateway_ip = IpAddress::v4(
+        cfg.gateway[0],
+        cfg.gateway[1],
+        cfg.gateway[2],
+        cfg.gateway[3],
+    );
     let mut replies_received = 0u16;
 
     for seq in 1u16..=3 {

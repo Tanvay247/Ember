@@ -5,12 +5,12 @@ use core::future::poll_fn;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
 
+use crate::config::RuntimeConfig;
 use crate::executor::Executor;
 use crate::net::AsyncTcpSocket;
-use crate::{allocator, executor, initfs, interrupts, net, println, time, virtio, wasm};
+use crate::{allocator, config, executor, initfs, interrupts, net, println, time, virtio, wasm};
 
 pub const NUM_WORKERS: usize = 4;
-const HTTP_PORT: u16 = 80;
 const SOCKET_BUF_BYTES: usize = 8192;
 const REQ_BUF_BYTES: usize = 8192;
 const MAX_HTTP_BODY_BYTES: usize = 4096;
@@ -29,7 +29,7 @@ const RESP_BAD_REQUEST_CLOSE: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Type
 const RESP_PAYLOAD_TOO_LARGE_CLOSE: &[u8] = b"HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nContent-Length: 22\r\nConnection: close\r\n\r\n413 Payload Too Large\n";
 
 /// Spawns the concurrent HTTP/1.1 worker tasks onto `executor`.
-pub fn spawn_server(executor: &mut Executor) {
+pub fn spawn_server(executor: &mut Executor, cfg: &RuntimeConfig) {
     // Allocate one primary socket per worker first so `smoltcp`'s `SocketSet` scans
     // `[worker 0..3]` before backup listeners `[0..3]`, preventing starvation and SYN->RST during close.
     let primaries: [AsyncTcpSocket; NUM_WORKERS] =
@@ -38,7 +38,7 @@ pub fn spawn_server(executor: &mut Executor) {
         core::array::from_fn(|_| AsyncTcpSocket::new(SOCKET_BUF_BYTES, SOCKET_BUF_BYTES));
 
     for (worker_id, (primary, backup)) in primaries.into_iter().zip(backups).enumerate() {
-        executor.spawn(http_worker(worker_id, [primary, backup]));
+        executor.spawn(http_worker(worker_id, cfg.http_port, [primary, backup]));
     }
     let ready_us = time::now_us();
     BOOT_READY_US.store(ready_us, Ordering::Relaxed);
@@ -54,8 +54,8 @@ pub fn spawn_server(executor: &mut Executor) {
         mode
     );
     println!(
-        "[HTTP] Async HTTP/1.1 server listening on 10.0.2.15:{} ({} concurrent workers)",
-        HTTP_PORT, NUM_WORKERS
+        "[HTTP] Async HTTP/1.1 server listening on {}.{}.{}.{}:{} ({} concurrent workers)",
+        cfg.ipv4[0], cfg.ipv4[1], cfg.ipv4[2], cfg.ipv4[3], cfg.http_port, NUM_WORKERS
     );
 }
 
@@ -303,6 +303,7 @@ fn content_type_for_path(filename: &str) -> &'static str {
 }
 
 fn build_metrics_response(req_id: u64, close: bool) -> Vec<u8> {
+    let cfg = config::get();
     let net_stats = net::stats();
     let (dma_zero_copy_shares, dma_bounce_copies) = virtio::dma_stats();
     let alloc_stats = allocator::stats();
@@ -313,7 +314,17 @@ fn build_metrics_response(req_id: u64, close: bool) -> Vec<u8> {
     let initfs_files = initfs::file_count();
 
     let body = format!(
-        "{{\"uptime_ms\":{},\"boot_ready_us\":{},\"requests_served\":{},\"workers\":{},\"initfs_files\":{},\"wasm_loaded\":{},\"wasm_compiled\":{},\"wasm_compile_us\":{},\"wasm_invocations\":{},\"wasm_traps\":{},\"wasm_fuel_consumed\":{},\"wasm_host_calls\":{},\"virtio_net_irqs\":{},\"lapic_timer_irqs\":{},\"idle_halts\":{},\"idle_halt_us\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
+        "{{\"ip\":\"{}.{}.{}.{}/{}\",\"gateway\":\"{}.{}.{}.{}\",\"http_port\":{},\"uptime_ms\":{},\"boot_ready_us\":{},\"requests_served\":{},\"workers\":{},\"initfs_files\":{},\"wasm_loaded\":{},\"wasm_compiled\":{},\"wasm_compile_us\":{},\"wasm_invocations\":{},\"wasm_traps\":{},\"wasm_fuel_consumed\":{},\"wasm_host_calls\":{},\"virtio_net_irqs\":{},\"lapic_timer_irqs\":{},\"idle_halts\":{},\"idle_halt_us\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
+        cfg.ipv4[0],
+        cfg.ipv4[1],
+        cfg.ipv4[2],
+        cfg.ipv4[3],
+        cfg.prefix_len,
+        cfg.gateway[0],
+        cfg.gateway[1],
+        cfg.gateway[2],
+        cfg.gateway[3],
+        cfg.http_port,
         time::now_ms(),
         boot_ready_us,
         req_id,
@@ -396,11 +407,11 @@ fn build_prometheus_response(req_id: u64, close: bool) -> Vec<u8> {
     build_dynamic_response("text/plain; version=0.0.4", body.as_bytes(), req_id, close)
 }
 
-async fn accept_any(sockets: &[AsyncTcpSocket; 2]) -> usize {
+async fn accept_any(sockets: &[AsyncTcpSocket; 2], http_port: u16) -> usize {
     poll_fn(|cx| {
         let mut ready_idx = None;
         for (idx, sock) in sockets.iter().enumerate() {
-            if sock.poll_accept(HTTP_PORT, cx.waker()) && ready_idx.is_none() {
+            if sock.poll_accept(http_port, cx.waker()) && ready_idx.is_none() {
                 ready_idx = Some(idx);
             }
         }
@@ -412,11 +423,11 @@ async fn accept_any(sockets: &[AsyncTcpSocket; 2]) -> usize {
     .await
 }
 
-async fn http_worker(worker_id: usize, sockets: [AsyncTcpSocket; 2]) {
+async fn http_worker(worker_id: usize, http_port: u16, sockets: [AsyncTcpSocket; 2]) {
     let mut req_buf = [0u8; REQ_BUF_BYTES];
 
     loop {
-        let idx = accept_any(&sockets).await;
+        let idx = accept_any(&sockets, http_port).await;
         let socket = &sockets[idx];
 
         let mut filled = 0usize;

@@ -19,6 +19,7 @@ use x86_64::VirtAddr;
 mod allocator;
 mod apic;
 mod boot;
+mod config;
 mod executor;
 mod gdt;
 mod http;
@@ -74,6 +75,23 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
         pvh_info.memmap.len()
     );
     println!("[PVH] cmdline = \"{}\"", pvh_info.cmdline);
+
+    let runtime_cfg = config::parse_from_cmdline(pvh_info.cmdline);
+    config::init(runtime_cfg);
+    println!(
+        "[CFG] ip={}.{}.{}.{}/{} gw={}.{}.{}.{} http_port={} (source={})",
+        runtime_cfg.ipv4[0],
+        runtime_cfg.ipv4[1],
+        runtime_cfg.ipv4[2],
+        runtime_cfg.ipv4[3],
+        runtime_cfg.prefix_len,
+        runtime_cfg.gateway[0],
+        runtime_cfg.gateway[1],
+        runtime_cfg.gateway[2],
+        runtime_cfg.gateway[3],
+        runtime_cfg.http_port,
+        runtime_cfg.source.as_str()
+    );
 
     memory::print_memory_summary(pvh_info.memmap);
 
@@ -140,11 +158,11 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     // Reset DMA stats after heap-backed virtio-blk reads so networking stats prove 0 bounce copies.
     virtio::reset_dma_stats();
     let t_net = time::now_us();
-    net::init_stack(virtio_net);
+    net::init_stack(virtio_net, &runtime_cfg);
     let net_us = time::now_us().saturating_sub(t_net);
 
     #[cfg(feature = "selftest")]
-    net::run_ping_test();
+    net::run_ping_test(&runtime_cfg);
 
     let mut exec = executor::Executor::new();
     #[cfg(feature = "selftest")]
@@ -172,7 +190,7 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
         "[BOOT] Stage timings (us): wx={} heap={} virtio={} initfs={} wasm={} net={} apic={}",
         wx_us, heap_us, virtio_us, initfs_us, wasm_us, net_us, apic_us
     );
-    http::spawn_server(&mut exec);
+    http::spawn_server(&mut exec, &runtime_cfg);
     exec.run_forever_with(net::poll);
 }
 
