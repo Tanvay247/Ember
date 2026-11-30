@@ -1,5 +1,6 @@
 use alloc::string::String;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 use wasmi::errors::LimiterError;
 use wasmi::{
@@ -25,18 +26,27 @@ static WASM_INVOCATIONS: AtomicU64 = AtomicU64::new(0);
 static WASM_TRAPS: AtomicU64 = AtomicU64::new(0);
 static WASM_FUEL_CONSUMED: AtomicU64 = AtomicU64::new(0);
 static WASM_HOST_CALLS: AtomicU64 = AtomicU64::new(0);
+static WASM_FUNCTIONS_REGISTERED: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(Clone)]
-struct CompiledWasm {
+struct WasmFunctionEntry {
+    name: String,
+    path: String,
+    bytes: &'static [u8],
+    module: Option<Module>,
+    compile_us: u64,
+    invocations: u64,
+    fuel_consumed: u64,
+}
+
+struct WasmRegistry {
     engine: Engine,
-    module: Module,
     linker: Linker<WasmLimiter>,
+    functions: Vec<WasmFunctionEntry>,
 }
 
 enum WasmRuntimeState {
     Empty,
-    Uncompiled(&'static [u8]),
-    Compiled(CompiledWasm),
+    Ready(WasmRegistry),
 }
 
 struct WasmLimiter;
@@ -88,6 +98,33 @@ pub struct WasmPostResult {
     pub fuel_consumed: u64,
 }
 
+/// Error returned by multi-function WASM lookup or execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WasmError {
+    NotFound,
+    Exec(&'static str),
+}
+
+impl WasmError {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            WasmError::NotFound => "wasm function not found",
+            WasmError::Exec(msg) => msg,
+        }
+    }
+}
+
+/// Metadata and per-function telemetry for a discovered `*.wasm` handler in `EMBERFS1`.
+pub struct WasmFunctionInfo {
+    pub name: String,
+    pub path: String,
+    pub bytes: usize,
+    pub compiled: bool,
+    pub compile_us: u64,
+    pub invocations: u64,
+    pub fuel_consumed: u64,
+}
+
 /// Live telemetry counters for embedded `wasmi` execution.
 pub struct WasmStats {
     pub loaded: bool,
@@ -97,6 +134,7 @@ pub struct WasmStats {
     pub traps: u64,
     pub total_fuel_consumed: u64,
     pub host_calls: u64,
+    pub functions_registered: usize,
 }
 
 pub fn stats() -> WasmStats {
@@ -108,29 +146,71 @@ pub fn stats() -> WasmStats {
         traps: WASM_TRAPS.load(Ordering::Relaxed),
         total_fuel_consumed: WASM_FUEL_CONSUMED.load(Ordering::Relaxed),
         host_calls: WASM_HOST_CALLS.load(Ordering::Relaxed),
+        functions_registered: WASM_FUNCTIONS_REGISTERED.load(Ordering::Relaxed),
     }
 }
 
-/// Validates `/handler.wasm`'s 8-byte header from `initfs` in microseconds at boot and
-/// defers `wasmi::Module` compilation until the first WASM request arrives.
+/// Discovers all `*.wasm` handlers in `EMBERFS1`, verifies their 8-byte `\0asm\x01\0\0\0`
+/// binary header, and initializes one shared `wasmi::Engine` + host `Linker` (lazy compile-once).
 pub fn init_from_initfs() {
-    let wasm_bytes = initfs::get("handler.wasm").expect("handler.wasm missing from initfs");
-    assert!(
-        wasm_bytes.len() >= WASM_HEADER.len() && &wasm_bytes[..8] == WASM_HEADER,
-        "invalid WASM header in /handler.wasm"
-    );
+    let mut entries = Vec::new();
+    for entry in initfs::entries() {
+        let rel = entry.name().trim_start_matches('/');
+        if !rel.ends_with(".wasm") {
+            continue;
+        }
+        let data = entry.data();
+        if data.len() < WASM_HEADER.len() || &data[..WASM_HEADER.len()] != WASM_HEADER {
+            continue;
+        }
+        let Some(stem) = rel.strip_suffix(".wasm") else {
+            continue;
+        };
+        let fn_name = stem.rsplit('/').next().unwrap_or(stem);
+        if fn_name.is_empty() || entries.iter().any(|e: &WasmFunctionEntry| e.name == fn_name) {
+            continue;
+        }
+        entries.push(WasmFunctionEntry {
+            name: String::from(fn_name),
+            path: String::from(rel),
+            bytes: data,
+            module: None,
+            compile_us: 0,
+            invocations: 0,
+            fuel_consumed: 0,
+        });
+    }
 
-    *WASM_STATE.lock() = WasmRuntimeState::Uncompiled(wasm_bytes);
-    WASM_LOADED.store(true, Ordering::Relaxed);
-    WASM_COMPILED.store(false, Ordering::Relaxed);
-    WASM_COMPILE_US.store(0, Ordering::Relaxed);
+    assert!(!entries.is_empty(), "no valid *.wasm handlers found in initfs");
+
+    let mut cfg = Config::default();
+    cfg.consume_fuel(true);
+    let engine = Engine::new(&cfg);
+    let linker = build_host_linker(&engine);
+    let count = entries.len();
 
     println!(
-        "[WASM] Registered /handler.wasm ({} bytes, lazy-compile, fuel_limit={}, mem_limit={}KiB)",
-        wasm_bytes.len(),
+        "[WASM] Registered {} handler(s) from EMBERFS1 (shared Engine+Linker, lazy-compile, fuel_limit={}, mem_limit={}KiB)",
+        count,
         MAX_FUEL,
         MAX_WASM_MEMORY_BYTES / 1024
     );
+    for entry in &entries {
+        println!(
+            "[WASM]   fn '{}' <- /{} ({} bytes)",
+            entry.name, entry.path, entry.bytes.len()
+        );
+    }
+
+    *WASM_STATE.lock() = WasmRuntimeState::Ready(WasmRegistry {
+        engine,
+        linker,
+        functions: entries,
+    });
+    WASM_FUNCTIONS_REGISTERED.store(count, Ordering::Relaxed);
+    WASM_LOADED.store(true, Ordering::Relaxed);
+    WASM_COMPILED.store(false, Ordering::Relaxed);
+    WASM_COMPILE_US.store(0, Ordering::Relaxed);
 }
 
 fn build_host_linker(engine: &Engine) -> Linker<WasmLimiter> {
@@ -208,54 +288,102 @@ fn build_host_linker(engine: &Engine) -> Linker<WasmLimiter> {
     linker
 }
 
-fn get_or_compile_runtime() -> Result<CompiledWasm, &'static str> {
+fn acquire_function(name: &str) -> Result<(Engine, Module, Linker<WasmLimiter>, usize), WasmError> {
     let mut guard = WASM_STATE.lock();
-    match &*guard {
-        WasmRuntimeState::Compiled(compiled) => Ok(compiled.clone()),
-        WasmRuntimeState::Empty => Err("WASM runtime not initialized"),
-        WasmRuntimeState::Uncompiled(wasm_bytes) => {
-            let t0 = time::now_us();
-            let mut config = Config::default();
-            config.consume_fuel(true);
-            let engine = Engine::new(&config);
-            let module =
-                Module::new(&engine, *wasm_bytes).map_err(|_| "failed to compile /handler.wasm")?;
-            let linker = build_host_linker(&engine);
-            let compiled = CompiledWasm {
-                engine,
-                module,
-                linker,
-            };
-            let elapsed_us = time::now_us().saturating_sub(t0);
-            WASM_COMPILE_US.store(elapsed_us, Ordering::Relaxed);
-            WASM_COMPILED.store(true, Ordering::Relaxed);
-            *guard = WasmRuntimeState::Compiled(compiled.clone());
-            println!(
-                "[WASM] Compiled /handler.wasm in {}.{:03}ms (cached for reuse)",
-                elapsed_us / 1000,
-                elapsed_us % 1000
-            );
-            Ok(compiled)
+    let WasmRuntimeState::Ready(registry) = &mut *guard else {
+        return Err(WasmError::Exec("WASM runtime not initialized"));
+    };
+
+    let Some(idx) = registry.functions.iter().position(|f| f.name == name) else {
+        return Err(WasmError::NotFound);
+    };
+
+    let module = if let Some(cached) = &registry.functions[idx].module {
+        cached.clone()
+    } else {
+        let t0 = time::now_us();
+        let entry = &mut registry.functions[idx];
+        let compiled = Module::new(&registry.engine, entry.bytes)
+            .map_err(|_| WasmError::Exec("failed to compile WASM module"))?;
+        let elapsed_us = time::now_us().saturating_sub(t0);
+        entry.module = Some(compiled.clone());
+        entry.compile_us = elapsed_us;
+        WASM_COMPILE_US.fetch_add(elapsed_us, Ordering::Relaxed);
+        WASM_COMPILED.store(true, Ordering::Relaxed);
+        println!(
+            "[WASM] Compiled /{} -> fn '{}' in {}.{:03}ms (cached for reuse)",
+            entry.path,
+            entry.name,
+            elapsed_us / 1000,
+            elapsed_us % 1000
+        );
+        compiled
+    };
+
+    Ok((
+        registry.engine.clone(),
+        module,
+        registry.linker.clone(),
+        idx,
+    ))
+}
+
+fn record_function_usage(idx: usize, fuel_consumed: u64, trapped: bool) {
+    WASM_FUEL_CONSUMED.fetch_add(fuel_consumed, Ordering::Relaxed);
+    if trapped {
+        WASM_TRAPS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        WASM_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let mut guard = WASM_STATE.lock();
+    if let WasmRuntimeState::Ready(registry) = &mut *guard {
+        if let Some(entry) = registry.functions.get_mut(idx) {
+            if !trapped {
+                entry.invocations += 1;
+            }
+            entry.fuel_consumed += fuel_consumed;
         }
     }
 }
 
-fn instantiate_with_fuel(
-    fuel_budget: u64,
-) -> Result<(Store<WasmLimiter>, Instance), &'static str> {
-    let compiled = get_or_compile_runtime()?;
+/// Returns a snapshot of all registered `*.wasm` handlers and their execution telemetry.
+pub fn list_functions() -> Vec<WasmFunctionInfo> {
+    let guard = WASM_STATE.lock();
+    let WasmRuntimeState::Ready(registry) = &*guard else {
+        return Vec::new();
+    };
+    registry
+        .functions
+        .iter()
+        .map(|f| WasmFunctionInfo {
+            name: f.name.clone(),
+            path: f.path.clone(),
+            bytes: f.bytes.len(),
+            compiled: f.module.is_some(),
+            compile_us: f.compile_us,
+            invocations: f.invocations,
+            fuel_consumed: f.fuel_consumed,
+        })
+        .collect()
+}
 
-    let mut store = Store::new(&compiled.engine, WasmLimiter);
+fn instantiate_with_fuel(
+    name: &str,
+    fuel_budget: u64,
+) -> Result<(Store<WasmLimiter>, Instance, usize), WasmError> {
+    let (engine, module, linker, idx) = acquire_function(name)?;
+
+    let mut store = Store::new(&engine, WasmLimiter);
     store.limiter(|limiter| limiter);
     store
         .set_fuel(fuel_budget)
-        .map_err(|_| "failed to set WASM fuel")?;
+        .map_err(|_| WasmError::Exec("failed to set WASM fuel"))?;
 
-    let instance = compiled
-        .linker
-        .instantiate_and_start(&mut store, &compiled.module)
-        .map_err(|_| "failed to instantiate WASM module")?;
-    Ok((store, instance))
+    let instance = linker
+        .instantiate_and_start(&mut store, &module)
+        .map_err(|_| WasmError::Exec("failed to instantiate WASM module"))?;
+    Ok((store, instance, idx))
 }
 
 fn read_guest_output(
@@ -293,29 +421,28 @@ fn read_guest_output(
     Ok(String::from(msg))
 }
 
-/// Runs `add(a, b)` and `handle_request(req_id)` inside a fresh sandboxed `Store`.
-pub fn run_handler(req_id: u32, a: i32, b: i32) -> Result<WasmExecResult, &'static str> {
-    let (mut store, instance) = instantiate_with_fuel(MAX_FUEL)?;
+/// Runs optional `add(a, b)` and `handle_request(req_id)` on a registered WASM function `name`.
+pub fn run_named_get(name: &str, req_id: u32, a: i32, b: i32) -> Result<WasmExecResult, WasmError> {
+    let (mut store, instance, idx) = instantiate_with_fuel(name, MAX_FUEL)?;
 
-    let add_fn = instance
-        .get_typed_func::<(i32, i32), i32>(&store, "add")
-        .map_err(|_| "missing exported function 'add'")?;
-    let computed = add_fn
-        .call(&mut store, (a, b))
-        .map_err(|_| "WASM trap during 'add'")?;
+    let computed = match instance.get_typed_func::<(i32, i32), i32>(&store, "add") {
+        Ok(add_fn) => add_fn
+            .call(&mut store, (a, b))
+            .map_err(|_| WasmError::Exec("WASM trap during 'add'"))?,
+        Err(_) => 0,
+    };
 
     let handle_fn = instance
         .get_typed_func::<i32, i32>(&store, "handle_request")
-        .map_err(|_| "missing exported function 'handle_request'")?;
+        .map_err(|_| WasmError::Exec("missing exported function 'handle_request'"))?;
     let out_len_raw = handle_fn
         .call(&mut store, req_id as i32)
-        .map_err(|_| "WASM trap during 'handle_request'")?;
+        .map_err(|_| WasmError::Exec("WASM trap during 'handle_request'"))?;
 
-    let body = read_guest_output(&mut store, &instance, out_len_raw)?;
+    let body = read_guest_output(&mut store, &instance, out_len_raw).map_err(WasmError::Exec)?;
     let fuel_consumed = MAX_FUEL.saturating_sub(store.get_fuel().unwrap_or(0));
 
-    WASM_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
-    WASM_FUEL_CONSUMED.fetch_add(fuel_consumed, Ordering::Relaxed);
+    record_function_usage(idx, fuel_consumed, false);
 
     Ok(WasmExecResult {
         body,
@@ -324,59 +451,58 @@ pub fn run_handler(req_id: u32, a: i32, b: i32) -> Result<WasmExecResult, &'stat
     })
 }
 
-/// Copies `body` into the guest's `input_ptr()` buffer and invokes `handle_post(req_id, len)`.
-pub fn run_post_handler(req_id: u32, body: &[u8]) -> Result<WasmPostResult, &'static str> {
-    let (mut store, instance) = instantiate_with_fuel(MAX_FUEL)?;
+/// Copies `body` into `input_ptr()` and invokes `handle_post(req_id, len)` on function `name`.
+pub fn run_named_post(name: &str, req_id: u32, body: &[u8]) -> Result<WasmPostResult, WasmError> {
+    let (mut store, instance, idx) = instantiate_with_fuel(name, MAX_FUEL)?;
 
     let in_ptr_fn = instance
         .get_typed_func::<(), i32>(&store, "input_ptr")
-        .map_err(|_| "missing exported function 'input_ptr'")?;
+        .map_err(|_| WasmError::Exec("missing exported function 'input_ptr'"))?;
     let in_cap_fn = instance
         .get_typed_func::<(), i32>(&store, "input_cap")
-        .map_err(|_| "missing exported function 'input_cap'")?;
+        .map_err(|_| WasmError::Exec("missing exported function 'input_cap'"))?;
     let in_offset = usize::try_from(
         in_ptr_fn
             .call(&mut store, ())
-            .map_err(|_| "WASM trap during 'input_ptr'")?,
+            .map_err(|_| WasmError::Exec("WASM trap during 'input_ptr'"))?,
     )
-    .map_err(|_| "negative WASM input_ptr")?;
+    .map_err(|_| WasmError::Exec("negative WASM input_ptr"))?;
     let in_cap = usize::try_from(
         in_cap_fn
             .call(&mut store, ())
-            .map_err(|_| "WASM trap during 'input_cap'")?,
+            .map_err(|_| WasmError::Exec("WASM trap during 'input_cap'"))?,
     )
-    .map_err(|_| "negative WASM input_cap")?;
+    .map_err(|_| WasmError::Exec("negative WASM input_cap"))?;
 
     if body.len() > in_cap {
-        return Err("request body exceeds WASM guest input_cap");
+        return Err(WasmError::Exec("request body exceeds WASM guest input_cap"));
     }
 
     let memory = instance
         .get_memory(&store, "memory")
-        .ok_or("missing exported memory 'memory'")?;
+        .ok_or(WasmError::Exec("missing exported memory 'memory'"))?;
     {
         let mem_data = memory.data_mut(&mut store);
         let end = in_offset
             .checked_add(body.len())
-            .ok_or("WASM input range overflow")?;
+            .ok_or(WasmError::Exec("WASM input range overflow"))?;
         let dst = mem_data
             .get_mut(in_offset..end)
-            .ok_or("WASM input buffer out of bounds")?;
+            .ok_or(WasmError::Exec("WASM input buffer out of bounds"))?;
         dst.copy_from_slice(body);
     }
 
     let post_fn = instance
         .get_typed_func::<(i32, i32), i32>(&store, "handle_post")
-        .map_err(|_| "missing exported function 'handle_post'")?;
+        .map_err(|_| WasmError::Exec("missing exported function 'handle_post'"))?;
     let out_len_raw = post_fn
         .call(&mut store, (req_id as i32, body.len() as i32))
-        .map_err(|_| "WASM trap during 'handle_post'")?;
+        .map_err(|_| WasmError::Exec("WASM trap during 'handle_post'"))?;
 
-    let json_body = read_guest_output(&mut store, &instance, out_len_raw)?;
+    let json_body = read_guest_output(&mut store, &instance, out_len_raw).map_err(WasmError::Exec)?;
     let fuel_consumed = MAX_FUEL.saturating_sub(store.get_fuel().unwrap_or(0));
 
-    WASM_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
-    WASM_FUEL_CONSUMED.fetch_add(fuel_consumed, Ordering::Relaxed);
+    record_function_usage(idx, fuel_consumed, false);
 
     Ok(WasmPostResult {
         json_body,
@@ -386,8 +512,8 @@ pub fn run_post_handler(req_id: u32, body: &[u8]) -> Result<WasmPostResult, &'st
 
 /// Runs `spin_forever()` under a tight fuel budget (`TRAP_TEST_FUEL`) and catches `OutOfFuel`.
 pub fn run_fuel_trap_test() -> Result<(), (&'static str, u64)> {
-    let (mut store, instance) =
-        instantiate_with_fuel(TRAP_TEST_FUEL).map_err(|err| (err, 0))?;
+    let (mut store, instance, idx) =
+        instantiate_with_fuel("handler", TRAP_TEST_FUEL).map_err(|err| (err.as_str(), 0))?;
 
     let spin_fn = instance
         .get_typed_func::<(), i32>(&store, "spin_forever")
@@ -399,8 +525,7 @@ pub fn run_fuel_trap_test() -> Result<(), (&'static str, u64)> {
     match res {
         Ok(_) => Err(("expected infinite loop trap, function returned", fuel_consumed)),
         Err(err) => {
-            WASM_TRAPS.fetch_add(1, Ordering::Relaxed);
-            WASM_FUEL_CONSUMED.fetch_add(fuel_consumed, Ordering::Relaxed);
+            record_function_usage(idx, fuel_consumed, true);
             if matches!(err.as_trap_code(), Some(TrapCode::OutOfFuel)) {
                 Err(("out_of_fuel", fuel_consumed))
             } else {

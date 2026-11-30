@@ -328,14 +328,19 @@ fn build_kernel(root: &Path, release: bool, features: &[&str]) -> (PathBuf, u64)
     (kernel_elf, size_bytes)
 }
 
-fn build_wasm_guest(root: &Path) -> PathBuf {
-    let guest_dir = root.join("guests").join("hello-wasm");
+fn build_single_wasm_guest(
+    root: &Path,
+    crate_dir: &str,
+    artifact_stem: &str,
+    asset_name: &str,
+) -> PathBuf {
+    let guest_dir = root.join("guests").join(crate_dir);
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let status = Command::new(cargo)
         .current_dir(&guest_dir)
         .args(["build", "--release", "--target", "wasm32-unknown-unknown"])
         .status()
-        .expect("failed to invoke cargo build for hello-wasm guest");
+        .unwrap_or_else(|e| panic!("failed to invoke cargo build for {crate_dir} guest: {e}"));
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
     }
@@ -344,8 +349,8 @@ fn build_wasm_guest(root: &Path) -> PathBuf {
         .join("target")
         .join("wasm32-unknown-unknown")
         .join("release")
-        .join("hello_wasm.wasm");
-    let dst_wasm = root.join("assets").join("handler.wasm");
+        .join(format!("{artifact_stem}.wasm"));
+    let dst_wasm = root.join("assets").join(asset_name);
     if let Some(parent) = dst_wasm.parent() {
         fs::create_dir_all(parent).expect("failed to create assets directory");
     }
@@ -357,7 +362,7 @@ fn build_wasm_guest(root: &Path) -> PathBuf {
         )
     });
     let size = fs::metadata(&dst_wasm)
-        .expect("failed to stat assets/handler.wasm")
+        .unwrap_or_else(|e| panic!("failed to stat assets/{asset_name}: {e}"))
         .len();
     println!(
         "WASM guest ready (wasm32-unknown-unknown): {} ({} bytes)",
@@ -365,6 +370,12 @@ fn build_wasm_guest(root: &Path) -> PathBuf {
         size
     );
     dst_wasm
+}
+
+fn build_wasm_guest(root: &Path) -> PathBuf {
+    let handler = build_single_wasm_guest(root, "hello-wasm", "hello_wasm", "handler.wasm");
+    let _hash = build_single_wasm_guest(root, "hash-wasm", "hash_wasm", "hash.wasm");
+    handler
 }
 
 fn pack_initfs(assets_dir: &Path, out_img: &Path) -> Vec<(String, usize)> {
@@ -857,6 +868,12 @@ fn run_benchmark(
     let wasm_resp = http_get(port, "/wasm?a=19&b=23").expect("GET /wasm?a=19&b=23 failed");
     let wasm_post_resp =
         http_post(port, "/wasm", b"hello ember cloud").expect("POST /wasm failed");
+    let fn_list_resp = http_get(port, "/fn").expect("GET /fn failed");
+    let fn_hash_resp =
+        http_post(port, "/fn/hash", b"hello ember cloud").expect("POST /fn/hash failed");
+    let fn_hash_get_resp =
+        http_get(port, "/fn/hash?a=19&b=23").expect("GET /fn/hash?a=19&b=23 failed");
+    let fn_missing_resp = http_get(port, "/fn/missing").expect("GET /fn/missing failed");
     let wasm_trap_resp = http_get(port, "/wasm/trap").expect("GET /wasm/trap failed");
     let post_trap_health = http_get(port, "/health").expect("GET /health after trap failed");
     let rand1_resp = http_get(port, "/random").expect("first GET /random failed");
@@ -939,6 +956,53 @@ fn run_benchmark(
         "unexpected or duplicate second GET /random response: {rand1_resp:?} vs {rand2_resp:?}"
     );
 
+    let (fn_list_hdr, fn_list_body) = split_response(&fn_list_resp);
+    assert!(
+        fn_list_hdr.starts_with("HTTP/1.1 200 OK")
+            && fn_list_body.contains("\"count\":2")
+            && fn_list_body.contains("\"name\":\"handler\"")
+            && fn_list_body.contains("\"name\":\"hash\""),
+        "unexpected GET /fn response: {fn_list_resp:?}"
+    );
+    let expected_fnv1a = {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in b"hello ember cloud" {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x1000_0000_1b3);
+        }
+        format!("{h:016x}")
+    };
+    let (fn_hash_hdr, fn_hash_body) = split_response(&fn_hash_resp);
+    let fn_hash_token = extract_json_str(fn_hash_body, "token").unwrap_or("");
+    assert!(
+        fn_hash_hdr.starts_with("HTTP/1.1 200 OK")
+            && fn_hash_body.contains("\"guest\":\"hash-wasm\"")
+            && fn_hash_body.contains("\"bytes\":17")
+            && fn_hash_body.contains("\"words\":3")
+            && fn_hash_body.contains(&format!("\"fnv1a_64\":\"{expected_fnv1a}\""))
+            && fn_hash_token.len() == 16
+            && fn_hash_token.bytes().all(|b| b.is_ascii_hexdigit())
+            && fn_hash_token != "0000000000000000",
+        "unexpected POST /fn/hash response: {fn_hash_resp:?}"
+    );
+    let (fn_hash_get_hdr, fn_hash_get_body) = split_response(&fn_hash_get_resp);
+    let fn_hash_get_tok = extract_json_str(fn_hash_get_body, "token").unwrap_or("");
+    assert!(
+        fn_hash_get_hdr.starts_with("HTTP/1.1 200 OK")
+            && fn_hash_get_body.contains("\"guest\":\"hash-wasm\"")
+            && fn_hash_get_body.contains("\"a\":19")
+            && fn_hash_get_body.contains("\"b\":23")
+            && fn_hash_get_tok.len() == 16
+            && fn_hash_get_tok != "0000000000000000",
+        "unexpected GET /fn/hash?a=19&b=23 response: {fn_hash_get_resp:?}"
+    );
+    let (fn_miss_hdr, fn_miss_body) = split_response(&fn_missing_resp);
+    assert!(
+        fn_miss_hdr.starts_with("HTTP/1.1 404 Not Found")
+            && fn_miss_body.contains("not found"),
+        "unexpected GET /fn/missing response: {fn_missing_resp:?}"
+    );
+
     let (trap_hdr, trap_body) = split_response(&wasm_trap_resp);
     let trap_body = trap_body.trim();
     assert!(
@@ -968,7 +1032,8 @@ fn run_benchmark(
             && prom_body.contains("ember_rng_calls_total")
             && prom_body.contains(&expected_prom_initfs)
             && prom_body.contains("ember_wasm_compile_us")
-            && prom_body.contains("ember_wasm_invocations_total 2")
+            && prom_body.contains("ember_wasm_invocations_total 4")
+            && prom_body.contains("ember_wasm_functions 2")
             && prom_body.contains("ember_wasm_traps_total 1")
             && prom_body.contains("ember_wasm_host_calls_total"),
         "unexpected /metrics/prometheus response: {prom_resp:?}"
@@ -1007,6 +1072,7 @@ fn run_benchmark(
     let initfs_files = extract_json_u64(metrics_body, "initfs_files").unwrap_or(0);
     let wasm_compile_us = extract_json_u64(metrics_body, "wasm_compile_us").unwrap_or(0);
     let wasm_invocations = extract_json_u64(metrics_body, "wasm_invocations").unwrap_or(0);
+    let wasm_functions = extract_json_u64(metrics_body, "wasm_functions").unwrap_or(0);
     let wasm_traps = extract_json_u64(metrics_body, "wasm_traps").unwrap_or(0);
     let wasm_host_calls = extract_json_u64(metrics_body, "wasm_host_calls").unwrap_or(0);
     let virtio_net_irqs = extract_json_u64(metrics_body, "virtio_net_irqs").unwrap_or(0);
@@ -1032,7 +1098,7 @@ fn run_benchmark(
         }
     }
 
-    println!("\n=== Phase 11 Benchmark Summary (QEMU microvm TCG, mode={mode}) ===");
+    println!("\n=== Phase 12 Benchmark Summary (QEMU microvm TCG, mode={mode}) ===");
     println!("ELF size:     {elf_kib:.1} KiB ({elf_bytes} bytes)");
     println!("Cold-start:   {cold_start_ms:.3} ms (boot_ready_us={boot_ready_us})");
     println!("WASM compile: {wasm_compile_ms:.3} ms (lazy first request, wasm_compile_us={wasm_compile_us})");
@@ -1046,6 +1112,12 @@ fn run_benchmark(
     println!("RNG OK:       /random -> 16B ({rand1_hex}), /random -> 16B ({rand2_hex}), /wasm nonce={wasm_nonce}");
     println!("WASM GET:     /wasm?a=19&b=23 -> {wasm_body}");
     println!("WASM POST:    /wasm -> {wasm_post_body}");
+    println!(
+        "FN OK:        /fn -> {}, GET /fn/hash -> {}, POST /fn/hash -> {}, /fn/missing -> 404",
+        fn_list_body.trim(),
+        fn_hash_get_body.trim(),
+        fn_hash_body.trim()
+    );
     println!("WASM TRAP:    /wasm/trap -> 429 {trap_body}");
     println!("Metrics:      {metrics_body}");
     println!("\n=== /metrics/prometheus ===\n{}", prom_body.trim());
@@ -1064,20 +1136,21 @@ fn run_benchmark(
         || boot_ready_us == 0
         || wasm_compile_us == 0
         || initfs_files != expected_initfs_files as u64
-        || wasm_invocations < 2
+        || wasm_invocations < 4
         || wasm_host_calls < 2
+        || wasm_functions < 2
         || wasm_traps < 1
         || virtio_net_irqs == 0
-        || rng_bytes_generated < 40
-        || rng_calls < 3
+        || rng_bytes_generated < 56
+        || rng_calls < 5
     {
         eprintln!(
-            "FAIL: invalid telemetry (dma_zc={dma_zc}, dma_bounce={dma_bounce}, boot_ready_us={boot_ready_us}, wasm_compile_us={wasm_compile_us}, initfs_files={initfs_files}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps}, virtio_net_irqs={virtio_net_irqs}, rng_bytes_generated={rng_bytes_generated}, rng_calls={rng_calls})"
+            "FAIL: invalid telemetry (dma_zc={dma_zc}, dma_bounce={dma_bounce}, boot_ready_us={boot_ready_us}, wasm_compile_us={wasm_compile_us}, initfs_files={initfs_files}, wasm_functions={wasm_functions}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps}, virtio_net_irqs={virtio_net_irqs}, rng_bytes_generated={rng_bytes_generated}, rng_calls={rng_calls})"
         );
         std::process::exit(1);
     }
     println!(
-        "\nPASS: 100% zero-copy DMA + hardware entropy + Rust-WASM verified (dma_zero_copy_shares={dma_zc}, dma_bounce_copies=0, rng_bytes={rng_bytes_generated}, virtio_net_irqs={virtio_net_irqs}, idle_halts={idle_halts}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps})"
+        "\nPASS: 100% zero-copy DMA + hardware entropy + multi-fn Rust-WASM verified (dma_zero_copy_shares={dma_zc}, dma_bounce_copies=0, rng_bytes={rng_bytes_generated}, virtio_net_irqs={virtio_net_irqs}, idle_halts={idle_halts}, wasm_functions={wasm_functions}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps})"
     );
 }
 
@@ -1760,7 +1833,7 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
             "cargo-unikernel — Ember microVM build, benchmark, and packaging CLI\n\n\
              Subcommands:\n\
                build           [--release] [--selftest]                                         Compile PVH ELF and verify PT_NOTE\n\
-               build-guest                                                                      Compile Rust WASM guest into assets/handler.wasm\n\
+               build-guest                                                                      Compile Rust WASM guests into assets/*.wasm\n\
                run             [--release] [--selftest] [--no-guest-build] [--allow-shutdown] [--port 8080] [--guest-ip cidr] [--guest-gw ip] [--guest-port p]\n\
                bench           [--selftest] [--no-guest-build] [--port 8080] [--requests 200] [--concurrency 4]\n\
                package         [--release] [--selftest] [--no-guest-build] [--guest-ip cidr] [--guest-gw ip] [--guest-port p] [--out dist]\n\

@@ -188,41 +188,77 @@ fn parse_wasm_args(raw_path: &str) -> (i32, i32) {
     (a, b)
 }
 
-fn build_wasm_response(raw_path: &str, req_id: u64, close: bool) -> (&'static str, Vec<u8>) {
+fn build_wasm_error_response(
+    err: wasm::WasmError,
+    fn_name: &str,
+    req_id: u64,
+    close: bool,
+) -> (&'static str, Vec<u8>) {
+    let (status, body) = match err {
+        wasm::WasmError::NotFound => (
+            "404 Not Found",
+            format!("{{\"error\":\"function '{}' not found\"}}\n", fn_name),
+        ),
+        wasm::WasmError::Exec(msg) => (
+            "500 Internal Server Error",
+            format!("{{\"error\":\"{}\"}}\n", msg),
+        ),
+    };
+    (
+        status,
+        build_dynamic_status_response(status, "application/json", body.as_bytes(), req_id, None, close),
+    )
+}
+
+fn build_named_wasm_get_response(
+    name: &str,
+    raw_path: &str,
+    req_id: u64,
+    close: bool,
+) -> (&'static str, Vec<u8>) {
     let (a, b) = parse_wasm_args(raw_path);
-    match wasm::run_handler(req_id as u32, a, b) {
+    match wasm::run_named_get(name, req_id as u32, a, b) {
         Ok(res) => {
-            let body = format!(
-                "{{\"runtime\":\"ember-wasmi\",\"module\":\"/handler.wasm\",\"message\":\"{}\",\"sum\":{},\"fuel_consumed\":{},\"req_id\":{}}}\n",
-                res.body.replace('"', "\\\""),
-                res.computed,
-                res.fuel_consumed,
-                req_id
-            );
+            let body = if res.body.starts_with('{') {
+                let mut out = res.body;
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out
+            } else {
+                format!(
+                    "{{\"runtime\":\"ember-wasmi\",\"module\":\"/{}.wasm\",\"message\":\"{}\",\"sum\":{},\"fuel_consumed\":{},\"req_id\":{}}}\n",
+                    name,
+                    res.body.replace('"', "\\\""),
+                    res.computed,
+                    res.fuel_consumed,
+                    req_id
+                )
+            };
+            let fuel_hdr = format!("X-Wasm-Fuel: {}\r\n", res.fuel_consumed);
             (
                 "200 OK",
-                build_dynamic_response("application/json", body.as_bytes(), req_id, close),
-            )
-        }
-        Err(err) => {
-            let body = format!("{{\"error\":\"{}\"}}\n", err);
-            (
-                "500 Internal Server Error",
                 build_dynamic_status_response(
-                    "500 Internal Server Error",
+                    "200 OK",
                     "application/json",
                     body.as_bytes(),
                     req_id,
-                    None,
+                    Some(&fuel_hdr),
                     close,
                 ),
             )
         }
+        Err(err) => build_wasm_error_response(err, name, req_id, close),
     }
 }
 
-fn build_wasm_post_response(body_bytes: &[u8], req_id: u64, close: bool) -> (&'static str, Vec<u8>) {
-    match wasm::run_post_handler(req_id as u32, body_bytes) {
+fn build_named_wasm_post_response(
+    name: &str,
+    body_bytes: &[u8],
+    req_id: u64,
+    close: bool,
+) -> (&'static str, Vec<u8>) {
+    match wasm::run_named_post(name, req_id as u32, body_bytes) {
         Ok(res) => {
             let fuel_hdr = format!("X-Wasm-Fuel: {}\r\n", res.fuel_consumed);
             let mut out_body = res.json_body;
@@ -241,21 +277,26 @@ fn build_wasm_post_response(body_bytes: &[u8], req_id: u64, close: bool) -> (&'s
                 ),
             )
         }
-        Err(err) => {
-            let body = format!("{{\"error\":\"{}\"}}\n", err);
-            (
-                "500 Internal Server Error",
-                build_dynamic_status_response(
-                    "500 Internal Server Error",
-                    "application/json",
-                    body.as_bytes(),
-                    req_id,
-                    None,
-                    close,
-                ),
-            )
-        }
+        Err(err) => build_wasm_error_response(err, name, req_id, close),
     }
+}
+
+fn build_fn_list_response(req_id: u64, close: bool) -> Vec<u8> {
+    use core::fmt::Write;
+    let fns = wasm::list_functions();
+    let mut out = format!("{{\"count\":{},\"functions\":[", fns.len());
+    for (idx, f) in fns.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"name\":\"{}\",\"path\":\"/{}\",\"bytes\":{},\"compiled\":{},\"compile_us\":{},\"invocations\":{},\"fuel_consumed\":{}}}",
+            f.name, f.path, f.bytes, f.compiled, f.compile_us, f.invocations, f.fuel_consumed
+        );
+    }
+    out.push_str("]}\n");
+    build_dynamic_response("application/json", out.as_bytes(), req_id, close)
 }
 
 fn build_wasm_trap_response(req_id: u64, close: bool) -> (&'static str, Vec<u8>) {
@@ -357,7 +398,7 @@ fn build_metrics_response(req_id: u64, close: bool) -> Vec<u8> {
     let initfs_files = initfs::file_count();
 
     let body = format!(
-        "{{\"ip\":\"{}.{}.{}.{}/{}\",\"gateway\":\"{}.{}.{}.{}\",\"http_port\":{},\"allow_shutdown\":{},\"panic_reboot\":{},\"rng_source\":\"{}\",\"rng_bytes_generated\":{},\"rng_calls\":{},\"uptime_ms\":{},\"boot_ready_us\":{},\"requests_served\":{},\"workers\":{},\"initfs_files\":{},\"wasm_loaded\":{},\"wasm_compiled\":{},\"wasm_compile_us\":{},\"wasm_invocations\":{},\"wasm_traps\":{},\"wasm_fuel_consumed\":{},\"wasm_host_calls\":{},\"virtio_net_irqs\":{},\"lapic_timer_irqs\":{},\"idle_halts\":{},\"idle_halt_us\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
+        "{{\"ip\":\"{}.{}.{}.{}/{}\",\"gateway\":\"{}.{}.{}.{}\",\"http_port\":{},\"allow_shutdown\":{},\"panic_reboot\":{},\"rng_source\":\"{}\",\"rng_bytes_generated\":{},\"rng_calls\":{},\"uptime_ms\":{},\"boot_ready_us\":{},\"requests_served\":{},\"workers\":{},\"initfs_files\":{},\"wasm_functions\":{},\"wasm_loaded\":{},\"wasm_compiled\":{},\"wasm_compile_us\":{},\"wasm_invocations\":{},\"wasm_traps\":{},\"wasm_fuel_consumed\":{},\"wasm_host_calls\":{},\"virtio_net_irqs\":{},\"lapic_timer_irqs\":{},\"idle_halts\":{},\"idle_halt_us\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
         cfg.ipv4[0],
         cfg.ipv4[1],
         cfg.ipv4[2],
@@ -378,6 +419,7 @@ fn build_metrics_response(req_id: u64, close: bool) -> Vec<u8> {
         req_id,
         NUM_WORKERS,
         initfs_files,
+        wasm_stats.functions_registered,
         wasm_stats.loaded,
         wasm_stats.compiled,
         wasm_stats.compile_us,
@@ -431,6 +473,7 @@ fn build_prometheus_response(req_id: u64, close: bool) -> Vec<u8> {
          # TYPE ember_dma_bounce_copies_total counter\nember_dma_bounce_copies_total {}\n\
          # TYPE ember_slab_allocs_total counter\nember_slab_allocs_total {}\n\
          # TYPE ember_initfs_files gauge\nember_initfs_files {}\n\
+         # TYPE ember_wasm_functions gauge\nember_wasm_functions {}\n\
          # TYPE ember_wasm_compile_us gauge\nember_wasm_compile_us {}\n\
          # TYPE ember_wasm_invocations_total counter\nember_wasm_invocations_total {}\n\
          # TYPE ember_wasm_traps_total counter\nember_wasm_traps_total {}\n\
@@ -451,6 +494,7 @@ fn build_prometheus_response(req_id: u64, close: bool) -> Vec<u8> {
         dma_bounce_copies,
         alloc_stats.slab_allocs,
         initfs_files,
+        wasm_stats.functions_registered,
         wasm_stats.compile_us,
         wasm_stats.invocations,
         wasm_stats.traps,
@@ -595,13 +639,58 @@ async fn http_worker(worker_id: usize, http_port: u16, sockets: [AsyncTcpSocket;
                             method,
                             raw_path,
                         ),
+                        ("GET", "/fn") => (
+                            "200 OK",
+                            wants_close,
+                            Cow::Owned(build_fn_list_response(req_id, wants_close)),
+                            method,
+                            raw_path,
+                        ),
+                        ("GET", p) if p.starts_with("/fn/") => {
+                            let name = &p["/fn/".len()..];
+                            let (status, body) = if name.is_empty() || name.contains('/') {
+                                build_wasm_error_response(
+                                    wasm::WasmError::NotFound,
+                                    name,
+                                    req_id,
+                                    wants_close,
+                                )
+                            } else {
+                                build_named_wasm_get_response(name, raw_path, req_id, wants_close)
+                            };
+                            (status, wants_close, Cow::Owned(body), method, raw_path)
+                        }
+                        ("POST", p) if p.starts_with("/fn/") => {
+                            let name = &p["/fn/".len()..];
+                            let (status, body) = if name.is_empty() || name.contains('/') {
+                                build_wasm_error_response(
+                                    wasm::WasmError::NotFound,
+                                    name,
+                                    req_id,
+                                    wants_close,
+                                )
+                            } else {
+                                build_named_wasm_post_response(
+                                    name,
+                                    body_slice,
+                                    req_id,
+                                    wants_close,
+                                )
+                            };
+                            (status, wants_close, Cow::Owned(body), method, raw_path)
+                        }
                         ("GET", "/wasm") => {
-                            let (status, body) = build_wasm_response(raw_path, req_id, wants_close);
+                            let (status, body) =
+                                build_named_wasm_get_response("handler", raw_path, req_id, wants_close);
                             (status, wants_close, Cow::Owned(body), method, raw_path)
                         }
                         ("POST", "/wasm") => {
-                            let (status, body) =
-                                build_wasm_post_response(body_slice, req_id, wants_close);
+                            let (status, body) = build_named_wasm_post_response(
+                                "handler",
+                                body_slice,
+                                req_id,
+                                wants_close,
+                            );
                             (status, wants_close, Cow::Owned(body), method, raw_path)
                         }
                         ("GET", "/wasm/trap") => {

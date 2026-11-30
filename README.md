@@ -26,11 +26,11 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 * **Physical Frame Allocator, Paging & 4 MiB Hybrid Slab+Fallback Heap:** `PvhFrameAllocator` allocates contiguous 4 KiB physical frames safely above low memory (< 1 MiB), `__kernel_end`, and PVH metadata; `OffsetPageTable` maps a 4 MiB heap at `0x4444_4444_0000` backed by `HybridAllocator` (fast fixed-size `16..=2048`-byte **slab** free-lists — pre-sliced object buckets for small allocations — paired with `linked_list_allocator::Heap` fallback and lock-free `allocator::stats()` telemetry).
 * **VirtIO-MMIO Discovery, Zero-Copy DMA & Hardware Entropy (`VirtIONetRaw`, `virtio-blk`, `virtio-rng`):** Parses `virtio_mmio.device=...` entries from the PVH command line, probes each MMIO device via `virtio-drivers`, and tracks **DMA** (*Direct Memory Access* — hardware reading/writing RAM directly without the CPU copying bytes) stats (`virtio::dma_stats()`). Network I/O runs over **`VirtIONetRaw`** backed by a 64-byte cache-line-aligned **`PacketPool`** (`32 RX + 32 TX` 2048-byte ring slots in 128 KiB of contiguous `< 4 GiB` identity-mapped RAM), so **every network packet uses zero-copy DMA (`dma_bounce_copies == 0`)** without temporary bounce buffers. `virtio-blk` checks the `EMBERFS1` header on sector `0` at boot, while [`kernel/src/rng.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/rng.rs) drives `virtio-rng` (`DeviceType::EntropySource`) via a pinned identity-mapped 4 KiB DMA page (zero bounce copies) with automatic hardware `RDRAND` fallback.
 * **Read-Only `initfs` (`EMBERFS1`) Block Filesystem:** At boot, [`kernel/src/initfs.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/initfs.rs) reads an immutable flat filesystem (`EMBERFS1` — 512-byte superblock, up to 16 64-byte directory entries, and sector-aligned payloads) from `virtio-blk` into RAM once so `GET /static/<filename>` serves assets with zero disk I/O per request.
-* **Embedded `#![no_std]` WebAssembly (`wasmi` 2.0) Workload Runner & Rust Guest SDK:** [`kernel/src/wasm.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/wasm.rs) checks the `/handler.wasm` magic/version header (`\0asm\x01\0\0\0`) in microseconds at boot and lazily compiles the module once on the first WASM request (`wasmi` `2.0` with `prefer-btree-collections`, `validate`, and `portable-dispatch`), keeping sub-10 ms HTTP cold-starts while wiring Ember's `"ember"` host imports (`ember_uptime_ms`, `ember_log`, `ember_random_bytes`) and executing requests with **fuel metering** and a `128 KiB` `ResourceLimiter`.
+* **Multi-Function Embedded `#![no_std]` WebAssembly (`wasmi` 2.0) Platform & Rust Guest SDK:** [`kernel/src/wasm.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/wasm.rs) discovers every `*.wasm` module in `EMBERFS1` (checking the 8-byte `\0asm\x01\0\0\0` header in microseconds at boot), initializes one shared `wasmi::Engine` + `"ember"` host `Linker` (`ember_uptime_ms`, `ember_log`, `ember_random_bytes`), and lazily compiles each module once on first invocation (`/fn/<name>` plus backward-compatible `/wasm` -> `"handler"`), enforcing fuel metering and a `128 KiB` `ResourceLimiter`.
 * **Dynamic PVH Command-Line Config & `smoltcp` Networking:** [`kernel/src/config.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/config.rs) parses standard Firecracker/Linux `ip=<client>::<gw>:<netmask>::eth0:off` plus `ember.ip=`, `ember.gw=`, and `ember.port=` flags from the PVH command line (defaulting to `10.0.2.15/24`, `10.0.2.2`, port `80`). `ZeroCopyNetDriver` connects `VirtIONetRaw` + `PacketPool` straight into `smoltcp`, pre-posts all 32 RX DMA slots, reclaims completed TX slots lock-free, tracks RX/TX packet & byte counters (`net::stats()`), and verifies 3/3 live ICMP echo replies with `dma_bounce_copies == 0`.
 * **Cooperative `async/await` Executor, Tickless `sti; hlt` Idle Sleep & Monotonic Timer:** Implements a custom zero-allocation-on-wake intrusive FIFO executor (`Task` nodes linked directly via `RawWakerVTable` and `NonNull<Task>`, with zero external async crates) paired with an `_rdtsc()` monotonic clock (`time::sleep_ms`, `time::poll_timers`, and `executor::yield_now`). After a short adaptive spin window (`64` turns), idle loops arm the tickless one-shot LAPIC timer from `min(time::next_timer_delay_us(), net::poll_delay_us())`, re-check pending IRQs/tasks with `IF=0`, and enter atomic `sti; hlt` sleep (`idle_halts`, `idle_halt_us`) — dropping idle QEMU CPU usage to `< 1%` while keeping burst HTTP throughput at `~12k req/s`.
-* **Observable Async HTTP/1.1 Server (Keep-Alive, WASM GET/POST, Random, Static Assets, Shutdown & Prometheus):** Logs exact boot-to-ready timing (`[BOOT] Cold-start ready in ...ms`) and runs 4 concurrent async workers on the configured HTTP port. Supports `Connection: keep-alive` and `Connection: close`, zero-allocation static `GET /` and `GET /health` routes, `GET /random` (16-byte hardware RNG hex JSON), `GET /wasm` (with optional `?a=&b=`), `POST /wasm` (passes up to 4 KiB request bodies into guest linear memory and returns guest JSON with hardware `"nonce"` and `X-Wasm-Fuel`), `GET /wasm/trap` (fuel exhaustion containment demo), `GET /static/<filename>`, `POST /shutdown` (`403 Forbidden` by default unless `ember.shutdown=1` is passed), `X-Request-Id` tracing on dynamic responses, `GET /metrics` (JSON including `rng_source`, `rng_bytes_generated`, `ip`, `gateway`, `http_port`, `allow_shutdown`, and `panic_reboot`), and `GET /metrics/prometheus` (`text/plain; version=0.0.4`).
-* **`cargo-unikernel` CLI & Firecracker Deployment Bundle (`tools/cargo-unikernel`):** Zero-dependency host CLI supporting `build`, `build-guest`, `run`, `bench`, `package`, `test-guard-page`, `test-wx`, `test-idle`, `test-config`, and `test-shutdown`. Automatically compiles `guests/hello-wasm`, packs `assets/` into `EMBERFS1` (`initfs.img`), boots QEMU `-M microvm` with `virtio-rng-device` (plus `--guest-ip`, `--guest-gw`, `--guest-port`, and `--allow-shutdown`), verifies tickless `sti; hlt` idle residency, dynamic PVH networking, hardware entropy, and `POST /shutdown`/`panic=1` self-exit, benchmarks 200 concurrent HTTP/1.1 requests + WASM routes, and packages `dist/` (`ember.elf`, `initfs.img`, `firecracker.json` with `172.16.0.2/24` TAP config + `"entropy": {}`, `run-firecracker.sh`, `Containerfile`, `bundle-manifest.json`).
+* **Observable Async HTTP/1.1 Server (Keep-Alive, Multi-Function WASM `/fn/<name>`, Random, Static Assets, Shutdown & Prometheus):** Logs exact boot-to-ready timing (`[BOOT] Cold-start ready in ...ms`) and runs 4 concurrent async workers on the configured HTTP port. Supports `Connection: keep-alive` and `Connection: close`, zero-allocation static `GET /` and `GET /health` routes, `GET /random` (16-byte hardware RNG hex JSON), `GET /fn` (JSON function registry + per-function telemetry), `GET /fn/<name>` & `POST /fn/<name>` (`404 Not Found` JSON for unknown functions), backward-compatible `GET /wasm`, `POST /wasm`, `GET /wasm/trap` (delegating to `"handler"`), `GET /static/<filename>`, `POST /shutdown` (`403 Forbidden` by default unless `ember.shutdown=1` is passed), `X-Request-Id` tracing on dynamic responses, `GET /metrics` (JSON including `wasm_functions`, `rng_source`, `rng_bytes_generated`, `ip`, `gateway`, `http_port`, `allow_shutdown`, and `panic_reboot`), and `GET /metrics/prometheus` (`text/plain; version=0.0.4`).
+* **`cargo-unikernel` CLI & Firecracker Deployment Bundle (`tools/cargo-unikernel`):** Zero-dependency host CLI supporting `build`, `build-guest`, `run`, `bench`, `package`, `test-guard-page`, `test-wx`, `test-idle`, `test-config`, and `test-shutdown`. Automatically compiles `guests/hello-wasm` (`assets/handler.wasm`) and `guests/hash-wasm` (`assets/hash.wasm`), packs `assets/` into `EMBERFS1` (`initfs.img`), boots QEMU `-M microvm` with `virtio-rng-device` (plus `--guest-ip`, `--guest-gw`, `--guest-port`, and `--allow-shutdown`), verifies tickless `sti; hlt` idle residency, dynamic PVH networking, hardware entropy, `/fn` + `/fn/hash` + `/fn/missing` routing, and `POST /shutdown`/`panic=1` self-exit, benchmarks 200 concurrent HTTP/1.1 requests + WASM routes, and packages `dist/` (`ember.elf`, `initfs.img`, `firecracker.json` with `172.16.0.2/24` TAP config + `"entropy": {}`, `run-firecracker.sh`, `Containerfile`, `bundle-manifest.json`).
 
 ---
 
@@ -44,8 +44,13 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 │   ├── about.txt               # Short plain-text runtime description
 │   ├── config.json             # Sample service configuration JSON
 │   ├── handler.wasm            # Compiled wasm32 Rust guest binary (built by cargo run -- build-guest)
+│   ├── hash.wasm               # Compiled wasm32 FNV-1a + RNG token guest binary (built by build-guest)
 │   └── index.html              # Minimal HTML status page
 ├── guests/
+│   ├── hash-wasm/              # Second #![no_std] Rust-to-WASM guest (FNV-1a hash, word count, RNG token)
+│   │   ├── .cargo/config.toml  # Sets wasm32-unknown-unknown target and 16 KiB stack size
+│   │   ├── Cargo.toml          # cdylib config with Opt-z, LTO, and strip=true
+│   │   └── src/lib.rs          # Declares ember host imports & computes FNV-1a 64-bit hash + token
 │   └── hello-wasm/             # Standalone #![no_std] Rust-to-WASM serverless guest SDK example
 │       ├── .cargo/config.toml  # Sets wasm32-unknown-unknown target and 16 KiB stack size
 │       ├── Cargo.toml          # cdylib config with Opt-z, LTO, and strip=true
@@ -72,7 +77,7 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 │       ├── initfs.rs           # Read-only EMBERFS1 filesystem mounted once at boot from virtio-blk
 │       ├── wasm.rs             # Embedded wasmi 2.0 sandbox (fuel metering, 128 KiB ResourceLimiter, ember_random_bytes)
 │       ├── net.rs              # ZeroCopyNetDriver (VirtIONetRaw + PacketPool -> smoltcp), NetStats, AsyncTcpSocket
-│       ├── http.rs             # 4-worker async HTTP/1.1 server (/, /health, /random, /wasm, /wasm/trap, /shutdown, /metrics, /static/*)
+│       ├── http.rs             # 4-worker async HTTP/1.1 server (/, /health, /random, /fn, /fn/<name>, /wasm, /shutdown, /metrics, /static/*)
 │       ├── time.rs             # Monotonic TSC clock (CPUID/fallback), timer queue, and sleep_ms future
 │       ├── executor.rs         # Custom intrusive FIFO async/await executor (run_until_complete & run_forever_with)
 │       └── serial.rs           # Interrupt-safe COM1 (0x3F8) print! / println! macros
@@ -115,7 +120,7 @@ Run from the repository root:
   ```
   > *Fast Boot vs. `--selftest`:* By default (`production` mode), Ember skips synthetic startup traps, heap allocation smoke loops, ICMP ping waits, and timer tests so HTTP traffic starts in **< 9 ms**. Pass `--selftest` to `build`, `run`, `bench`, or `package` to enable Cargo's `selftest` feature and run all boot diagnostics.
   > *Note on macOS vs. Linux:* On Apple Silicon macOS, QEMU runs `x86_64` code under **TCG** (pure software CPU emulation), while **Firecracker** on Linux runs natively on hardware via **KVM** (*Kernel-based Virtual Machine* — direct hardware virtualization).
-* **Compile only the Rust WASM guest into `assets/handler.wasm`:**
+* **Compile both Rust WASM guests (`assets/handler.wasm` and `assets/hash.wasm`):**
   ```sh
   cargo run -- build-guest
   ```
@@ -161,6 +166,7 @@ Run from the repository root:
 * **Type-check all crates standalone (guest + all kernel feature modes):**
   ```sh
   cd guests/hello-wasm && cargo check
+  cd guests/hash-wasm && cargo check
   cd kernel && cargo check
   cd kernel && cargo check --features selftest
   cd kernel && cargo check --features guard-page-test
@@ -174,6 +180,8 @@ Run from the repository root:
   curl -i http://127.0.0.1:8080/random
   curl -i http://127.0.0.1:8080/metrics
   curl -i http://127.0.0.1:8080/metrics/prometheus
+  curl -i "http://127.0.0.1:8080/fn"
+  curl -i -X POST -d "hello ember cloud" http://127.0.0.1:8080/fn/hash
   curl -i "http://127.0.0.1:8080/wasm?a=19&b=23"
   curl -i -X POST -d "hello ember cloud" http://127.0.0.1:8080/wasm
   curl -i http://127.0.0.1:8080/wasm/trap
@@ -201,55 +209,61 @@ Run from the repository root:
 
 ```text
 [TIME] Monotonic TSC clock initialized (1000 ticks/us)
-[MEM] Frame allocator start: 0x28a000
-[MEM] W^X enforced (EFER.NXE=1, CR0.WP=1): text=192p R+X, rodata=53p R+NX, data=148p R+W+NX
-[MEM] Boot stack guard page unmapped at 0x1fd000..0x1fe000
+[MEM] Frame allocator start: 0x28c000
+[MEM] W^X enforced (EFER.NXE=1, CR0.WP=1): text=194p R+X, rodata=53p R+NX, data=148p R+W+NX
+[MEM] Boot stack guard page unmapped at 0x1ff000..0x200000
 [HEAP] Initialized 4096 KiB at 0x444444440000
 [VIRTIO-RNG] Hardware entropy source ready (irq=10)
-[RNG] Initialized hardware entropy (source=virtio-rng, zero-copy DMA page=0x698000)
-[INITFS] Mounted EMBERFS1 (4 files, 2635 bytes from virtio-blk)
+[RNG] Initialized hardware entropy (source=virtio-rng, zero-copy DMA page=0x69a000)
+[INITFS] Mounted EMBERFS1 (5 files, 4943 bytes from virtio-blk)
 [INITFS]   /about.txt (108 bytes)
 [INITFS]   /config.json (64 bytes)
 [INITFS]   /handler.wasm (1911 bytes)
+[INITFS]   /hash.wasm (2308 bytes)
 [INITFS]   /index.html (552 bytes)
-[WASM] Registered /handler.wasm (1911 bytes, lazy-compile, fuel_limit=100000, mem_limit=128KiB)
+[WASM] Registered 2 handler(s) from EMBERFS1 (shared Engine+Linker, lazy-compile, fuel_limit=100000, mem_limit=128KiB)
+[WASM]   fn 'handler' <- /handler.wasm (1911 bytes)
+[WASM]   fn 'hash' <- /hash.wasm (2308 bytes)
 [NET] Interface up: ip=10.0.2.15/24 gw=10.0.2.2 mac=52:54:00:12:34:56
 [APIC] LAPIC@0xfee00000 (id=0, ver=0x14) + IOAPIC@0xfec00000 ready (virtio-net gsi=12 -> vec=0x30, tickless timer -> vec=0x31)
-[BOOT] Stage timings (us): wx=511 heap=359 virtio=4437 initfs=867 wasm=212 net=686 apic=221
-[BOOT] Cold-start ready in 8.623ms (mode=production)
+[BOOT] Stage timings (us): wx=463 heap=335 virtio=4036 initfs=871 wasm=1313 net=622 apic=244
+[BOOT] Cold-start ready in 9.161ms (mode=production)
 [HTTP] Async HTTP/1.1 server listening on 10.0.2.15:80 (4 concurrent workers)
 
 === WASM Guest Host Import Logs ===
 [WASM-GUEST] hello-wasm handling GET /wasm
 [WASM-GUEST] hello-wasm handling POST /wasm
+[WASM-GUEST] [hash-wasm] post req=206 len=17 fnv1a=7a7a07ee0c77e9a1
+[WASM-GUEST] [hash-wasm] get req=207 len=5 fnv1a=b734873b303a5aec
 
-=== Phase 11 Benchmark Summary (QEMU microvm TCG, mode=production) ===
-ELF size:     991.7 KiB (1015512 bytes)
-Cold-start:   8.623 ms (boot_ready_us=8623)
-WASM compile: 18.020 ms (lazy first request, wasm_compile_us=18020)
+=== Phase 12 Benchmark Summary (QEMU microvm TCG, mode=production) ===
+ELF size:     999.7 KiB (1023720 bytes)
+Cold-start:   9.161 ms (boot_ready_us=9161)
+WASM compile: 15.770 ms (lazy first request, wasm_compile_us=15770)
 Requests:     200/200 succeeded (0 errors) across 4 threads
-Elapsed:      16.08 ms
-Throughput:   12434.1 req/s
-Latency:      p50=0.26 ms, p99=2.32 ms
-IRQs:         virtio_net=261, lapic_timer=1
-Idle:         halts=9, halted=8.40 ms
+Elapsed:      18.12 ms
+Throughput:   11038.5 req/s
+Latency:      p50=0.31 ms, p99=2.03 ms
+IRQs:         virtio_net=255, lapic_timer=1
+Idle:         halts=20, halted=9.53 ms
 Static OK:    /static/index.html (552B), /static/config.json (64B)
-RNG OK:       /random -> 16B (0f16b9e274ea69fb4429f91dca5d9b6d), /random -> 16B (94f98e35c23944d2077c6be4d70045a3), /wasm nonce=c50b8d0ad99c8fea
-WASM GET:     /wasm?a=19&b=23 -> {"runtime":"ember-wasmi","module":"/handler.wasm","message":"Hello from Rust-WASM guest on Ember (uptime=68ms)!","sum":42,"fuel_consumed":5056,"req_id":203}
-WASM POST:    /wasm -> {"guest":"hello-wasm","req_id":204,"uptime_ms":78,"nonce":"c50b8d0ad99c8fea","input_bytes":17,"echo_upper":"HELLO EMBER CLOUD"}
+RNG OK:       /random -> 16B (659e38e02bdfe727bf36be74eb66f170), /random -> 16B (9560f0d9ebaec5d3a0acb50927a2c42a), /wasm nonce=ae6fb78631367bb4
+WASM GET:     /wasm?a=19&b=23 -> {"runtime":"ember-wasmi","module":"/handler.wasm","message":"Hello from Rust-WASM guest on Ember (uptime=64ms)!","sum":42,"fuel_consumed":5056,"req_id":203}
+WASM POST:    /wasm -> {"guest":"hello-wasm","req_id":204,"uptime_ms":73,"nonce":"ae6fb78631367bb4","input_bytes":17,"echo_upper":"HELLO EMBER CLOUD"}
+FN OK:        /fn -> {"count":2,"functions":[{"name":"handler","path":"/handler.wasm","bytes":1911,"compiled":true,"compile_us":14664,"invocations":2,"fuel_consumed":19261},{"name":"hash","path":"/hash.wasm","bytes":2308,"compiled":false,"compile_us":0,"invocations":0,"fuel_consumed":0}]}, GET /fn/hash -> {"guest":"hash-wasm","req_id":207,"a":19,"b":23,"fnv1a_64":"b734873b303a5aec","token":"12476820e283440e","uptime_ms":80}, POST /fn/hash -> {"guest":"hash-wasm","req_id":206,"bytes":17,"words":3,"fnv1a_64":"7a7a07ee0c77e9a1","token":"457b429d25fa64e3","uptime_ms":77}, /fn/missing -> 404
 WASM TRAP:    /wasm/trap -> 429 {"status":"trapped","reason":"out_of_fuel","fuel_budget":10000}
-Metrics:      {"ip":"10.0.2.15/24","gateway":"10.0.2.2","http_port":80,"allow_shutdown":false,"panic_reboot":false,"rng_source":"virtio-rng","rng_bytes_generated":40,"rng_calls":3,"uptime_ms":87,"boot_ready_us":8623,"requests_served":210,"workers":4,"initfs_files":4,"wasm_loaded":true,"wasm_compiled":true,"wasm_compile_us":18020,"wasm_invocations":2,"wasm_traps":1,"wasm_fuel_consumed":29261,"wasm_host_calls":5,"virtio_net_irqs":261,"lapic_timer_irqs":1,"idle_halts":9,"idle_halt_us":8404,"rx_packets":271,"tx_packets":251,"rx_bytes":28513,"tx_bytes":43317,"dma_zero_copy_shares":557,"dma_bounce_copies":0,"tx_pool_free":32,"tx_pool_capacity":32,"rx_ring_depth":32,"slab_allocs":340,"fallback_allocs":27}
-PASS: 100% zero-copy DMA + hardware entropy + Rust-WASM verified (dma_zero_copy_shares=557, dma_bounce_copies=0, rng_bytes=40, virtio_net_irqs=261, idle_halts=9, wasm_invocations=2, wasm_host_calls=5, wasm_traps=1)
+Metrics:      {"ip":"10.0.2.15/24","gateway":"10.0.2.2","http_port":80,"allow_shutdown":false,"panic_reboot":false,"rng_source":"virtio-rng","rng_bytes_generated":56,"rng_calls":5,"uptime_ms":87,"boot_ready_us":9161,"requests_served":214,"workers":4,"initfs_files":5,"wasm_functions":2,"wasm_loaded":true,"wasm_compiled":true,"wasm_compile_us":15770,"wasm_invocations":4,"wasm_traps":1,"wasm_fuel_consumed":52436,"wasm_host_calls":11,"virtio_net_irqs":255,"lapic_timer_irqs":1,"idle_halts":20,"idle_halt_us":9531,"rx_packets":297,"tx_packets":267,"rx_bytes":30359,"tx_bytes":45319,"dma_zero_copy_shares":601,"dma_bounce_copies":0,"tx_pool_free":32,"tx_pool_capacity":32,"rx_ring_depth":32,"slab_allocs":607,"fallback_allocs":31}
+PASS: 100% zero-copy DMA + hardware entropy + multi-fn Rust-WASM verified (dma_zero_copy_shares=601, dma_bounce_copies=0, rng_bytes=56, virtio_net_irqs=255, idle_halts=20, wasm_functions=2, wasm_invocations=4, wasm_host_calls=11, wasm_traps=1)
 ```
 
 ```text
 === Phase 9B Idle Sleep Summary (QEMU microvm TCG) ===
-ELF size:              971.3 KiB (994600 bytes)
-Idle window:           1504 ms
-Guest uptime delta:    1517 ms
-Guest hlt time:        1506.55 ms (99.3% halted across 137 halts)
-IRQs during idle+wake: virtio_net=+6, lapic_timer=+136
-Host QEMU CPU delta:   10 ms (0.7% of 1 core)
+ELF size:              999.7 KiB (1023720 bytes)
+Idle window:           1505 ms
+Guest uptime delta:    1518 ms
+Guest hlt time:        1508.23 ms (99.4% halted across 126 halts)
+IRQs during idle+wake: virtio_net=+6, lapic_timer=+125
+Host QEMU CPU delta:   20 ms (1.3% of 1 core)
 Post-idle /health:     200 OK {"status":"ok","runtime":"ember","arch":"x86_64"}
 
 PASS: Tickless sti;hlt idle sleep verified (99.3% guest halted, host CPU 0.7%, instant VirtIO IRQ wakeup)!
@@ -277,6 +291,7 @@ PASS: Tickless sti;hlt idle sleep verified (99.3% guest halted, host CPU 0.7%, i
 - [x] **Phase 10A — Dynamic PVH Command-Line Config:** Firecracker `ip=` and `ember.ip=`/`ember.gw=`/`ember.port=` runtime boot configuration, TAP-ready `dist/firecracker.json` (`172.16.0.2/24` / `172.16.0.1`), and `cargo run -- test-config` live custom-subnet verification (`10.10.0.42/24` port `8088`)
 - [x] **Phase 10B — Graceful MicroVM Shutdown & `panic=1` / `reboot=k` Reset:** [`kernel/src/power.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/power.rs) (`serial::flush()` + `i8042` `0x64 <- 0xFE` + triple-fault reset), opt-in `POST /shutdown` (`ember.shutdown=1`, `403` by default), `panic=1` crash auto-exit, and `cargo run -- test-shutdown` self-exit verification
 - [x] **Phase 11 — Hardware Entropy (`virtio-rng` + `RDRAND`) & WASM Host Entropy:** `VirtIORng` over a pinned identity-mapped 4 KiB DMA scratch page (`dma_bounce_copies == 0`) with `RDRAND` fallback, `GET /random`, `ember_random_bytes` WASM host import (`nonce` in `POST /wasm`), `"entropy": {}` in Firecracker bundle, and Prometheus RNG telemetry
+- [x] **Phase 12 — Multi-Function WASM Platform (`/fn/<name>`):** [`kernel/src/wasm.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/wasm.rs) dynamic `EMBERFS1` `*.wasm` registry sharing one `wasmi::Engine` + host `Linker` (lazy compile-once per module), [`guests/hash-wasm/`](file:///Users/tanvayturankar/Desktop/Ember/guests/hash-wasm) (`assets/hash.wasm` 64-bit FNV-1a, word count, 8-byte `ember_random_bytes` token), `GET /fn`, `GET /fn/<name>`, `POST /fn/<name>`, `404` unknown function handling, backward-compatible `/wasm` routes, and `wasm_functions` / `ember_wasm_functions` telemetry (`999.7 KiB` ELF, `9.161 ms` cold-start)
 
 ## Post-v0.2 Roadmap
 

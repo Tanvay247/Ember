@@ -16,9 +16,21 @@ const DIR_NAME_LEN: usize = 48;
 const DIR_SECTORS: usize = (MAX_INITFS_FILES * DIR_ENTRY_SIZE) / SECTOR_SIZE;
 const DATA_START_OFFSET: usize = (1 + DIR_SECTORS) * SECTOR_SIZE;
 
-struct InitFsEntry {
+pub struct InitFsEntry {
     name: String,
     data: Box<[u8]>,
+}
+
+impl InitFsEntry {
+    /// Returns the relative filename inside `EMBERFS1` (without leading `/`).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the immutable file payload bytes.
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
 }
 
 struct InitFs {
@@ -147,4 +159,9 @@ pub fn get(path: &str) -> Option<&'static [u8]> {
 /// Returns the number of files currently mounted in `initfs`.
 pub fn file_count() -> usize {
     INITFS.get().map_or(0, |fs| fs.entries.len())
+}
+
+/// Returns all mounted immutable `initfs` entries in directory order.
+pub fn entries() -> &'static [InitFsEntry] {
+    INITFS.get().map_or(&[], |fs| fs.entries.as_slice())
 }
