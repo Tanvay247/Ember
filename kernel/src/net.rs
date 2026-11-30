@@ -1,6 +1,5 @@
 use alloc::vec;
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicU64, Ordering};
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::icmp;
@@ -10,25 +9,8 @@ use smoltcp::wire::{
 };
 use virtio_drivers::device::net::RxBuffer;
 
-use crate::println;
 use crate::virtio::EmberVirtioNet;
-
-static TSC_BASELINE: AtomicU64 = AtomicU64::new(0);
-
-/// Records the initial TSC baseline for monotonic network timestamps.
-fn init_clock() {
-    let tsc = unsafe { core::arch::x86_64::_rdtsc() };
-    TSC_BASELINE.store(tsc, Ordering::Relaxed);
-}
-
-/// Returns a monotonic `smoltcp` timestamp derived from `_rdtsc()`.
-pub fn now() -> Instant {
-    let start = TSC_BASELINE.load(Ordering::Relaxed);
-    let current = unsafe { core::arch::x86_64::_rdtsc() };
-    let delta = current.saturating_sub(start);
-    // Conservative microsecond scaling for QEMU TCG monotonic ARP/ICMP timers.
-    Instant::from_micros((delta / 1000) as i64)
-}
+use crate::{println, time};
 
 /// `smoltcp::phy::Device` adapter around `virtio_drivers::device::net::VirtIONet`.
 pub struct VirtioNetDevice {
@@ -133,15 +115,13 @@ impl Device for VirtioNetDevice {
 }
 
 /// Brings up the IPv4 interface (`10.0.2.15/24`, gw `10.0.2.2`) and verifies 3 ICMP pings.
-pub fn run_ping_test(net: EmberVirtioNet) {
-    init_clock();
-
+pub fn run_ping_test(net: EmberVirtioNet) -> EmberVirtioNet {
     let mac = net.mac_address();
     let hw_addr = HardwareAddress::Ethernet(EthernetAddress(mac));
     let mut device = VirtioNetDevice::new(net);
 
     let config = Config::new(hw_addr);
-    let mut iface = Interface::new(config, &mut device, now());
+    let mut iface = Interface::new(config, &mut device, time::smoltcp_now());
     iface.update_ip_addrs(|addrs| {
         addrs
             .push(IpCidr::new(IpAddress::v4(10, 0, 2, 15), 24))
@@ -193,7 +173,7 @@ pub fn run_ping_test(net: EmberVirtioNet) {
         for _ in 0..500_000 {
             // Note: with `auto-icmp-echo-reply` enabled, `iface.poll` automatically replies to
             // incoming ICMP Echo Requests addressed to 10.0.2.15 (e.g., Firecracker TAP `ping`).
-            iface.poll(now(), &mut device, &mut sockets);
+            iface.poll(time::smoltcp_now(), &mut device, &mut sockets);
 
             let sock = sockets.get_mut::<icmp::Socket>(icmp_handle);
             if sock.can_recv() {
@@ -229,4 +209,5 @@ pub fn run_ping_test(net: EmberVirtioNet) {
 
     assert_eq!(replies_received, 3);
     println!("[NET] Phase 2 network ping test passed (3/3 replies)");
+    device.dev.into_inner()
 }

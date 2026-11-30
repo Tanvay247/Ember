@@ -4,15 +4,16 @@
 
 extern crate alloc;
 
-use alloc::{boxed::Box, format, string::String, vec::Vec};
+use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use x86_64::instructions::interrupts as x86_interrupts;
 use x86_64::VirtAddr;
 
 mod allocator;
 mod boot;
+mod executor;
 mod gdt;
 mod interrupts;
 mod memory;
@@ -20,6 +21,7 @@ mod net;
 mod pvh;
 #[macro_use]
 mod serial;
+mod time;
 mod virtio;
 
 static PANICKED: AtomicBool = AtomicBool::new(false);
@@ -73,6 +75,7 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
 
     allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap initialization failed");
     memory::init_global_frame_allocator(frame_allocator);
+    time::init();
     println!(
         "[HEAP] Initialized {} KiB at {:#x}",
         allocator::HEAP_SIZE / 1024,
@@ -98,7 +101,53 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     let devices = virtio::probe_and_init_devices(pvh_info.cmdline);
     let _virtio_blk = devices.blk.expect("virtio-blk device missing");
     let virtio_net = devices.net.expect("virtio-net device missing");
-    net::run_ping_test(virtio_net);
+    let _virtio_net = net::run_ping_test(virtio_net);
+
+    let mut exec = executor::Executor::new();
+    let completed = Arc::new(AtomicUsize::new(0));
+    let timer_10ms_done = Arc::new(AtomicBool::new(false));
+
+    let c1 = Arc::clone(&completed);
+    exec.spawn(async move {
+        for step in 1..=3 {
+            executor::yield_now().await;
+            println!("[ASYNC] task=yield step={}", step);
+        }
+        c1.fetch_add(1, Ordering::Relaxed);
+    });
+
+    let c2 = Arc::clone(&completed);
+    let t10_done_check = Arc::clone(&timer_10ms_done);
+    exec.spawn(async move {
+        println!("[ASYNC] task=timer_30ms started at {}ms", time::now_ms());
+        time::sleep_ms(30).await;
+        assert!(
+            t10_done_check.load(Ordering::Acquire),
+            "expected timer_10ms to complete before timer_30ms"
+        );
+        println!("[ASYNC] task=timer_30ms woke at {}ms", time::now_ms());
+        time::sleep_ms(20).await;
+        println!("[ASYNC] task=timer_30ms completed at {}ms", time::now_ms());
+        c2.fetch_add(1, Ordering::Relaxed);
+    });
+
+    let c3 = Arc::clone(&completed);
+    let t10_done = Arc::clone(&timer_10ms_done);
+    exec.spawn(async move {
+        println!("[ASYNC] task=timer_10ms started at {}ms", time::now_ms());
+        time::sleep_ms(10).await;
+        t10_done.store(true, Ordering::Release);
+        println!(
+            "[ASYNC] task=timer_10ms woke at {}ms (finished before timer_30ms)",
+            time::now_ms()
+        );
+        c3.fetch_add(1, Ordering::Relaxed);
+    });
+
+    exec.run_until_complete();
+    assert_eq!(completed.load(Ordering::Relaxed), 3);
+    assert!(timer_10ms_done.load(Ordering::Acquire));
+    println!("[ASYNC] Phase 3A intrusive executor tests passed (3/3 tasks completed)");
 
     halt_loop();
 }
