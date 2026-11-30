@@ -12,7 +12,10 @@ static mut OUTPUT_BUF: [u8; OUTPUT_CAP] = [0; OUTPUT_CAP];
 extern "C" {
     fn ember_uptime_ms() -> u64;
     fn ember_log(ptr: *const u8, len: u32);
+    fn ember_random_bytes(ptr: *mut u8, len: u32) -> i32;
 }
+
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -77,8 +80,14 @@ impl BufWriter {
         }
     }
 
+    fn push_hex(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.push_byte(HEX_LOWER[(b >> 4) as usize]);
+            self.push_byte(HEX_LOWER[(b & 0xf) as usize]);
+        }
+    }
+
     fn push_json_escaped_upper(&mut self, bytes: &[u8]) {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         for &b in bytes {
             let up = if b.is_ascii_lowercase() { b - 32 } else { b };
             match up {
@@ -89,8 +98,8 @@ impl BufWriter {
                 b'\t' => self.push_str("\\t"),
                 0x00..=0x1f => {
                     self.push_str("\\u00");
-                    self.push_byte(HEX[(up >> 4) as usize]);
-                    self.push_byte(HEX[(up & 0xf) as usize]);
+                    self.push_byte(HEX_LOWER[(up >> 4) as usize]);
+                    self.push_byte(HEX_LOWER[(up & 0xf) as usize]);
                 }
                 _ => self.push_byte(up),
             }
@@ -151,6 +160,11 @@ pub extern "C" fn handle_post(req_id: i32, input_len: i32) -> i32 {
         (input_len as usize).min(INPUT_CAP)
     };
     let uptime = unsafe { ember_uptime_ms() };
+    let mut nonce_bytes = [0u8; 8];
+    let rc = unsafe { ember_random_bytes(nonce_bytes.as_mut_ptr(), nonce_bytes.len() as u32) };
+    if rc != nonce_bytes.len() as i32 {
+        nonce_bytes.fill(0);
+    }
     host_log("hello-wasm handling POST /wasm");
 
     let input_slice = unsafe { &core::ptr::addr_of!(INPUT_BUF).as_ref().unwrap()[..len] };
@@ -159,7 +173,9 @@ pub extern "C" fn handle_post(req_id: i32, input_len: i32) -> i32 {
     w.push_i32(req_id);
     w.push_str(",\"uptime_ms\":");
     w.push_u64(uptime);
-    w.push_str(",\"input_bytes\":");
+    w.push_str(",\"nonce\":\"");
+    w.push_hex(&nonce_bytes);
+    w.push_str("\",\"input_bytes\":");
     w.push_u64(len as u64);
     w.push_str(",\"echo_upper\":\"");
     w.push_json_escaped_upper(input_slice);

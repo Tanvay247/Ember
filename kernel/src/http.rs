@@ -9,7 +9,7 @@ use crate::config::RuntimeConfig;
 use crate::executor::Executor;
 use crate::net::AsyncTcpSocket;
 use crate::{
-    allocator, config, executor, initfs, interrupts, net, power, println, time, virtio, wasm,
+    allocator, config, executor, initfs, interrupts, net, power, println, rng, time, virtio, wasm,
 };
 
 pub const NUM_WORKERS: usize = 4;
@@ -304,6 +304,46 @@ fn content_type_for_path(filename: &str) -> &'static str {
     }
 }
 
+fn build_random_response(req_id: u64, close: bool) -> (&'static str, Vec<u8>) {
+    const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [0u8; 16];
+    match rng::fill_bytes(&mut bytes) {
+        Ok(()) => {
+            let mut hex = [0u8; 32];
+            for (idx, &b) in bytes.iter().enumerate() {
+                hex[idx * 2] = HEX_LOWER[(b >> 4) as usize];
+                hex[idx * 2 + 1] = HEX_LOWER[(b & 0xf) as usize];
+            }
+            let hex_str = core::str::from_utf8(&hex).unwrap();
+            let rng_stats = rng::stats();
+            let body = format!(
+                "{{\"source\":\"{}\",\"bytes\":{},\"hex\":\"{}\"}}\n",
+                rng_stats.source,
+                bytes.len(),
+                hex_str
+            );
+            (
+                "200 OK",
+                build_dynamic_response("application/json", body.as_bytes(), req_id, close),
+            )
+        }
+        Err(err) => {
+            let body = format!("{{\"error\":\"{}\"}}\n", err);
+            (
+                "500 Internal Server Error",
+                build_dynamic_status_response(
+                    "500 Internal Server Error",
+                    "application/json",
+                    body.as_bytes(),
+                    req_id,
+                    None,
+                    close,
+                ),
+            )
+        }
+    }
+}
+
 fn build_metrics_response(req_id: u64, close: bool) -> Vec<u8> {
     let cfg = config::get();
     let net_stats = net::stats();
@@ -312,11 +352,12 @@ fn build_metrics_response(req_id: u64, close: bool) -> Vec<u8> {
     let wasm_stats = wasm::stats();
     let irq_stats = interrupts::irq_stats();
     let idle_stats = executor::idle_stats();
+    let rng_stats = rng::stats();
     let boot_ready_us = BOOT_READY_US.load(Ordering::Relaxed);
     let initfs_files = initfs::file_count();
 
     let body = format!(
-        "{{\"ip\":\"{}.{}.{}.{}/{}\",\"gateway\":\"{}.{}.{}.{}\",\"http_port\":{},\"allow_shutdown\":{},\"panic_reboot\":{},\"uptime_ms\":{},\"boot_ready_us\":{},\"requests_served\":{},\"workers\":{},\"initfs_files\":{},\"wasm_loaded\":{},\"wasm_compiled\":{},\"wasm_compile_us\":{},\"wasm_invocations\":{},\"wasm_traps\":{},\"wasm_fuel_consumed\":{},\"wasm_host_calls\":{},\"virtio_net_irqs\":{},\"lapic_timer_irqs\":{},\"idle_halts\":{},\"idle_halt_us\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
+        "{{\"ip\":\"{}.{}.{}.{}/{}\",\"gateway\":\"{}.{}.{}.{}\",\"http_port\":{},\"allow_shutdown\":{},\"panic_reboot\":{},\"rng_source\":\"{}\",\"rng_bytes_generated\":{},\"rng_calls\":{},\"uptime_ms\":{},\"boot_ready_us\":{},\"requests_served\":{},\"workers\":{},\"initfs_files\":{},\"wasm_loaded\":{},\"wasm_compiled\":{},\"wasm_compile_us\":{},\"wasm_invocations\":{},\"wasm_traps\":{},\"wasm_fuel_consumed\":{},\"wasm_host_calls\":{},\"virtio_net_irqs\":{},\"lapic_timer_irqs\":{},\"idle_halts\":{},\"idle_halt_us\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
         cfg.ipv4[0],
         cfg.ipv4[1],
         cfg.ipv4[2],
@@ -329,6 +370,9 @@ fn build_metrics_response(req_id: u64, close: bool) -> Vec<u8> {
         cfg.http_port,
         cfg.allow_shutdown,
         cfg.panic_reboot,
+        rng_stats.source,
+        rng_stats.bytes_generated,
+        rng_stats.calls,
         time::now_ms(),
         boot_ready_us,
         req_id,
@@ -367,6 +411,7 @@ fn build_prometheus_response(req_id: u64, close: bool) -> Vec<u8> {
     let wasm_stats = wasm::stats();
     let irq_stats = interrupts::irq_stats();
     let idle_stats = executor::idle_stats();
+    let rng_stats = rng::stats();
     let boot_ready_us = BOOT_READY_US.load(Ordering::Relaxed);
     let initfs_files = initfs::file_count();
 
@@ -378,6 +423,8 @@ fn build_prometheus_response(req_id: u64, close: bool) -> Vec<u8> {
          # TYPE ember_lapic_timer_irqs_total counter\nember_lapic_timer_irqs_total {}\n\
          # TYPE ember_idle_halts_total counter\nember_idle_halts_total {}\n\
          # TYPE ember_idle_halt_us_total counter\nember_idle_halt_us_total {}\n\
+         # TYPE ember_rng_bytes_total counter\nember_rng_bytes_total {}\n\
+         # TYPE ember_rng_calls_total counter\nember_rng_calls_total {}\n\
          # TYPE ember_net_rx_packets_total counter\nember_net_rx_packets_total {}\n\
          # TYPE ember_net_tx_packets_total counter\nember_net_tx_packets_total {}\n\
          # TYPE ember_dma_zero_copy_shares_total counter\nember_dma_zero_copy_shares_total {}\n\
@@ -396,6 +443,8 @@ fn build_prometheus_response(req_id: u64, close: bool) -> Vec<u8> {
         irq_stats.lapic_timer_irqs,
         idle_stats.idle_halts,
         idle_stats.idle_halt_us,
+        rng_stats.bytes_generated,
+        rng_stats.calls,
         net_stats.rx_packets,
         net_stats.tx_packets,
         dma_zero_copy_shares,
@@ -528,6 +577,10 @@ async fn http_worker(worker_id: usize, http_port: u16, sockets: [AsyncTcpSocket;
                             method,
                             raw_path,
                         ),
+                        ("GET", "/random") => {
+                            let (status, body) = build_random_response(req_id, wants_close);
+                            (status, wants_close, Cow::Owned(body), method, raw_path)
+                        }
                         ("GET", "/metrics") => (
                             "200 OK",
                             wants_close,

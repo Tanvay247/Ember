@@ -498,6 +498,8 @@ fn spawn_qemu_args_with_net(
         ))
         .arg("-device")
         .arg("virtio-blk-device,drive=blk0")
+        .arg("-device")
+        .arg("virtio-rng-device")
         .arg("-serial")
         .arg("stdio")
         .arg("-display")
@@ -644,6 +646,20 @@ fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(rest.len());
     rest[..end].parse::<u64>().ok()
+}
+
+fn extract_json_str<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let pattern = format!("\"{key}\":\"");
+    let start = json.find(&pattern)? + pattern.len();
+    let rest = &json[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+fn is_lower_hex_len(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len
+        && s.bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn split_response(resp: &str) -> (&str, &str) {
@@ -843,6 +859,8 @@ fn run_benchmark(
         http_post(port, "/wasm", b"hello ember cloud").expect("POST /wasm failed");
     let wasm_trap_resp = http_get(port, "/wasm/trap").expect("GET /wasm/trap failed");
     let post_trap_health = http_get(port, "/health").expect("GET /health after trap failed");
+    let rand1_resp = http_get(port, "/random").expect("first GET /random failed");
+    let rand2_resp = http_get(port, "/random").expect("second GET /random failed");
     let prom_resp =
         http_get(port, "/metrics/prometheus").expect("GET /metrics/prometheus failed");
     let metrics_resp = http_get(port, "/metrics").expect("GET /metrics failed");
@@ -884,14 +902,41 @@ fn run_benchmark(
 
     let (wasm_post_hdr, wasm_post_body) = split_response(&wasm_post_resp);
     let wasm_post_body = wasm_post_body.trim();
+    let wasm_nonce = extract_json_str(wasm_post_body, "nonce").unwrap_or("");
     assert!(
         wasm_post_hdr.starts_with("HTTP/1.1 200 OK")
             && wasm_post_hdr.contains("Content-Type: application/json")
             && wasm_post_hdr.contains("X-Request-Id:")
             && wasm_post_hdr.contains("X-Wasm-Fuel:")
             && wasm_post_body.contains("\"guest\":\"hello-wasm\"")
+            && is_lower_hex_len(wasm_nonce, 16)
             && wasm_post_body.contains("\"echo_upper\":\"HELLO EMBER CLOUD\""),
         "unexpected POST /wasm response: {wasm_post_resp:?}"
+    );
+
+    let (rand1_hdr, rand1_body) = split_response(&rand1_resp);
+    let rand1_body = rand1_body.trim();
+    let rand1_hex = extract_json_str(rand1_body, "hex").unwrap_or("");
+    assert!(
+        rand1_hdr.starts_with("HTTP/1.1 200 OK")
+            && rand1_hdr.contains("Content-Type: application/json")
+            && rand1_hdr.contains("X-Request-Id:")
+            && rand1_body.contains("\"source\":\"virtio-rng\"")
+            && is_lower_hex_len(rand1_hex, 32),
+        "unexpected first GET /random response: {rand1_resp:?}"
+    );
+
+    let (rand2_hdr, rand2_body) = split_response(&rand2_resp);
+    let rand2_body = rand2_body.trim();
+    let rand2_hex = extract_json_str(rand2_body, "hex").unwrap_or("");
+    assert!(
+        rand2_hdr.starts_with("HTTP/1.1 200 OK")
+            && rand2_hdr.contains("Content-Type: application/json")
+            && rand2_hdr.contains("X-Request-Id:")
+            && rand2_body.contains("\"source\":\"virtio-rng\"")
+            && is_lower_hex_len(rand2_hex, 32)
+            && rand1_hex != rand2_hex,
+        "unexpected or duplicate second GET /random response: {rand1_resp:?} vs {rand2_resp:?}"
     );
 
     let (trap_hdr, trap_body) = split_response(&wasm_trap_resp);
@@ -919,6 +964,8 @@ fn run_benchmark(
             && prom_body.contains("ember_lapic_timer_irqs_total")
             && prom_body.contains("ember_idle_halts_total")
             && prom_body.contains("ember_idle_halt_us_total")
+            && prom_body.contains("ember_rng_bytes_total")
+            && prom_body.contains("ember_rng_calls_total")
             && prom_body.contains(&expected_prom_initfs)
             && prom_body.contains("ember_wasm_compile_us")
             && prom_body.contains("ember_wasm_invocations_total 2")
@@ -930,8 +977,9 @@ fn run_benchmark(
     let (_, metrics_body) = split_response(&metrics_resp);
     let metrics_body = metrics_body.trim();
     assert!(
-        metrics_body.contains("\"wasm_compiled\":true"),
-        "expected wasm_compiled:true in metrics after WASM invocation: {metrics_body}"
+        metrics_body.contains("\"wasm_compiled\":true")
+            && metrics_body.contains("\"rng_source\":\"virtio-rng\""),
+        "expected wasm_compiled:true and rng_source:virtio-rng in metrics: {metrics_body}"
     );
 
     latencies_us.sort_unstable();
@@ -965,6 +1013,8 @@ fn run_benchmark(
     let lapic_timer_irqs = extract_json_u64(metrics_body, "lapic_timer_irqs").unwrap_or(0);
     let idle_halts = extract_json_u64(metrics_body, "idle_halts").unwrap_or(0);
     let idle_halt_us = extract_json_u64(metrics_body, "idle_halt_us").unwrap_or(0);
+    let rng_bytes_generated = extract_json_u64(metrics_body, "rng_bytes_generated").unwrap_or(0);
+    let rng_calls = extract_json_u64(metrics_body, "rng_calls").unwrap_or(0);
     let cold_start_ms = boot_ready_us as f64 / 1000.0;
     let wasm_compile_ms = wasm_compile_us as f64 / 1000.0;
     let idle_halt_ms = idle_halt_us as f64 / 1000.0;
@@ -982,7 +1032,7 @@ fn run_benchmark(
         }
     }
 
-    println!("\n=== Phase 9B Benchmark Summary (QEMU microvm TCG, mode={mode}) ===");
+    println!("\n=== Phase 11 Benchmark Summary (QEMU microvm TCG, mode={mode}) ===");
     println!("ELF size:     {elf_kib:.1} KiB ({elf_bytes} bytes)");
     println!("Cold-start:   {cold_start_ms:.3} ms (boot_ready_us={boot_ready_us})");
     println!("WASM compile: {wasm_compile_ms:.3} ms (lazy first request, wasm_compile_us={wasm_compile_us})");
@@ -993,6 +1043,7 @@ fn run_benchmark(
     println!("IRQs:         virtio_net={virtio_net_irqs}, lapic_timer={lapic_timer_irqs}");
     println!("Idle:         halts={idle_halts}, halted={idle_halt_ms:.2} ms");
     println!("Static OK:    /static/index.html ({}B), /static/config.json ({}B)", index_body.len(), config_body.len());
+    println!("RNG OK:       /random -> 16B ({rand1_hex}), /random -> 16B ({rand2_hex}), /wasm nonce={wasm_nonce}");
     println!("WASM GET:     /wasm?a=19&b=23 -> {wasm_body}");
     println!("WASM POST:    /wasm -> {wasm_post_body}");
     println!("WASM TRAP:    /wasm/trap -> 429 {trap_body}");
@@ -1017,14 +1068,16 @@ fn run_benchmark(
         || wasm_host_calls < 2
         || wasm_traps < 1
         || virtio_net_irqs == 0
+        || rng_bytes_generated < 40
+        || rng_calls < 3
     {
         eprintln!(
-            "FAIL: invalid telemetry (dma_zc={dma_zc}, dma_bounce={dma_bounce}, boot_ready_us={boot_ready_us}, wasm_compile_us={wasm_compile_us}, initfs_files={initfs_files}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps}, virtio_net_irqs={virtio_net_irqs})"
+            "FAIL: invalid telemetry (dma_zc={dma_zc}, dma_bounce={dma_bounce}, boot_ready_us={boot_ready_us}, wasm_compile_us={wasm_compile_us}, initfs_files={initfs_files}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps}, virtio_net_irqs={virtio_net_irqs}, rng_bytes_generated={rng_bytes_generated}, rng_calls={rng_calls})"
         );
         std::process::exit(1);
     }
     println!(
-        "\nPASS: 100% zero-copy DMA + hardware IRQs + Rust-WASM guest verified (dma_zero_copy_shares={dma_zc}, dma_bounce_copies=0, virtio_net_irqs={virtio_net_irqs}, lapic_timer_irqs={lapic_timer_irqs}, idle_halts={idle_halts}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps})"
+        "\nPASS: 100% zero-copy DMA + hardware entropy + Rust-WASM verified (dma_zero_copy_shares={dma_zc}, dma_bounce_copies=0, rng_bytes={rng_bytes_generated}, virtio_net_irqs={virtio_net_irqs}, idle_halts={idle_halts}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps})"
     );
 }
 
@@ -1072,6 +1125,7 @@ fn package_bundle(
       "host_dev_name": "tap0"
     }}
   ],
+  "entropy": {{}},
   "machine-config": {{
     "vcpu_count": 1,
     "mem_size_mib": 128,

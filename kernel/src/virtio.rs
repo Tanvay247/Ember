@@ -4,6 +4,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 use virtio_drivers::device::blk::{SECTOR_SIZE, VirtIOBlk};
 use virtio_drivers::device::net::VirtIONetRaw;
+use virtio_drivers::device::rng::VirtIORng;
 use virtio_drivers::transport::mmio::{MmioTransport, VirtIOHeader};
 use virtio_drivers::transport::{DeviceType, Transport};
 use virtio_drivers::{BufferDirection, Hal, PAGE_SIZE, PhysAddr};
@@ -19,6 +20,7 @@ const VIRTIO_MMIO_INTERRUPT_ACK_OFFSET: u64 = 0x64;
 
 pub type EmberVirtioNet = VirtIONetRaw<EmberHal, MmioTransport<'static>, NET_QUEUE_SIZE>;
 pub type EmberVirtioBlk = VirtIOBlk<EmberHal, MmioTransport<'static>>;
+pub type EmberVirtioRng = VirtIORng<EmberHal, MmioTransport<'static>>;
 
 static DMA_ZERO_COPY_SHARES: AtomicU64 = AtomicU64::new(0);
 static DMA_BOUNCE_COPIES: AtomicU64 = AtomicU64::new(0);
@@ -65,6 +67,7 @@ pub struct VirtioDevices {
     pub net_mmio_base: u64,
     pub net_irq: u32,
     pub blk: Option<EmberVirtioBlk>,
+    pub rng: Option<EmberVirtioRng>,
 }
 
 /// Parsed VirtIO-MMIO device descriptor from the kernel command line.
@@ -216,6 +219,7 @@ pub fn probe_and_init_devices(cmdline: &str) -> VirtioDevices {
     let mut net_mmio_base = 0u64;
     let mut net_irq = 0u32;
     let mut blk_dev = None;
+    let mut rng_dev = None;
 
     for dev in devices {
         let header = unsafe { EmberHal::mmio_phys_to_virt(dev.base, dev.size) }.cast::<VirtIOHeader>();
@@ -266,6 +270,12 @@ pub fn probe_and_init_devices(cmdline: &str) -> VirtioDevices {
                 println!("[VIRTIO-BLK] sector 0 signature = \"{}\" (OK)", sig_str);
                 blk_dev = Some(blk);
             }
+            DeviceType::EntropySource => {
+                let rng = EmberVirtioRng::new(transport)
+                    .expect("failed to initialize virtio-rng");
+                println!("[VIRTIO-RNG] Hardware entropy source ready (irq={})", dev.irq);
+                rng_dev = Some(rng);
+            }
             other => {
                 println!("[VIRTIO] skipping unhandled device type {:?}", other);
             }
@@ -280,5 +290,6 @@ pub fn probe_and_init_devices(cmdline: &str) -> VirtioDevices {
         net_mmio_base,
         net_irq,
         blk: blk_dev,
+        rng: rng_dev,
     }
 }

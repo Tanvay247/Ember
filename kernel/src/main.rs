@@ -30,6 +30,7 @@ mod net;
 mod packet_pool;
 mod power;
 mod pvh;
+mod rng;
 #[macro_use]
 mod serial;
 mod time;
@@ -151,7 +152,10 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     assert!(devices.net_mmio_base != 0, "virtio-net MMIO base missing");
     let mut virtio_blk = devices.blk.expect("virtio-blk device missing");
     let virtio_net = devices.net.expect("virtio-net device missing");
+    let virtio_rng = devices.rng;
     let virtio_us = time::now_us().saturating_sub(t_virtio);
+
+    rng::init(virtio_rng);
 
     let t_initfs = time::now_us();
     initfs::mount(&mut virtio_blk);

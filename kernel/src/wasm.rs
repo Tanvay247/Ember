@@ -13,6 +13,7 @@ pub const TRAP_TEST_FUEL: u64 = 10_000;
 pub const MAX_WASM_MEMORY_BYTES: usize = 2 * 65_536; // 128 KiB (2 Wasm pages)
 const MAX_WASM_TABLE_ELEMENTS: usize = 256;
 const MAX_LOG_BYTES: usize = 256;
+const MAX_WASM_RANDOM_BYTES: usize = 256;
 const MAX_OUTPUT_BYTES: usize = 8192;
 const WASM_HEADER: &[u8; 8] = b"\x00asm\x01\x00\x00\x00";
 
@@ -171,6 +172,38 @@ fn build_host_linker(engine: &Engine) -> Linker<WasmLimiter> {
             },
         )
         .expect("failed to register ember_log host import");
+
+    linker
+        .func_wrap(
+            "ember",
+            "ember_random_bytes",
+            |mut caller: Caller<'_, WasmLimiter>, ptr: i32, len: i32| -> i32 {
+                WASM_HOST_CALLS.fetch_add(1, Ordering::Relaxed);
+                let (Ok(start), Ok(n)) = (usize::try_from(ptr), usize::try_from(len)) else {
+                    return -1;
+                };
+                if n > MAX_WASM_RANDOM_BYTES {
+                    return -1;
+                }
+                let mut tmp = [0u8; MAX_WASM_RANDOM_BYTES];
+                if crate::rng::fill_bytes(&mut tmp[..n]).is_err() {
+                    return -1;
+                }
+                let Some(Extern::Memory(mem)) = caller.get_export("memory") else {
+                    return -1;
+                };
+                let Some(end) = start.checked_add(n) else {
+                    return -1;
+                };
+                let data = mem.data_mut(&mut caller);
+                let Some(dst) = data.get_mut(start..end) else {
+                    return -1;
+                };
+                dst.copy_from_slice(&tmp[..n]);
+                n as i32
+            },
+        )
+        .expect("failed to register ember_random_bytes host import");
 
     linker
 }
