@@ -22,6 +22,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let image_only = args.iter().any(|arg| arg == "--image-only");
     let release = args.iter().any(|arg| arg == "--release");
+    let gui = args.iter().any(|arg| arg == "--gui");
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir
@@ -71,14 +72,18 @@ fn main() {
         return;
     }
 
-    let qemu_status = Command::new(qemu_binary())
+    let mut qemu_cmd = Command::new(qemu_binary());
+    qemu_cmd
         .arg("-drive")
         .arg(format!("format=raw,file={}", out_path.display()))
         .arg("-serial")
         .arg("stdio")
-        .arg("-display")
-        .arg("none")
-        .arg("-no-reboot")
+        .arg("-no-reboot");
+    if !gui {
+        qemu_cmd.arg("-display").arg("none");
+    }
+
+    let qemu_status = qemu_cmd
         .status()
         .expect("failed to launch qemu-system-x86_64");
 

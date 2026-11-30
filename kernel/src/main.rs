@@ -98,6 +98,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     println!("[HEAP] Heap allocation tests passed");
 
+    interrupts::init_pics();
+    x86_interrupts::enable();
+    println!("[IRQ] Hardware interrupts enabled (PIT timer, PS/2 keyboard, COM1 serial RX)");
+    println!("[INPUT] Type in terminal to test live serial RX interrupts:");
+
     halt_loop();
 }
 
