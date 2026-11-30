@@ -1,4 +1,5 @@
-/target
-boot-bios.img
-target/
-tools/make_image/target/
+/target/
+/kernel/target/
+/boot-bios.img
+*.img
+.DS_Store
