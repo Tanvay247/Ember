@@ -311,13 +311,15 @@ fn build_metrics_response(req_id: u64, close: bool) -> Vec<u8> {
     let initfs_files = initfs::file_count();
 
     let body = format!(
-        "{{\"uptime_ms\":{},\"boot_ready_us\":{},\"requests_served\":{},\"workers\":{},\"initfs_files\":{},\"wasm_loaded\":{},\"wasm_invocations\":{},\"wasm_traps\":{},\"wasm_fuel_consumed\":{},\"wasm_host_calls\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
+        "{{\"uptime_ms\":{},\"boot_ready_us\":{},\"requests_served\":{},\"workers\":{},\"initfs_files\":{},\"wasm_loaded\":{},\"wasm_compiled\":{},\"wasm_compile_us\":{},\"wasm_invocations\":{},\"wasm_traps\":{},\"wasm_fuel_consumed\":{},\"wasm_host_calls\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
         time::now_ms(),
         boot_ready_us,
         req_id,
         NUM_WORKERS,
         initfs_files,
         wasm_stats.loaded,
+        wasm_stats.compiled,
+        wasm_stats.compile_us,
         wasm_stats.invocations,
         wasm_stats.traps,
         wasm_stats.total_fuel_consumed,
@@ -355,6 +357,7 @@ fn build_prometheus_response(req_id: u64, close: bool) -> Vec<u8> {
          # TYPE ember_dma_bounce_copies_total counter\nember_dma_bounce_copies_total {}\n\
          # TYPE ember_slab_allocs_total counter\nember_slab_allocs_total {}\n\
          # TYPE ember_initfs_files gauge\nember_initfs_files {}\n\
+         # TYPE ember_wasm_compile_us gauge\nember_wasm_compile_us {}\n\
          # TYPE ember_wasm_invocations_total counter\nember_wasm_invocations_total {}\n\
          # TYPE ember_wasm_traps_total counter\nember_wasm_traps_total {}\n\
          # TYPE ember_wasm_fuel_consumed_total counter\nember_wasm_fuel_consumed_total {}\n\
@@ -368,6 +371,7 @@ fn build_prometheus_response(req_id: u64, close: bool) -> Vec<u8> {
         dma_bounce_copies,
         alloc_stats.slab_allocs,
         initfs_files,
+        wasm_stats.compile_us,
         wasm_stats.invocations,
         wasm_stats.traps,
         wasm_stats.total_fuel_consumed,

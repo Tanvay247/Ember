@@ -152,9 +152,10 @@ pub fn init_heap(
             | PageTableFlags::WRITABLE
             | PageTableFlags::NO_EXECUTE;
         unsafe {
-            mapper.map_to(page, frame, flags, frame_allocator)?.flush();
+            mapper.map_to(page, frame, flags, frame_allocator)?.ignore();
         }
     }
+    crate::memory::flush_tlb_all();
 
     unsafe {
         ALLOCATOR.init(HEAP_START as *mut u8, HEAP_SIZE);

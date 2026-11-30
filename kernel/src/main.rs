@@ -80,22 +80,22 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     let mut mapper = unsafe { memory::init(VirtAddr::new(0)) };
     let mut frame_allocator =
         unsafe { memory::PvhFrameAllocator::init(pvh_info.memmap, pvh_info.metadata_end) };
+    time::init();
     println!(
         "[MEM] Frame allocator start: {:#x}",
         frame_allocator.min_allocatable_addr()
     );
 
+    let t_wx = time::now_us();
     let guard_range = boot::boot_stack_guard_range();
     let wx = memory::enforce_wx_permissions(guard_range, &mut frame_allocator)
         .expect("failed to enforce W^X permissions");
+    let wx_us = time::now_us().saturating_sub(t_wx);
     println!(
         "[MEM] W^X enforced (EFER.NXE=1, CR0.WP=1): text={}p R+X, rodata={}p R+NX, data={}p R+W+NX",
         wx.rx_pages, wx.ro_nx_pages, wx.rw_nx_pages
     );
-
     let (guard_start, guard_end) = guard_range;
-    memory::unmap_guard_page(VirtAddr::new(guard_start), &mut frame_allocator)
-        .expect("failed to unmap boot stack guard page");
     println!(
         "[MEM] Boot stack guard page unmapped at {:#x}..{:#x}",
         guard_start, guard_end
@@ -104,12 +104,13 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     #[cfg(feature = "guard-page-test")]
     trigger_guard_page_overflow();
 
+    let t_heap = time::now_us();
     allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap initialization failed");
+    let heap_us = time::now_us().saturating_sub(t_heap);
 
     #[cfg(feature = "wx-test")]
     run_wx_test(pvh_info.cmdline);
     memory::init_global_frame_allocator(frame_allocator);
-    time::init();
     println!(
         "[HEAP] Initialized {} KiB at {:#x}",
         allocator::HEAP_SIZE / 1024,
@@ -119,16 +120,25 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     #[cfg(feature = "selftest")]
     run_heap_selftest();
 
+    let t_virtio = time::now_us();
     let devices = virtio::probe_and_init_devices(pvh_info.cmdline);
     let mut virtio_blk = devices.blk.expect("virtio-blk device missing");
     let virtio_net = devices.net.expect("virtio-net device missing");
+    let virtio_us = time::now_us().saturating_sub(t_virtio);
 
+    let t_initfs = time::now_us();
     initfs::mount(&mut virtio_blk);
+    let initfs_us = time::now_us().saturating_sub(t_initfs);
+
+    let t_wasm = time::now_us();
     wasm::init_from_initfs();
+    let wasm_us = time::now_us().saturating_sub(t_wasm);
 
     // Reset DMA stats after heap-backed virtio-blk reads so networking stats prove 0 bounce copies.
     virtio::reset_dma_stats();
+    let t_net = time::now_us();
     net::init_stack(virtio_net);
+    let net_us = time::now_us().saturating_sub(t_net);
 
     #[cfg(feature = "selftest")]
     net::run_ping_test();
@@ -137,6 +147,10 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     #[cfg(feature = "selftest")]
     run_async_selftest(&mut exec);
 
+    println!(
+        "[BOOT] Stage timings (us): wx={} heap={} virtio={} initfs={} wasm={} net={}",
+        wx_us, heap_us, virtio_us, initfs_us, wasm_us, net_us
+    );
     http::spawn_server(&mut exec);
     exec.run_forever_with(net::poll);
 }

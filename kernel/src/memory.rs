@@ -54,8 +54,8 @@ unsafe fn active_level_4_table(physical_memory_offset: VirtAddr) -> &'static mut
     &mut *page_table_ptr
 }
 
-fn flush_tlb_all() {
-    // Reload CR3 rather than relying solely on `invlpg` after splitting 2 MiB huge pages.
+/// Reloads `CR3` to flush stale TLB entries (including split 2 MiB huge pages).
+pub fn flush_tlb_all() {
     unsafe {
         let (frame, flags) = Cr3::read();
         Cr3::write(frame, flags);
@@ -121,21 +121,22 @@ fn apply_range_flags(
     start: u64,
     end: u64,
     flags: PageTableFlags,
-    skip_range: Option<(u64, u64)>,
+    unmap_range: Option<(u64, u64)>,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
 ) -> Result<usize, &'static str> {
     let mut count = 0usize;
     let mut addr = start;
     while addr < end {
-        if let Some((skip_start, skip_end)) = skip_range {
-            if (skip_start..skip_end).contains(&addr) {
+        let vaddr = VirtAddr::new(addr);
+        let l1 = ensure_l1_table_for_addr(vaddr, frame_allocator)?;
+        let entry = &mut l1[vaddr.p1_index()];
+        if let Some((u_start, u_end)) = unmap_range {
+            if (u_start..u_end).contains(&addr) {
+                entry.set_unused();
                 addr += Size4KiB::SIZE;
                 continue;
             }
         }
-        let vaddr = VirtAddr::new(addr);
-        let l1 = ensure_l1_table_for_addr(vaddr, frame_allocator)?;
-        let entry = &mut l1[vaddr.p1_index()];
         if entry.flags().contains(PageTableFlags::PRESENT) {
             entry.set_addr(PhysAddr::new(addr), flags);
             count += 1;
@@ -153,7 +154,8 @@ pub struct WxSummary {
 }
 
 /// Enables `IA32_EFER.NXE` and `CR0.WP`, splits kernel 2 MiB huge pages into 4 KiB PTEs,
-/// applies strict W^X permissions across `.text`, `.rodata`, and `.data`/`.bss`, and reloads `CR3`.
+/// applies strict W^X permissions across `.text`, `.rodata`, and `.data`/`.bss`, unmaps
+/// `guard_range`, and reloads `CR3` once.
 pub fn enforce_wx_permissions(
     guard_range: (u64, u64),
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
@@ -177,18 +179,23 @@ pub fn enforce_wx_permissions(
         rodata_end,
         data_start,
         kernel_end,
+        guard_range.0,
+        guard_range.1,
     ] {
         if !addr.is_multiple_of(Size4KiB::SIZE) {
-            return Err("linker section boundary is not 4 KiB aligned");
+            return Err("section or guard-page boundary is not 4 KiB aligned");
         }
     }
     if !(text_start <= text_end
         && text_end <= rodata_start
         && rodata_start <= rodata_end
         && rodata_end <= data_start
-        && data_start <= kernel_end)
+        && data_start <= kernel_end
+        && guard_range.0 >= data_start
+        && guard_range.1 <= kernel_end
+        && guard_range.0 < guard_range.1)
     {
-        return Err("linker W^X section boundaries overlap or are out of order");
+        return Err("linker W^X or guard-page boundaries overlap or are out of order");
     }
 
     let rx_pages = apply_range_flags(
@@ -227,6 +234,7 @@ pub fn enforce_wx_permissions(
 
 /// Splits any enclosing 2 MiB identity huge page into 512 x 4 KiB PTEs, unmaps
 /// `guard_vaddr`, and reloads `CR3` to flush stale 2 MiB TLB entries.
+#[allow(dead_code)]
 pub fn unmap_guard_page(
     guard_vaddr: VirtAddr,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,

@@ -26,7 +26,7 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 * **Physical Frame Allocator, Paging & 4 MiB Hybrid Slab+Fallback Heap:** `PvhFrameAllocator` allocates contiguous 4 KiB physical frames safely above low memory (< 1 MiB), `__kernel_end`, and PVH metadata; `OffsetPageTable` maps a 4 MiB heap at `0x4444_4444_0000` backed by `HybridAllocator` (fast fixed-size `16..=2048`-byte **slab** free-lists — pre-sliced object buckets for small allocations — paired with `linked_list_allocator::Heap` fallback and lock-free `allocator::stats()` telemetry).
 * **VirtIO-MMIO Discovery & Zero-Copy DMA (`VirtIONetRaw` & `virtio-blk`):** Parses `virtio_mmio.device=...` entries from the PVH command line, probes each MMIO device via `virtio-drivers`, and tracks **DMA** (*Direct Memory Access* — hardware reading/writing RAM directly without the CPU copying bytes) stats (`virtio::dma_stats()`). Network I/O runs over **`VirtIONetRaw`** backed by a 64-byte cache-line-aligned **`PacketPool`** (`32 RX + 32 TX` 2048-byte ring slots in 128 KiB of contiguous `< 4 GiB` identity-mapped RAM), so **every network packet uses zero-copy DMA (`dma_bounce_copies == 0`)** without temporary bounce buffers. `virtio-blk` checks the `EMBERFS1` header on sector `0` at boot using safe bounce buffering for heap buffers.
 * **Read-Only `initfs` (`EMBERFS1`) Block Filesystem:** At boot, [`kernel/src/initfs.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/initfs.rs) reads an immutable flat filesystem (`EMBERFS1` — 512-byte superblock, up to 16 64-byte directory entries, and sector-aligned payloads) from `virtio-blk` into RAM once so `GET /static/<filename>` serves assets with zero disk I/O per request.
-* **Embedded `#![no_std]` WebAssembly (`wasmi` 2.0) Workload Runner & Rust Guest SDK:** [`kernel/src/wasm.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/wasm.rs) validates and pre-compiles `/handler.wasm` (built from the standalone `#![no_std]` Rust guest crate [`guests/hello-wasm/`](file:///Users/tanvayturankar/Desktop/Ember/guests/hello-wasm)) once at boot (`wasmi` `2.0` with `prefer-btree-collections`, `validate`, and `portable-dispatch`), wires Ember's `"ember"` host imports (`ember_uptime_ms`, `ember_log`), and executes each HTTP request inside a fresh `Store` with **fuel metering** and a `ResourceLimiter` (`128 KiB` memory cap).
+* **Embedded `#![no_std]` WebAssembly (`wasmi` 2.0) Workload Runner & Rust Guest SDK:** [`kernel/src/wasm.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/wasm.rs) checks the `/handler.wasm` magic/version header (`\0asm\x01\0\0\0`) in microseconds at boot and lazily compiles the module once on the first WASM request (`wasmi` `2.0` with `prefer-btree-collections`, `validate`, and `portable-dispatch`), keeping sub-10 ms HTTP cold-starts while wiring Ember's `"ember"` host imports (`ember_uptime_ms`, `ember_log`) and executing requests with **fuel metering** and a `128 KiB` `ResourceLimiter`.
 * **Zero-Copy `smoltcp` IPv4/ARP/ICMP Networking:** `ZeroCopyNetDriver` connects `VirtIONetRaw` + `PacketPool` straight into `smoltcp` (`10.0.2.15/24`, gateway `10.0.2.2`), pre-posts all 32 RX DMA slots, reclaims completed TX slots lock-free, tracks RX/TX packet & byte counters (`net::stats()`), and verifies 3/3 live ICMP echo replies with `dma_bounce_copies == 0`.
 * **Cooperative `async/await` Executor & Monotonic Timer:** Implements a custom zero-allocation-on-wake intrusive FIFO executor (`Task` nodes linked directly via `RawWakerVTable` and `NonNull<Task>`, with zero external async crates) paired with an `_rdtsc()` monotonic clock (`time::sleep_ms`, `time::poll_timers`, and `executor::yield_now`).
 * **Observable Async HTTP/1.1 Server (Keep-Alive, WASM GET/POST, Static Assets & Prometheus):** Logs exact boot-to-ready timing (`[BOOT] Cold-start ready in ...ms`) and runs 4 concurrent async workers on port `80`. Supports `Connection: keep-alive` and `Connection: close`, zero-allocation static `GET /` and `GET /health` routes, `GET /wasm` (with optional `?a=&b=`), `POST /wasm` (passes up to 4 KiB request bodies into guest linear memory and returns guest JSON with `X-Wasm-Fuel`), `GET /wasm/trap` (fuel exhaustion containment demo), `GET /static/<filename>`, `X-Request-Id` tracing on dynamic responses, `GET /metrics` (JSON), and `GET /metrics/prometheus` (`text/plain; version=0.0.4`).
@@ -103,13 +103,13 @@ Run from the repository root:
   ```
 * **Run the automated 4-thread HTTP/1.1 zero-copy benchmark + `initfs` + Prometheus checks:**
   ```sh
-  # Fast production build (~5.3 ms cold start on QEMU TCG)
+  # Fast production build (~7.0 ms cold start on QEMU TCG, < 1 MiB ELF)
   cargo run -- bench
 
   # Full self-test build (adds int3, heap/slab tests, 3x ICMP ping, and 50 ms async timer checks)
   cargo run -- bench --selftest
   ```
-  > *Fast Boot vs. `--selftest`:* By default (`production` mode), Ember skips synthetic startup traps, heap allocation smoke loops, ICMP ping waits, and timer tests so HTTP traffic starts in **< 6 ms**. Pass `--selftest` to `build`, `run`, `bench`, or `package` to enable Cargo's `selftest` feature and run all boot diagnostics.
+  > *Fast Boot vs. `--selftest`:* By default (`production` mode), Ember skips synthetic startup traps, heap allocation smoke loops, ICMP ping waits, and timer tests so HTTP traffic starts in **~7.0 ms**. Pass `--selftest` to `build`, `run`, `bench`, or `package` to enable Cargo's `selftest` feature and run all boot diagnostics.
   > *Note on macOS vs. Linux:* On Apple Silicon macOS, QEMU runs `x86_64` code under **TCG** (pure software CPU emulation), while **Firecracker** on Linux runs natively on hardware via **KVM** (*Kernel-based Virtual Machine* — direct hardware virtualization).
 * **Compile only the Rust WASM guest into `assets/handler.wasm`:**
   ```sh
@@ -157,40 +157,60 @@ Run from the repository root:
 
 ---
 
+## Phase 8B Before / After Optimization Results (QEMU `microvm` TCG)
+
+| Metric | Phase 8A Baseline | Phase 8B Optimized | Change |
+| :--- | :---: | :---: | :---: |
+| **`ember.elf` Size** | `2255.6 KiB` | `963.3 KiB` | **-57.3%** (sub-1 MiB) |
+| **Executable `.text` Pages** | `287` pages (`R+X`) | `186` pages (`R+X`) | **-35.2%** (`-101` pages) |
+| **Production Cold-Start** | `22.447 ms` | `7.048 ms` | **-68.6%** (`3.18x` faster) |
+| **WASM Module Compile** | Eager at boot | `17.660 ms` (lazy, cached once) | Moved off critical boot path |
+| **HTTP Throughput (200 req, 4 thr)** | `10961.7 req/s` | `11205.5 req/s` | Zero regression (`0` bounce copies) |
+
+---
+
 ## Verified QEMU `microvm` Benchmark Output (`cargo run -- bench`)
 
 ```text
+[TIME] Monotonic TSC clock initialized (1000 ticks/us)
+[MEM] Frame allocator start: 0x283000
+[MEM] W^X enforced (EFER.NXE=1, CR0.WP=1): text=186p R+X, rodata=52p R+NX, data=148p R+W+NX
+[MEM] Boot stack guard page unmapped at 0x1f6000..0x1f7000
+[HEAP] Initialized 4096 KiB at 0x444444440000
 [INITFS] Mounted EMBERFS1 (4 files, 2393 bytes from virtio-blk)
 [INITFS]   /about.txt (108 bytes)
 [INITFS]   /config.json (64 bytes)
 [INITFS]   /handler.wasm (1669 bytes)
 [INITFS]   /index.html (552 bytes)
-[WASM] Loaded & compiled /handler.wasm (1669 bytes, fuel_limit=100000, mem_limit=128KiB, host_imports=ember)
+[WASM] Registered /handler.wasm (1669 bytes, lazy-compile, fuel_limit=100000, mem_limit=128KiB)
 [NET] Interface up: ip=10.0.2.15/24 gw=10.0.2.2 mac=52:54:00:12:34:56
-[BOOT] Cold-start ready in 24.521ms (mode=production)
+[BOOT] Stage timings (us): wx=439 heap=306 virtio=3578 initfs=775 wasm=225 net=643
+[BOOT] Cold-start ready in 7.048ms (mode=production)
 [HTTP] Async HTTP/1.1 server listening on 10.0.2.15:80 (4 concurrent workers)
 
 === WASM Guest Host Import Logs ===
 [WASM-GUEST] hello-wasm handling GET /wasm
 [WASM-GUEST] hello-wasm handling POST /wasm
 
-=== Phase 7B Benchmark Summary (QEMU microvm TCG, mode=production) ===
-Cold-start:  24.521 ms (boot_ready_us=24521)
-Requests:    200/200 succeeded (0 errors) across 4 threads
-Elapsed:     18.99 ms
-Throughput:  10532.0 req/s
-Latency:     p50=0.30 ms, p99=2.55 ms
-Static OK:   /static/index.html (552B), /static/config.json (64B)
-WASM GET:    /wasm?a=19&b=23 -> {"runtime":"ember-wasmi","module":"/handler.wasm","message":"Hello from Rust-WASM guest on Ember (uptime=67ms)!","sum":42,"fuel_consumed":5056,"req_id":203}
-WASM POST:   /wasm -> {"guest":"hello-wasm","req_id":204,"uptime_ms":77,"input_bytes":17,"echo_upper":"HELLO EMBER CLOUD"}
-WASM TRAP:   /wasm/trap -> 429 {"status":"trapped","reason":"out_of_fuel","fuel_budget":10000}
-Metrics:     {"uptime_ms":80,"boot_ready_us":24521,"requests_served":208,"workers":4,"initfs_files":4,"wasm_loaded":true,"wasm_invocations":2,"wasm_traps":1,"wasm_fuel_consumed":26625,"wasm_host_calls":4,"rx_packets":265,"tx_packets":242,"rx_bytes":28035,"tx_bytes":41957,"dma_zero_copy_shares":539,"dma_bounce_copies":0,"tx_pool_free":32,"tx_pool_capacity":32,"rx_ring_depth":32,"slab_allocs":323,"fallback_allocs":26}
-PASS: 100% zero-copy DMA + Rust-WASM guest verified (dma_zero_copy_shares=539, dma_bounce_copies=0, wasm_invocations=2, wasm_host_calls=4, wasm_traps=1)
+=== Phase 8B Benchmark Summary (QEMU microvm TCG, mode=production) ===
+ELF size:     963.3 KiB (986400 bytes)
+Cold-start:   7.048 ms (boot_ready_us=7048)
+WASM compile: 17.660 ms (lazy first request, wasm_compile_us=17660)
+Requests:     200/200 succeeded (0 errors) across 4 threads
+Elapsed:      17.85 ms
+Throughput:   11205.5 req/s
+Latency:      p50=0.31 ms, p99=2.09 ms
+Static OK:    /static/index.html (552B), /static/config.json (64B)
+WASM GET:     /wasm?a=19&b=23 -> {"runtime":"ember-wasmi","module":"/handler.wasm","message":"Hello from Rust-WASM guest on Ember (uptime=66ms)!","sum":42,"fuel_consumed":5056,"req_id":203}
+WASM POST:    /wasm -> {"guest":"hello-wasm","req_id":204,"uptime_ms":75,"input_bytes":17,"echo_upper":"HELLO EMBER CLOUD"}
+WASM TRAP:    /wasm/trap -> 429 {"status":"trapped","reason":"out_of_fuel","fuel_budget":10000}
+Metrics:      {"uptime_ms":79,"boot_ready_us":7048,"requests_served":208,"workers":4,"initfs_files":4,"wasm_loaded":true,"wasm_compiled":true,"wasm_compile_us":17660,"wasm_invocations":2,"wasm_traps":1,"wasm_fuel_consumed":26625,"wasm_host_calls":4,"rx_packets":270,"tx_packets":242,"rx_bytes":28335,"tx_bytes":42019,"dma_zero_copy_shares":544,"dma_bounce_copies":0,"tx_pool_free":32,"tx_pool_capacity":32,"rx_ring_depth":32,"slab_allocs":323,"fallback_allocs":26}
+PASS: 100% zero-copy DMA + Rust-WASM guest verified (dma_zero_copy_shares=544, dma_bounce_copies=0, wasm_invocations=2, wasm_host_calls=4, wasm_traps=1)
 ```
 
 ---
 
-## Cloud Unikernel Roadmap (v0.3 Complete)
+## Cloud Unikernel Roadmap (v0.4 Complete)
 
 - [x] **Phase 1 — Ring-0 Core:** GDT/TSS/IST, IDT exception handlers, COM1 serial, frame allocator, `OffsetPageTable`, kernel heap
 - [x] **Phase 2A — PVH Direct Boot:** Linker script with `PT_NOTE` (`XEN_ELFNOTE_PHYS32_ENTRY`), 32→64-bit trampoline, `hvm_start_info` parser, QEMU `-M microvm` runner
@@ -204,6 +224,7 @@ PASS: 100% zero-copy DMA + Rust-WASM guest verified (dma_zero_copy_shares=539, d
 - [x] **Phase 6B — Boot Stack Guard Page & `#PF` IST Stack:** 4 KiB guard page directly below the 512 KiB boot stack, 2 MiB huge-page split + `CR3` TLB flush, dedicated `PAGE_FAULT_IST_INDEX = 1`, and `cargo run -- test-guard-page` verification
 - [x] **Phase 7 — Embedded WASM Workload Runner & Rust Guest SDK:** Embedded `wasmi` `2.0` (`prefer-btree-collections`, `validate`, `portable-dispatch`), 4 MiB heap, fuel metering & 128 KiB `ResourceLimiter`, `"ember"` host imports (`ember_uptime_ms`, `ember_log`), `#![no_std]` `guests/hello-wasm` crate, `GET /wasm`, `POST /wasm`, `GET /wasm/trap`, and `cargo run -- build-guest`
 - [x] **Phase 8A — Strict W^X Memory Hardening:** 4 KiB-aligned `.text` (`R+X`), `.rodata`/`.got`/`.note.Xen` (`R+NX`), `.data`/`.bss`/heap (`R+W+NX`), `IA32_EFER.NXE` + `CR0.WP`, and `cargo run -- test-wx` hardware fault verification
+- [x] **Phase 8B — Release Binary Shrinking & Sub-10ms Cold-Start:** Fat LTO, `strip = "symbols"`, `opt-level = "z"` for `wasmi*`/`wasmparser`, batched heap & W^X+guard-page TLB flushes, lazy-compile-once WASM loading, and boot-stage microsecond profiling (`963.3 KiB` ELF, `7.048 ms` cold-start)
 
 ## Post-v0.2 Roadmap
 

@@ -14,18 +14,28 @@ pub const MAX_WASM_MEMORY_BYTES: usize = 2 * 65_536; // 128 KiB (2 Wasm pages)
 const MAX_WASM_TABLE_ELEMENTS: usize = 256;
 const MAX_LOG_BYTES: usize = 256;
 const MAX_OUTPUT_BYTES: usize = 8192;
+const WASM_HEADER: &[u8; 8] = b"\x00asm\x01\x00\x00\x00";
 
-static WASM_RUNTIME: Mutex<Option<WasmRuntime>> = Mutex::new(None);
+static WASM_STATE: Mutex<WasmRuntimeState> = Mutex::new(WasmRuntimeState::Empty);
 static WASM_LOADED: AtomicBool = AtomicBool::new(false);
+static WASM_COMPILED: AtomicBool = AtomicBool::new(false);
+static WASM_COMPILE_US: AtomicU64 = AtomicU64::new(0);
 static WASM_INVOCATIONS: AtomicU64 = AtomicU64::new(0);
 static WASM_TRAPS: AtomicU64 = AtomicU64::new(0);
 static WASM_FUEL_CONSUMED: AtomicU64 = AtomicU64::new(0);
 static WASM_HOST_CALLS: AtomicU64 = AtomicU64::new(0);
 
-struct WasmRuntime {
+#[derive(Clone)]
+struct CompiledWasm {
     engine: Engine,
     module: Module,
     linker: Linker<WasmLimiter>,
+}
+
+enum WasmRuntimeState {
+    Empty,
+    Uncompiled(&'static [u8]),
+    Compiled(CompiledWasm),
 }
 
 struct WasmLimiter;
@@ -80,6 +90,8 @@ pub struct WasmPostResult {
 /// Live telemetry counters for embedded `wasmi` execution.
 pub struct WasmStats {
     pub loaded: bool,
+    pub compiled: bool,
+    pub compile_us: u64,
     pub invocations: u64,
     pub traps: u64,
     pub total_fuel_consumed: u64,
@@ -89,6 +101,8 @@ pub struct WasmStats {
 pub fn stats() -> WasmStats {
     WasmStats {
         loaded: WASM_LOADED.load(Ordering::Relaxed),
+        compiled: WASM_COMPILED.load(Ordering::Relaxed),
+        compile_us: WASM_COMPILE_US.load(Ordering::Relaxed),
         invocations: WASM_INVOCATIONS.load(Ordering::Relaxed),
         traps: WASM_TRAPS.load(Ordering::Relaxed),
         total_fuel_consumed: WASM_FUEL_CONSUMED.load(Ordering::Relaxed),
@@ -96,17 +110,30 @@ pub fn stats() -> WasmStats {
     }
 }
 
-/// Validates and pre-compiles `/handler.wasm` from `initfs` once at boot,
-/// and binds Ember's `"ember"` host import module (`ember_uptime_ms`, `ember_log`).
+/// Validates `/handler.wasm`'s 8-byte header from `initfs` in microseconds at boot and
+/// defers `wasmi::Module` compilation until the first WASM request arrives.
 pub fn init_from_initfs() {
     let wasm_bytes = initfs::get("handler.wasm").expect("handler.wasm missing from initfs");
+    assert!(
+        wasm_bytes.len() >= WASM_HEADER.len() && &wasm_bytes[..8] == WASM_HEADER,
+        "invalid WASM header in /handler.wasm"
+    );
 
-    let mut config = Config::default();
-    config.consume_fuel(true);
-    let engine = Engine::new(&config);
-    let module = Module::new(&engine, wasm_bytes).expect("failed to compile /handler.wasm");
+    *WASM_STATE.lock() = WasmRuntimeState::Uncompiled(wasm_bytes);
+    WASM_LOADED.store(true, Ordering::Relaxed);
+    WASM_COMPILED.store(false, Ordering::Relaxed);
+    WASM_COMPILE_US.store(0, Ordering::Relaxed);
 
-    let mut linker = Linker::<WasmLimiter>::new(&engine);
+    println!(
+        "[WASM] Registered /handler.wasm ({} bytes, lazy-compile, fuel_limit={}, mem_limit={}KiB)",
+        wasm_bytes.len(),
+        MAX_FUEL,
+        MAX_WASM_MEMORY_BYTES / 1024
+    );
+}
+
+fn build_host_linker(engine: &Engine) -> Linker<WasmLimiter> {
+    let mut linker = Linker::<WasmLimiter>::new(engine);
     linker
         .func_wrap(
             "ember",
@@ -145,38 +172,55 @@ pub fn init_from_initfs() {
         )
         .expect("failed to register ember_log host import");
 
-    *WASM_RUNTIME.lock() = Some(WasmRuntime {
-        engine,
-        module,
-        linker,
-    });
-    WASM_LOADED.store(true, Ordering::Relaxed);
+    linker
+}
 
-    println!(
-        "[WASM] Loaded & compiled /handler.wasm ({} bytes, fuel_limit={}, mem_limit={}KiB, host_imports=ember)",
-        wasm_bytes.len(),
-        MAX_FUEL,
-        MAX_WASM_MEMORY_BYTES / 1024
-    );
+fn get_or_compile_runtime() -> Result<CompiledWasm, &'static str> {
+    let mut guard = WASM_STATE.lock();
+    match &*guard {
+        WasmRuntimeState::Compiled(compiled) => Ok(compiled.clone()),
+        WasmRuntimeState::Empty => Err("WASM runtime not initialized"),
+        WasmRuntimeState::Uncompiled(wasm_bytes) => {
+            let t0 = time::now_us();
+            let mut config = Config::default();
+            config.consume_fuel(true);
+            let engine = Engine::new(&config);
+            let module =
+                Module::new(&engine, *wasm_bytes).map_err(|_| "failed to compile /handler.wasm")?;
+            let linker = build_host_linker(&engine);
+            let compiled = CompiledWasm {
+                engine,
+                module,
+                linker,
+            };
+            let elapsed_us = time::now_us().saturating_sub(t0);
+            WASM_COMPILE_US.store(elapsed_us, Ordering::Relaxed);
+            WASM_COMPILED.store(true, Ordering::Relaxed);
+            *guard = WasmRuntimeState::Compiled(compiled.clone());
+            println!(
+                "[WASM] Compiled /handler.wasm in {}.{:03}ms (cached for reuse)",
+                elapsed_us / 1000,
+                elapsed_us % 1000
+            );
+            Ok(compiled)
+        }
+    }
 }
 
 fn instantiate_with_fuel(
     fuel_budget: u64,
 ) -> Result<(Store<WasmLimiter>, Instance), &'static str> {
-    let (engine, module, linker) = {
-        let guard = WASM_RUNTIME.lock();
-        let rt = guard.as_ref().ok_or("WASM runtime not initialized")?;
-        (rt.engine.clone(), rt.module.clone(), rt.linker.clone())
-    };
+    let compiled = get_or_compile_runtime()?;
 
-    let mut store = Store::new(&engine, WasmLimiter);
+    let mut store = Store::new(&compiled.engine, WasmLimiter);
     store.limiter(|limiter| limiter);
     store
         .set_fuel(fuel_budget)
         .map_err(|_| "failed to set WASM fuel")?;
 
-    let instance = linker
-        .instantiate_and_start(&mut store, &module)
+    let instance = compiled
+        .linker
+        .instantiate_and_start(&mut store, &compiled.module)
         .map_err(|_| "failed to instantiate WASM module")?;
     Ok((store, instance))
 }

@@ -504,6 +504,7 @@ fn run_interactive(kernel_elf: &Path, initfs_img: &Path, port: u16) {
 
 fn run_benchmark(
     kernel_elf: &Path,
+    elf_bytes: u64,
     initfs_img: &Path,
     port: u16,
     total_requests: usize,
@@ -719,6 +720,7 @@ fn run_benchmark(
             && prom_hdr.contains("Content-Type: text/plain; version=0.0.4")
             && prom_body.contains("ember_dma_bounce_copies_total 0")
             && prom_body.contains(&expected_prom_initfs)
+            && prom_body.contains("ember_wasm_compile_us")
             && prom_body.contains("ember_wasm_invocations_total 2")
             && prom_body.contains("ember_wasm_traps_total 1")
             && prom_body.contains("ember_wasm_host_calls_total"),
@@ -727,6 +729,10 @@ fn run_benchmark(
 
     let (_, metrics_body) = split_response(&metrics_resp);
     let metrics_body = metrics_body.trim();
+    assert!(
+        metrics_body.contains("\"wasm_compiled\":true"),
+        "expected wasm_compiled:true in metrics after WASM invocation: {metrics_body}"
+    );
 
     latencies_us.sort_unstable();
     let succeeded = latencies_us.len();
@@ -751,10 +757,13 @@ fn run_benchmark(
     let dma_bounce = extract_json_u64(metrics_body, "dma_bounce_copies").unwrap_or(u64::MAX);
     let boot_ready_us = extract_json_u64(metrics_body, "boot_ready_us").unwrap_or(0);
     let initfs_files = extract_json_u64(metrics_body, "initfs_files").unwrap_or(0);
+    let wasm_compile_us = extract_json_u64(metrics_body, "wasm_compile_us").unwrap_or(0);
     let wasm_invocations = extract_json_u64(metrics_body, "wasm_invocations").unwrap_or(0);
     let wasm_traps = extract_json_u64(metrics_body, "wasm_traps").unwrap_or(0);
     let wasm_host_calls = extract_json_u64(metrics_body, "wasm_host_calls").unwrap_or(0);
     let cold_start_ms = boot_ready_us as f64 / 1000.0;
+    let wasm_compile_ms = wasm_compile_us as f64 / 1000.0;
+    let elf_kib = elf_bytes as f64 / 1024.0;
     let mode = if selftest { "selftest" } else { "production" };
 
     let guest_logs: Vec<_> = drained_log
@@ -768,17 +777,19 @@ fn run_benchmark(
         }
     }
 
-    println!("\n=== Phase 7B Benchmark Summary (QEMU microvm TCG, mode={mode}) ===");
-    println!("Cold-start:  {cold_start_ms:.3} ms (boot_ready_us={boot_ready_us})");
-    println!("Requests:    {succeeded}/{total_requests} succeeded ({errors} errors) across {concurrency} threads");
-    println!("Elapsed:     {:.2} ms", elapsed_secs * 1000.0);
-    println!("Throughput:  {:.1} req/s", rps);
-    println!("Latency:     p50={p50_ms:.2} ms, p99={p99_ms:.2} ms");
-    println!("Static OK:   /static/index.html ({}B), /static/config.json ({}B)", index_body.len(), config_body.len());
-    println!("WASM GET:    /wasm?a=19&b=23 -> {wasm_body}");
-    println!("WASM POST:   /wasm -> {wasm_post_body}");
-    println!("WASM TRAP:   /wasm/trap -> 429 {trap_body}");
-    println!("Metrics:     {metrics_body}");
+    println!("\n=== Phase 8B Benchmark Summary (QEMU microvm TCG, mode={mode}) ===");
+    println!("ELF size:     {elf_kib:.1} KiB ({elf_bytes} bytes)");
+    println!("Cold-start:   {cold_start_ms:.3} ms (boot_ready_us={boot_ready_us})");
+    println!("WASM compile: {wasm_compile_ms:.3} ms (lazy first request, wasm_compile_us={wasm_compile_us})");
+    println!("Requests:     {succeeded}/{total_requests} succeeded ({errors} errors) across {concurrency} threads");
+    println!("Elapsed:      {:.2} ms", elapsed_secs * 1000.0);
+    println!("Throughput:   {:.1} req/s", rps);
+    println!("Latency:      p50={p50_ms:.2} ms, p99={p99_ms:.2} ms");
+    println!("Static OK:    /static/index.html ({}B), /static/config.json ({}B)", index_body.len(), config_body.len());
+    println!("WASM GET:     /wasm?a=19&b=23 -> {wasm_body}");
+    println!("WASM POST:    /wasm -> {wasm_post_body}");
+    println!("WASM TRAP:    /wasm/trap -> 429 {trap_body}");
+    println!("Metrics:      {metrics_body}");
     println!("\n=== /metrics/prometheus ===\n{}", prom_body.trim());
 
     if errors > 0 || succeeded != total_requests {
@@ -793,13 +804,14 @@ fn run_benchmark(
     if dma_zc == 0
         || dma_bounce != 0
         || boot_ready_us == 0
+        || wasm_compile_us == 0
         || initfs_files != expected_initfs_files as u64
         || wasm_invocations < 2
         || wasm_host_calls < 2
         || wasm_traps < 1
     {
         eprintln!(
-            "FAIL: invalid telemetry (dma_zc={dma_zc}, dma_bounce={dma_bounce}, boot_ready_us={boot_ready_us}, initfs_files={initfs_files}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps})"
+            "FAIL: invalid telemetry (dma_zc={dma_zc}, dma_bounce={dma_bounce}, boot_ready_us={boot_ready_us}, wasm_compile_us={wasm_compile_us}, initfs_files={initfs_files}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps})"
         );
         std::process::exit(1);
     }
@@ -1208,12 +1220,13 @@ fn main() {
                 let _ = build_wasm_guest(&root);
             }
             let features: &[&str] = if selftest { &["selftest"] } else { &[] };
-            let (kernel_elf, _) = build_kernel(&root, true, features);
+            let (kernel_elf, elf_bytes) = build_kernel(&root, true, features);
             let assets_dir = resolve_path(&root, &assets);
             let initfs_img = root.join("target").join("initfs.img");
             let manifest = pack_initfs(&assets_dir, &initfs_img);
             run_benchmark(
                 &kernel_elf,
+                elf_bytes,
                 &initfs_img,
                 port,
                 requests,

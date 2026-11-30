@@ -2,8 +2,8 @@
 target = "x86_64-unknown-none"
 
 [target.x86_64-unknown-none]
+# Use the target's default code model (`kernel`) so cross-crate LTO bitcode matches sysroot `core`/`alloc`.
 rustflags = [
     "-C", "link-arg=-Tlinker.ld",
     "-C", "relocation-model=static",
-    "-C", "code-model=small",
 ]
