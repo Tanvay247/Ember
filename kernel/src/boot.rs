@@ -1,6 +1,6 @@
 use core::arch::global_asm;
 
-const BOOT_STACK_SIZE: usize = 64 * 1024;
+const BOOT_STACK_SIZE: usize = 512 * 1024;
 
 #[repr(C, align(4096))]
 struct PageTableStorage([u64; 512]);

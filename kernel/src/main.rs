@@ -19,6 +19,7 @@ mod http;
 mod interrupts;
 mod memory;
 mod net;
+mod packet_pool;
 mod pvh;
 #[macro_use]
 mod serial;
@@ -97,12 +98,25 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     let greeting: String = format!("Ember microVM heap ready ({} bytes)", allocator::HEAP_SIZE);
     println!("[HEAP] String = \"{}\"", greeting);
 
-    println!("[HEAP] Heap allocation tests passed");
+    // Quick slab reuse check (black_box prevents release builds from eliding Box allocations).
+    for _ in 0..8 {
+        let slab_box = core::hint::black_box(Box::new([0u64; 8]));
+        drop(core::hint::black_box(slab_box));
+    }
+    let alloc_stats = allocator::stats();
+    assert!(alloc_stats.slab_allocs > 0 && alloc_stats.slab_deallocs > 0);
+    println!(
+        "[HEAP] Hybrid slab+fallback tests passed (slab_allocs={}, slab_deallocs={}, fallback_allocs={})",
+        alloc_stats.slab_allocs, alloc_stats.slab_deallocs, alloc_stats.fallback_allocs
+    );
 
     let devices = virtio::probe_and_init_devices(pvh_info.cmdline);
     let _virtio_blk = devices.blk.expect("virtio-blk device missing");
     let virtio_net = devices.net.expect("virtio-net device missing");
-    let virtio_net = net::run_ping_test(virtio_net);
+
+    // Reset DMA stats after the heap-backed virtio-blk test so networking stats prove 0 bounce copies.
+    virtio::reset_dma_stats();
+    net::run_ping_test_and_init_stack(virtio_net);
 
     let mut exec = executor::Executor::new();
     let completed = Arc::new(AtomicUsize::new(0));
@@ -150,7 +164,6 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     assert!(timer_10ms_done.load(Ordering::Acquire));
     println!("[ASYNC] Phase 3A intrusive executor tests passed (3/3 tasks completed)");
 
-    net::init_stack(virtio_net);
     http::spawn_server(&mut exec);
     exec.run_forever_with(net::poll);
 }

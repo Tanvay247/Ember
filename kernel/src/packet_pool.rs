@@ -1,0 +1,150 @@
+use crate::memory;
+
+pub const SLOT_SIZE: usize = 2048;
+pub const RX_SLOTS: usize = 32;
+pub const TX_SLOTS: usize = 32;
+pub const TOTAL_SLOTS: usize = RX_SLOTS + TX_SLOTS;
+
+const PAGE_SIZE: usize = 4096;
+const POOL_BYTES: usize = TOTAL_SLOTS * SLOT_SIZE;
+const POOL_PAGES: usize = POOL_BYTES / PAGE_SIZE;
+
+/// Owned index handle into the fixed DMA-resident `PacketPool`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotId(u8);
+
+impl SlotId {
+    #[inline]
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Contiguous, 64-byte cache-line-aligned DMA buffer slab inside identity-mapped RAM (< 4 GiB).
+///
+/// Every slot lives at a pinned physical address (`vaddr == paddr`), eliminating bounce-buffer
+/// copies and per-packet heap allocations on the VirtIO network hot path.
+pub struct PacketPool {
+    base_paddr: u64,
+    in_flight: [bool; TOTAL_SLOTS],
+    rx_free: [u8; RX_SLOTS],
+    rx_free_len: usize,
+    tx_free: [u8; TX_SLOTS],
+    tx_free_len: usize,
+}
+
+impl PacketPool {
+    /// Allocates and zeroes the 128 KiB contiguous DMA slab from identity-mapped physical RAM.
+    pub fn new() -> Self {
+        let paddr = memory::alloc_contiguous_pages(POOL_PAGES)
+            .expect("failed to allocate contiguous DMA pages for PacketPool");
+        let base_paddr = paddr.as_u64();
+
+        // 4 KiB alignment guarantees 64-byte cache-line alignment for every 2048-byte slot.
+        debug_assert!(base_paddr % 64 == 0);
+
+        unsafe {
+            core::ptr::write_bytes(base_paddr as *mut u8, 0, POOL_BYTES);
+        }
+
+        let mut rx_free = [0u8; RX_SLOTS];
+        for (i, slot) in rx_free.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+
+        let mut tx_free = [0u8; TX_SLOTS];
+        for (i, slot) in tx_free.iter_mut().enumerate() {
+            *slot = (RX_SLOTS + i) as u8;
+        }
+
+        Self {
+            base_paddr,
+            in_flight: [false; TOTAL_SLOTS],
+            rx_free,
+            rx_free_len: RX_SLOTS,
+            tx_free,
+            tx_free_len: TX_SLOTS,
+        }
+    }
+
+    #[inline]
+    pub fn tx_free_count(&self) -> usize {
+        self.tx_free_len
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn tx_capacity(&self) -> usize {
+        TX_SLOTS
+    }
+
+    #[inline]
+    pub fn acquire_rx(&mut self) -> Option<SlotId> {
+        if self.rx_free_len == 0 {
+            return None;
+        }
+        self.rx_free_len -= 1;
+        let id = self.rx_free[self.rx_free_len];
+        assert!(!self.in_flight[id as usize], "RX slot already in flight");
+        self.in_flight[id as usize] = true;
+        Some(SlotId(id))
+    }
+
+    #[inline]
+    pub fn release_rx(&mut self, slot: SlotId) {
+        let idx = slot.index();
+        assert!(idx < RX_SLOTS, "invalid RX slot index");
+        assert!(self.in_flight[idx], "double release of RX slot");
+        self.in_flight[idx] = false;
+        self.rx_free[self.rx_free_len] = slot.0;
+        self.rx_free_len += 1;
+    }
+
+    #[inline]
+    pub fn acquire_tx(&mut self) -> Option<SlotId> {
+        if self.tx_free_len == 0 {
+            return None;
+        }
+        self.tx_free_len -= 1;
+        let id = self.tx_free[self.tx_free_len];
+        assert!(!self.in_flight[id as usize], "TX slot already in flight");
+        self.in_flight[id as usize] = true;
+        Some(SlotId(id))
+    }
+
+    #[inline]
+    pub fn release_tx(&mut self, slot: SlotId) {
+        let idx = slot.index();
+        assert!((RX_SLOTS..TOTAL_SLOTS).contains(&idx), "invalid TX slot index");
+        assert!(self.in_flight[idx], "double release of TX slot");
+        self.in_flight[idx] = false;
+        self.tx_free[self.tx_free_len] = slot.0;
+        self.tx_free_len += 1;
+    }
+
+    /// Returns the pinned virtual/physical base address of `slot`.
+    #[inline]
+    pub fn slot_ptr(&self, slot: SlotId) -> *mut u8 {
+        let idx = slot.index();
+        debug_assert!(idx < TOTAL_SLOTS);
+        (self.base_paddr + (idx * SLOT_SIZE) as u64) as *mut u8
+    }
+
+    /// Returns an immutable slice for `slot`.
+    ///
+    /// # Safety
+    /// Caller must ensure `slot` is not concurrently mutated by hardware or another reference.
+    #[inline]
+    pub unsafe fn slot_slice(&self, slot: SlotId) -> &[u8] {
+        core::slice::from_raw_parts(self.slot_ptr(slot), SLOT_SIZE)
+    }
+
+    /// Returns a mutable slice for `slot`.
+    ///
+    /// # Safety
+    /// Caller must ensure `slot` is exclusively owned and not concurrently accessed by hardware.
+    #[inline]
+    pub unsafe fn slot_slice_mut(&mut self, slot: SlotId) -> &mut [u8] {
+        core::slice::from_raw_parts_mut(self.slot_ptr(slot), SLOT_SIZE)
+    }
+}

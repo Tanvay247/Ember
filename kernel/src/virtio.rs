@@ -1,8 +1,9 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU64, Ordering};
 use virtio_drivers::device::blk::{SECTOR_SIZE, VirtIOBlk};
-use virtio_drivers::device::net::VirtIONet;
+use virtio_drivers::device::net::VirtIONetRaw;
 use virtio_drivers::transport::mmio::{MmioTransport, VirtIOHeader};
 use virtio_drivers::transport::{DeviceType, Transport};
 use virtio_drivers::{BufferDirection, Hal, PAGE_SIZE, PhysAddr};
@@ -12,11 +13,27 @@ use crate::memory;
 
 const IDENTITY_MAP_LIMIT: u64 = 0x1_0000_0000;
 const BLK_TEST_SIGNATURE: &[u8] = b"EMBER-VIRTIO-BLK-OK";
-const NET_QUEUE_SIZE: usize = 16;
-const NET_RX_BUF_LEN: usize = 2048;
+pub const NET_QUEUE_SIZE: usize = 64;
 
-pub type EmberVirtioNet = VirtIONet<EmberHal, MmioTransport<'static>, NET_QUEUE_SIZE>;
+pub type EmberVirtioNet = VirtIONetRaw<EmberHal, MmioTransport<'static>, NET_QUEUE_SIZE>;
 pub type EmberVirtioBlk = VirtIOBlk<EmberHal, MmioTransport<'static>>;
+
+static DMA_ZERO_COPY_SHARES: AtomicU64 = AtomicU64::new(0);
+static DMA_BOUNCE_COPIES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(dma_zero_copy_shares, dma_bounce_copies)` observed by `EmberHal::share`.
+pub fn dma_stats() -> (u64, u64) {
+    (
+        DMA_ZERO_COPY_SHARES.load(Ordering::Relaxed),
+        DMA_BOUNCE_COPIES.load(Ordering::Relaxed),
+    )
+}
+
+/// Resets the DMA zero-copy and bounce-copy counters.
+pub fn reset_dma_stats() {
+    DMA_ZERO_COPY_SHARES.store(0, Ordering::Relaxed);
+    DMA_BOUNCE_COPIES.store(0, Ordering::Relaxed);
+}
 
 /// Initialized VirtIO devices discovered from the PVH command line.
 pub struct VirtioDevices {
@@ -76,11 +93,13 @@ unsafe impl Hal for EmberHal {
             .checked_add(len as u64)
             .is_some_and(|end| end <= IDENTITY_MAP_LIMIT)
         {
+            DMA_ZERO_COPY_SHARES.fetch_add(1, Ordering::Relaxed);
             return vaddr;
         }
 
         // Buffer lives outside the 4 GiB identity map (e.g., kernel heap at 0x4444_4444_0000);
         // allocate a temporary contiguous DMA bounce buffer inside identity-mapped physical RAM.
+        DMA_BOUNCE_COPIES.fetch_add(1, Ordering::Relaxed);
         let pages = len.div_ceil(PAGE_SIZE).max(1);
         let (paddr, dma_ptr) = Self::dma_alloc(pages, direction);
 
@@ -184,7 +203,7 @@ pub fn probe_and_init_devices(cmdline: &str) -> VirtioDevices {
 
         match dev_type {
             DeviceType::Network => {
-                let net = EmberVirtioNet::new(transport, NET_RX_BUF_LEN)
+                let net = EmberVirtioNet::new(transport)
                     .expect("failed to initialize virtio-net");
                 let mac = net.mac_address();
                 println!(

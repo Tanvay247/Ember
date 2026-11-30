@@ -1,6 +1,8 @@
 use alloc::vec;
 use core::cell::RefCell;
 use core::future::poll_fn;
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -10,101 +12,264 @@ use smoltcp::wire::{
     EthernetAddress, HardwareAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr, Ipv4Address,
 };
 use spin::Mutex;
-use virtio_drivers::device::net::RxBuffer;
 
-use crate::virtio::EmberVirtioNet;
-use crate::{println, time};
+use crate::packet_pool::{PacketPool, SLOT_SIZE, SlotId, TX_SLOTS};
+use crate::virtio::{EmberVirtioNet, NET_QUEUE_SIZE};
+use crate::{println, time, virtio};
 
 static NET_STACK: Mutex<Option<NetStack>> = Mutex::new(None);
 
-/// `smoltcp::phy::Device` adapter around `virtio_drivers::device::net::VirtIONet`.
-pub struct VirtioNetDevice {
-    dev: RefCell<EmberVirtioNet>,
+static RX_PACKETS: AtomicU64 = AtomicU64::new(0);
+static TX_PACKETS: AtomicU64 = AtomicU64::new(0);
+static RX_BYTES: AtomicU64 = AtomicU64::new(0);
+static TX_BYTES: AtomicU64 = AtomicU64::new(0);
+static TX_POOL_FREE: AtomicU64 = AtomicU64::new(TX_SLOTS as u64);
+static RX_RING_DEPTH: AtomicU64 = AtomicU64::new(0);
+
+/// Live zero-copy networking telemetry counters.
+pub struct NetStats {
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub tx_pool_free: u64,
+    pub tx_pool_capacity: u64,
+    pub rx_ring_depth: u64,
 }
 
-impl VirtioNetDevice {
-    pub fn new(net: EmberVirtioNet) -> Self {
+pub fn stats() -> NetStats {
+    NetStats {
+        rx_packets: RX_PACKETS.load(Ordering::Relaxed),
+        tx_packets: TX_PACKETS.load(Ordering::Relaxed),
+        rx_bytes: RX_BYTES.load(Ordering::Relaxed),
+        tx_bytes: TX_BYTES.load(Ordering::Relaxed),
+        tx_pool_free: TX_POOL_FREE.load(Ordering::Relaxed),
+        tx_pool_capacity: TX_SLOTS as u64,
+        rx_ring_depth: RX_RING_DEPTH.load(Ordering::Relaxed),
+    }
+}
+
+struct ZeroCopyNetState {
+    raw: EmberVirtioNet,
+    pool: PacketPool,
+    rx_inflight: [Option<SlotId>; NET_QUEUE_SIZE],
+    tx_inflight: [Option<(SlotId, usize)>; NET_QUEUE_SIZE],
+    rx_ring_depth: usize,
+}
+
+impl ZeroCopyNetState {
+    fn new(raw: EmberVirtioNet) -> Self {
+        let mut state = Self {
+            raw,
+            pool: PacketPool::new(),
+            rx_inflight: [None; NET_QUEUE_SIZE],
+            tx_inflight: [None; NET_QUEUE_SIZE],
+            rx_ring_depth: 0,
+        };
+        state.prepost_rx();
+        TX_POOL_FREE.store(state.pool.tx_free_count() as u64, Ordering::Relaxed);
+        RX_RING_DEPTH.store(state.rx_ring_depth as u64, Ordering::Relaxed);
+        state
+    }
+
+    fn prepost_rx(&mut self) {
+        while let Some(slot) = self.pool.acquire_rx() {
+            let buf = unsafe { self.pool.slot_slice_mut(slot) };
+            match unsafe { self.raw.receive_begin(buf) } {
+                Ok(token) => {
+                    assert!(self.rx_inflight[token as usize].is_none());
+                    self.rx_inflight[token as usize] = Some(slot);
+                    self.rx_ring_depth += 1;
+                }
+                Err(virtio_drivers::Error::QueueFull) => {
+                    self.pool.release_rx(slot);
+                    break;
+                }
+                Err(err) => panic!("virtio-net prepost RX failed: {:?}", err),
+            }
+        }
+    }
+
+    fn post_rx_slot(&mut self, slot: SlotId) {
+        let buf = unsafe { self.pool.slot_slice_mut(slot) };
+        let token = unsafe { self.raw.receive_begin(buf) }
+            .expect("virtio-net RX ring full when recycling slot");
+        assert!(self.rx_inflight[token as usize].is_none());
+        self.rx_inflight[token as usize] = Some(slot);
+        self.rx_ring_depth += 1;
+        RX_RING_DEPTH.store(self.rx_ring_depth as u64, Ordering::Relaxed);
+    }
+
+    /// Reclaims all completed TX descriptors in a batch and returns their DMA slots to `pool`.
+    fn reclaim_tx(&mut self) {
+        while let Some(token) = self.raw.poll_transmit() {
+            let (slot, tx_len) = self.tx_inflight[token as usize]
+                .take()
+                .expect("completed TX token missing from tx_inflight");
+            let buf = unsafe { self.pool.slot_slice(slot) };
+            let _ = unsafe { self.raw.transmit_complete(token, &buf[..tx_len]) }
+                .expect("virtio-net transmit_complete failed");
+            self.pool.release_tx(slot);
+        }
+        TX_POOL_FREE.store(self.pool.tx_free_count() as u64, Ordering::Relaxed);
+    }
+}
+
+/// Zero-copy batched `smoltcp::phy::Device` backed by `VirtIONetRaw` and `PacketPool`.
+pub struct ZeroCopyNetDriver {
+    state: RefCell<ZeroCopyNetState>,
+}
+
+impl ZeroCopyNetDriver {
+    pub fn new(raw: EmberVirtioNet) -> Self {
         Self {
-            dev: RefCell::new(net),
+            state: RefCell::new(ZeroCopyNetState::new(raw)),
         }
     }
 }
 
-pub struct VirtioRxToken<'a> {
-    dev: &'a RefCell<EmberVirtioNet>,
-    rx_buf: RxBuffer,
+pub struct ZeroCopyRxToken<'a> {
+    state: &'a RefCell<ZeroCopyNetState>,
+    slot: SlotId,
+    pkt_ptr: NonNull<u8>,
+    pkt_len: usize,
 }
 
-pub struct VirtioTxToken<'a> {
-    dev: &'a RefCell<EmberVirtioNet>,
+pub struct ZeroCopyTxToken<'a> {
+    state: &'a RefCell<ZeroCopyNetState>,
 }
 
-impl RxToken for VirtioRxToken<'_> {
+impl RxToken for ZeroCopyRxToken<'_> {
     fn consume<R, F>(self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
-        // Pass the packet slice before borrowing `dev` so `smoltcp` can call `TxToken::consume`
-        // inside `f` (e.g., auto-replying to ARP/ICMP) without a RefCell borrow conflict.
-        let result = f(self.rx_buf.packet());
-        self.dev
-            .borrow_mut()
-            .recycle_rx_buffer(self.rx_buf)
-            .expect("failed to recycle virtio-net RX buffer");
+        // Pass the pinned DMA payload slice directly to `smoltcp` without holding `RefCell`
+        // so `smoltcp` can synchronously invoke `TxToken::consume` inside `f` (ARP/ICMP).
+        let payload = unsafe { core::slice::from_raw_parts(self.pkt_ptr.as_ptr(), self.pkt_len) };
+        let result = f(payload);
+
+        // Immediately re-post the exact same DMA slot back to the RX virtqueue.
+        self.state.borrow_mut().post_rx_slot(self.slot);
         result
     }
 }
 
-impl TxToken for VirtioTxToken<'_> {
+impl TxToken for ZeroCopyTxToken<'_> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut tx_buf = self.dev.borrow().new_tx_buffer(len);
-        let result = f(tx_buf.packet_mut());
-        self.dev
-            .borrow_mut()
-            .send(tx_buf)
-            .expect("virtio-net send failed");
+        let mut state_guard = self.state.borrow_mut();
+        let state = &mut *state_guard;
+        state.reclaim_tx();
+
+        let slot = loop {
+            if let Some(s) = state.pool.acquire_tx() {
+                break s;
+            }
+            core::hint::spin_loop();
+            state.reclaim_tx();
+        };
+
+        let hdr_len = {
+            let buf = unsafe { state.pool.slot_slice_mut(slot) };
+            let hdr_len = state
+                .raw
+                .fill_buffer_header(buf)
+                .expect("TX DMA slot too small for virtio net header");
+            assert!(
+                hdr_len + len <= SLOT_SIZE,
+                "TX packet ({} + {}B) exceeds DMA slot size {}",
+                hdr_len,
+                len,
+                SLOT_SIZE
+            );
+            hdr_len
+        };
+
+        let result = {
+            let buf = unsafe { state.pool.slot_slice_mut(slot) };
+            f(&mut buf[hdr_len..hdr_len + len])
+        };
+
+        let tx_len = hdr_len + len;
+        let buf_ptr = state.pool.slot_ptr(slot);
+        let token = loop {
+            let tx_slice = unsafe { core::slice::from_raw_parts(buf_ptr, tx_len) };
+            match unsafe { state.raw.transmit_begin(tx_slice) } {
+                Ok(tok) => break tok,
+                Err(virtio_drivers::Error::QueueFull) => {
+                    state.reclaim_tx();
+                    core::hint::spin_loop();
+                }
+                Err(err) => panic!("virtio-net transmit_begin failed: {:?}", err),
+            }
+        };
+
+        assert!(state.tx_inflight[token as usize].is_none());
+        state.tx_inflight[token as usize] = Some((slot, tx_len));
+
+        TX_PACKETS.fetch_add(1, Ordering::Relaxed);
+        TX_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+        TX_POOL_FREE.store(state.pool.tx_free_count() as u64, Ordering::Relaxed);
+
         result
     }
 }
 
-impl Device for VirtioNetDevice {
+impl Device for ZeroCopyNetDriver {
     type RxToken<'a>
-        = VirtioRxToken<'a>
+        = ZeroCopyRxToken<'a>
     where
         Self: 'a;
     type TxToken<'a>
-        = VirtioTxToken<'a>
+        = ZeroCopyTxToken<'a>
     where
         Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let rx_buf = {
-            let mut dev = self.dev.borrow_mut();
-            if !dev.can_recv() {
-                return None;
-            }
-            match dev.receive() {
-                Ok(buf) => buf,
-                Err(virtio_drivers::Error::NotReady) => return None,
-                Err(err) => panic!("virtio-net receive error: {:?}", err),
-            }
+        let mut state_guard = self.state.borrow_mut();
+        let state = &mut *state_guard;
+        state.reclaim_tx();
+
+        let token = state.raw.poll_receive()?;
+        let slot = state.rx_inflight[token as usize]
+            .take()
+            .expect("completed RX token missing from rx_inflight");
+        state.rx_ring_depth -= 1;
+        RX_RING_DEPTH.store(state.rx_ring_depth as u64, Ordering::Relaxed);
+
+        let (hdr_len, pkt_len) = {
+            let buf = unsafe { state.pool.slot_slice_mut(slot) };
+            unsafe { state.raw.receive_complete(token, buf) }
+                .expect("virtio-net receive_complete failed")
         };
 
+        let pkt_ptr = unsafe { NonNull::new_unchecked(state.pool.slot_ptr(slot).add(hdr_len)) };
+
+        RX_PACKETS.fetch_add(1, Ordering::Relaxed);
+        RX_BYTES.fetch_add(pkt_len as u64, Ordering::Relaxed);
+
+        drop(state_guard);
+
         Some((
-            VirtioRxToken {
-                dev: &self.dev,
-                rx_buf,
+            ZeroCopyRxToken {
+                state: &self.state,
+                slot,
+                pkt_ptr,
+                pkt_len,
             },
-            VirtioTxToken { dev: &self.dev },
+            ZeroCopyTxToken { state: &self.state },
         ))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        if self.dev.borrow().can_send() {
-            Some(VirtioTxToken { dev: &self.dev })
+        let mut state_guard = self.state.borrow_mut();
+        let state = &mut *state_guard;
+        state.reclaim_tx();
+        if state.pool.tx_free_count() > 0 {
+            Some(ZeroCopyTxToken { state: &self.state })
         } else {
             None
         }
@@ -114,19 +279,19 @@ impl Device for VirtioNetDevice {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = 1500;
-        caps.max_burst_size = Some(1);
+        caps.max_burst_size = Some(16);
         caps
     }
 }
 
-/// Shared network stack holding the VirtIO device, IPv4 interface, and socket table.
+/// Shared network stack holding the zero-copy VirtIO driver, IPv4 interface, and socket table.
 pub struct NetStack {
-    device: VirtioNetDevice,
+    device: ZeroCopyNetDriver,
     iface: Interface,
     sockets: SocketSet<'static>,
 }
 
-fn create_interface(device: &mut VirtioNetDevice, mac: [u8; 6]) -> Interface {
+fn create_interface(device: &mut ZeroCopyNetDriver, mac: [u8; 6]) -> Interface {
     let hw_addr = HardwareAddress::Ethernet(EthernetAddress(mac));
     let config = Config::new(hw_addr);
     let mut iface = Interface::new(config, device, time::smoltcp_now());
@@ -142,10 +307,11 @@ fn create_interface(device: &mut VirtioNetDevice, mac: [u8; 6]) -> Interface {
     iface
 }
 
-/// Brings up the IPv4 interface (`10.0.2.15/24`, gw `10.0.2.2`) and verifies 3 ICMP pings.
-pub fn run_ping_test(net: EmberVirtioNet) -> EmberVirtioNet {
-    let mac = net.mac_address();
-    let mut device = VirtioNetDevice::new(net);
+/// Runs the ICMP ping test AND promotes the same live `ZeroCopyNetDriver` into `NET_STACK`,
+/// preserving the already-posted 32 DMA RX ring descriptors with zero re-allocation.
+pub fn run_ping_test_and_init_stack(virtio_net: EmberVirtioNet) {
+    let mac = virtio_net.mac_address();
+    let mut device = ZeroCopyNetDriver::new(virtio_net);
     let mut iface = create_interface(&mut device, mac);
 
     println!(
@@ -187,7 +353,6 @@ pub fn run_ping_test(net: EmberVirtioNet) -> EmberVirtioNet {
 
         let mut got_reply = false;
         for _ in 0..500_000 {
-            // With `auto-icmp-echo-reply` enabled, `iface.poll` also replies to incoming pings.
             iface.poll(time::smoltcp_now(), &mut device, &mut sockets);
 
             let sock = sockets.get_mut::<icmp::Socket>(icmp_handle);
@@ -223,17 +388,14 @@ pub fn run_ping_test(net: EmberVirtioNet) -> EmberVirtioNet {
     }
 
     assert_eq!(replies_received, 3);
-    println!("[NET] Phase 2 network ping test passed (3/3 replies)");
-    device.dev.into_inner()
-}
+    let (zc_shares, bounce_copies) = virtio::dma_stats();
+    assert_eq!(bounce_copies, 0, "unexpected DMA bounce copies during ping");
+    println!(
+        "[NET] Phase 2/4 zero-copy ping test passed (3/3 replies, dma_zero_copy_shares={}, dma_bounce_copies={})",
+        zc_shares, bounce_copies
+    );
 
-/// Initializes the global `NET_STACK` for async TCP/HTTP serving.
-pub fn init_stack(virtio_net: EmberVirtioNet) {
-    let mac = virtio_net.mac_address();
-    let mut device = VirtioNetDevice::new(virtio_net);
-    let iface = create_interface(&mut device, mac);
-    let sockets = SocketSet::new(vec![]);
-
+    sockets.remove(icmp_handle);
     *NET_STACK.lock() = Some(NetStack {
         device,
         iface,
@@ -281,24 +443,34 @@ impl AsyncTcpSocket {
         }
     }
 
+    /// Ensures this socket is listening on `port`, returning `true` if a connection is active.
+    pub fn poll_accept(&self, port: u16, waker: &core::task::Waker) -> bool {
+        with_socket(self.handle, |socket| match socket.state() {
+            tcp::State::Closed | tcp::State::TimeWait => {
+                if socket.state() == tcp::State::TimeWait {
+                    socket.abort();
+                }
+                socket.listen(port).expect("tcp listen failed");
+                socket.register_recv_waker(waker);
+                false
+            }
+            tcp::State::Listen | tcp::State::SynReceived => {
+                socket.register_recv_waker(waker);
+                false
+            }
+            _ => true,
+        })
+    }
+
     /// Listens on `port` and resolves once a client connection reaches an active/readable state.
+    #[allow(dead_code)]
     pub async fn accept(&self, port: u16) {
         poll_fn(|cx| {
-            with_socket(self.handle, |socket| match socket.state() {
-                tcp::State::Closed | tcp::State::TimeWait => {
-                    if socket.state() == tcp::State::TimeWait {
-                        socket.abort();
-                    }
-                    socket.listen(port).expect("tcp listen failed");
-                    socket.register_recv_waker(cx.waker());
-                    Poll::Pending
-                }
-                tcp::State::Listen | tcp::State::SynReceived => {
-                    socket.register_recv_waker(cx.waker());
-                    Poll::Pending
-                }
-                _ => Poll::Ready(()),
-            })
+            if self.poll_accept(port, cx.waker()) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
         })
         .await;
     }
@@ -374,11 +546,11 @@ impl AsyncTcpSocket {
             with_socket(self.handle, |socket| match socket.state() {
                 tcp::State::Closed => Poll::Ready(()),
                 tcp::State::TimeWait => {
-                    // Remote ACKed our FIN and sent its FIN; reset immediately for reuse.
                     socket.abort();
                     Poll::Ready(())
                 }
                 _ if time::now_us() >= close_deadline_us => {
+                    println!("[TCP] close timeout in state {:?}", socket.state());
                     socket.abort();
                     Poll::Ready(())
                 }

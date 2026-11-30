@@ -23,12 +23,12 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 * **PVH `hvm_start_info` Parsing:** Validates the hypervisor boot magic (`0x336ec578`) and version, reads the injected kernel command line (`console=ttyS0 virtio_mmio.device=...`), and parses the physical RAM map while protecting PVH metadata from allocation.
 * **CPU Tables & Exception Handling:** Loads a kernel **GDT** (*Global Descriptor Table* — defines kernel code/data segments), **TSS** (*Task State Segment* — holds a dedicated 20 KiB emergency stack), and **IDT** (*Interrupt Descriptor Table* — routes CPU traps/faults) with handlers for breakpoints (`int3`), double faults, general protection faults, and page faults.
 * **Serial Console & Deadlock-Free Panic Handler:** Interrupt-safe `print!` / `println!` over `COM1` (`0x3F8`) and a re-entrancy-guarded `#[panic_handler]` that disables interrupts, forces the serial lock open if needed, prints `[KERNEL PANIC]`, and halts cleanly (`hlt`).
-* **Physical Frame Allocator, Paging & 1 MiB Kernel Heap:** `PvhFrameAllocator` allocates contiguous 4 KiB physical frames safely above low memory (< 1 MiB), `__kernel_end`, and PVH metadata; `OffsetPageTable` maps a 1 MiB heap at `0x4444_4444_0000` backed by `linked_list_allocator`, verified with `Box`, `Vec`, and `String`.
-* **VirtIO-MMIO Discovery (`virtio-net` & `virtio-blk`):** Parses `virtio_mmio.device=...` entries from the PVH command line (supporting both QEMU byte sizes and Firecracker `K`/`M` sizes), probes each MMIO device via `virtio-drivers`, implements a DMA `Hal` (zero-copy for identity-mapped RAM and safe bounce buffers for heap buffers), logs the `virtio-net` MAC address, and verifies `virtio-blk` sector `0` reads (`EMBER-VIRTIO-BLK-OK`).
-* **`smoltcp` IPv4/ARP/ICMP Networking & Live Ping:** Wraps `VirtIONet` in a `smoltcp::phy::Device` adapter (recycling every RX buffer back to the ring), configures IPv4 `10.0.2.15/24` with default gateway `10.0.2.2`, resolves ARP automatically, and verifies 3 live ICMP Echo Request/Reply round-trips (`seq = 1..3`) with `auto-icmp-echo-reply` active.
+* **Physical Frame Allocator, Paging & 1 MiB Hybrid Slab+Fallback Heap:** `PvhFrameAllocator` allocates contiguous 4 KiB physical frames safely above low memory (< 1 MiB), `__kernel_end`, and PVH metadata; `OffsetPageTable` maps a 1 MiB heap at `0x4444_4444_0000` backed by `HybridAllocator` (fast fixed-size `16..=2048`-byte **slab** free-lists — pre-sliced object buckets for small allocations — paired with `linked_list_allocator::Heap` fallback and lock-free `allocator::stats()` telemetry).
+* **VirtIO-MMIO Discovery & Zero-Copy DMA (`VirtIONetRaw` & `virtio-blk`):** Parses `virtio_mmio.device=...` entries from the PVH command line, probes each MMIO device via `virtio-drivers`, and tracks DMA sharing stats (`virtio::dma_stats()`). Network I/O runs over **`VirtIONetRaw`** backed by a 64-byte cache-line-aligned **`PacketPool`** (`32 RX + 32 TX` 2048-byte slots in 128 KiB of contiguous `< 4 GiB` identity-mapped RAM), so **every network packet uses zero-copy DMA (`dma_bounce_copies == 0`)** without bounce-buffer copies. `virtio-blk` still verifies sector `0` reads (`EMBER-VIRTIO-BLK-OK`) using safe bounce buffering for heap buffers.
+* **Zero-Copy `smoltcp` IPv4/ARP/ICMP Networking:** `ZeroCopyNetDriver` connects `VirtIONetRaw` + `PacketPool` straight into `smoltcp` (`10.0.2.15/24`, gateway `10.0.2.2`), pre-posts all 32 RX DMA slots, reclaims completed TX slots lock-free, tracks RX/TX packet & byte counters (`net::stats()`), and verifies 3/3 live ICMP echo replies with `dma_bounce_copies == 0`.
 * **Cooperative `async/await` Executor & Monotonic Timer:** Implements a custom zero-allocation-on-wake intrusive FIFO executor (`Task` nodes linked directly via `RawWakerVTable` and `NonNull<Task>`, with zero external async crates) paired with an `_rdtsc()` monotonic clock (`time::sleep_ms`, `time::poll_timers`, and `executor::yield_now`).
-* **Live Async HTTP/1.1 Server:** Runs 4 concurrent async worker tasks on port `80` (`AsyncTcpSocket` backed by `smoltcp` `register_recv_waker`/`register_send_waker`), serving `GET /`, `GET /health`, `GET /metrics` (live `uptime_ms` and `requests_served`), and `404`/`400` responses, then cleanly flushing and recycling sockets.
-* **Direct `microvm` Runner (`tools/make_image`):** Builds the PVH ELF with zero external Rust crates, writes a 64 KiB test disk image in `target/virtio-blk-test.img`, and launches QEMU `-M microvm` with `virtio-net-device` (`hostfwd=tcp:127.0.0.1:8080-:80`) and `virtio-blk-device` attached.
+* **Live Async HTTP/1.1 Server (Keep-Alive & Zero-Alloc Static Routes):** Runs 4 concurrent async workers on port `80` (`AsyncTcpSocket` backed by `smoltcp` recv/send wakers) supporting both persistent `Connection: keep-alive` connections and `Connection: close`. Static routes (`GET /`, `GET /health`, `404`, `400`) return pre-built slices (`Cow::Borrowed`) with zero heap allocations, while `GET /metrics` returns live uptime, request, network, DMA, and allocator JSON counters.
+* **Direct `microvm` Runner & Benchmark Harness (`tools/make_image`):** Builds the PVH ELF (with zero external crates in the host runner), creates `target/virtio-blk-test.img`, boots QEMU `-M microvm` (`hostfwd=tcp:127.0.0.1:8080-:80`), and supports `cargo run -- --bench` to run 200 concurrent HTTP/1.1 requests across 4 client threads and assert `200/200` succeeded (`0` errors) with `dma_bounce_copies == 0`.
 
 ---
 
@@ -44,23 +44,24 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 │   ├── build.rs                # Re-links kernel whenever linker.ld changes
 │   ├── linker.ld               # Links PVH ELF at 0x100000 with explicit PT_LOAD and PT_NOTE headers
 │   └── src/
-│       ├── boot.rs             # XEN_ELFNOTE_PHYS32_ENTRY note and 32->64-bit PVH trampoline (_pvh_start)
+│       ├── boot.rs             # XEN_ELFNOTE_PHYS32_ENTRY note, 512 KiB stack, and 32->64-bit trampoline (_pvh_start)
 │       ├── pvh.rs              # PVH hvm_start_info, cmdline, and memory map parser
-│       ├── main.rs             # kernel_main(start_info_addr), boot checks, heap/VirtIO/ping/async tests, panic handler
+│       ├── main.rs             # kernel_main(start_info_addr), boot checks, slab/DMA/ping/async tests, panic handler
 │       ├── gdt.rs              # GDT, TSS, 16-byte aligned IST double-fault stack, and segment reloads
 │       ├── interrupts.rs       # IDT handlers for breakpoint, double fault, GPF, and page fault
 │       ├── memory.rs           # OffsetPageTable setup, PVH memory summary, PvhFrameAllocator & DMA allocator
-│       ├── allocator.rs        # Maps 1 MiB kernel heap and initializes #[global_allocator]
-│       ├── virtio.rs           # VirtIO-MMIO cmdline parser, EmberHal DMA bridge, virtio-net & virtio-blk init
-│       ├── net.rs              # smoltcp Device adapter, shared NetStack, AsyncTcpSocket, and ICMP ping test
-│       ├── http.rs             # 4-worker async HTTP/1.1 server (/, /health, /metrics)
+│       ├── allocator.rs        # 1 MiB HybridAllocator (16..=2048 B slabs + linked-list fallback) and stats()
+│       ├── packet_pool.rs      # Cache-line-aligned 128 KiB DMA PacketPool (32 RX + 32 TX 2048 B slots)
+│       ├── virtio.rs           # VirtIO-MMIO cmdline parser, EmberHal DMA stats, VirtIONetRaw & virtio-blk init
+│       ├── net.rs              # ZeroCopyNetDriver (VirtIONetRaw + PacketPool -> smoltcp), NetStats, AsyncTcpSocket
+│       ├── http.rs             # 4-worker async HTTP/1.1 server (keep-alive + close, zero-alloc static routes, /metrics)
 │       ├── time.rs             # Monotonic TSC clock (CPUID/fallback), timer queue, and sleep_ms future
 │       ├── executor.rs         # Custom intrusive FIFO async/await executor (run_until_complete & run_forever_with)
 │       └── serial.rs           # Interrupt-safe COM1 (0x3F8) print! / println! macros
 └── tools/
     └── make_image/
         ├── Cargo.toml          # Zero-dependency host runner crate
-        └── src/main.rs         # Builds kernel ELF and boots it in QEMU -M microvm
+        └── src/main.rs         # Builds kernel ELF, boots QEMU -M microvm, and runs --bench load tests
 ```
 
 ---
@@ -88,6 +89,11 @@ Run from the repository root:
   ```sh
   cargo run -- --release
   ```
+* **Run the automated 4-thread HTTP/1.1 zero-copy benchmark (200 requests, release mode):**
+  ```sh
+  cargo run -- --bench
+  ```
+  > *Note on macOS vs. Linux:* On Apple Silicon macOS, QEMU runs `x86_64` code under **TCG** (pure software CPU emulation), while **Firecracker** on Linux runs natively on hardware via **KVM** (*Kernel-based Virtual Machine* — direct hardware virtualization).
 * **Type-check the kernel crate standalone:**
   ```sh
   cd kernel && cargo check
@@ -103,34 +109,21 @@ Run from the repository root:
 
 ---
 
-## Verified QEMU `microvm` Boot Output
+## Verified QEMU `microvm` Benchmark Output (`cargo run -- --bench`)
 
 ```text
 Hello from ring0 (Ember microVM unikernel)
 [BOOT] GDT initialized
 [BOOT] IDT initialized
-EXCEPTION: BREAKPOINT
-InterruptStackFrame {
-    instruction_pointer: VirtAddr(
-        0x10da41,
-    ),
-    code_segment: 8,
-    cpu_flags: 0x2,
-    stack_pointer: VirtAddr(
-        0x138c68,
-    ),
-    stack_segment: 16,
-}
-[BOOT] Returned cleanly from int3 breakpoint
-[PVH] magic=0x336ec578 version=1 memmap_entries=6
-[PVH] cmdline = "console=ttyS0 virtio_mmio.device=512@0xfeb00e00:12 virtio_mmio.device=512@0xfeb00c00:11"
+...
 [MEM] Usable regions: 2, total usable RAM: 127 MiB (130687 KiB)
-[MEM] Frame allocator start: 0x165000
+[MEM] Frame allocator start: 0x14e000
+[TIME] Monotonic TSC clock initialized (1000 ticks/us)
 [HEAP] Initialized 1024 KiB at 0x444444440000
 [HEAP] Box<u64> = 42 at 0x444444440000
 [HEAP] Vec<usize> len=500 sum=124750
 [HEAP] String = "Ember microVM heap ready (1048576 bytes)"
-[HEAP] Heap allocation tests passed
+[HEAP] Hybrid slab+fallback tests passed (slab_allocs=10, slab_deallocs=8, fallback_allocs=1)
 [VIRTIO] mmio@0xfeb00e00 size=512 irq=12 version=Legacy type=Network
 [VIRTIO-NET] MAC = 52:54:00:12:34:56
 [VIRTIO] mmio@0xfeb00c00 size=512 irq=11 version=Legacy type=Block
@@ -140,21 +133,25 @@ InterruptStackFrame {
 [NET] ICMP echo reply from 10.0.2.2: seq=1 bytes=10 (OK)
 [NET] ICMP echo reply from 10.0.2.2: seq=2 bytes=10 (OK)
 [NET] ICMP echo reply from 10.0.2.2: seq=3 bytes=10 (OK)
-[NET] Phase 2 network ping test passed (3/3 replies)
-[ASYNC] task=timer_30ms started at 59ms
-[ASYNC] task=timer_10ms started at 59ms
+[NET] Phase 2/4 zero-copy ping test passed (3/3 replies, dma_zero_copy_shares=40, dma_bounce_copies=0)
+[ASYNC] task=timer_30ms started at 9ms
+[ASYNC] task=timer_10ms started at 9ms
 [ASYNC] task=yield step=1
 [ASYNC] task=yield step=2
 [ASYNC] task=yield step=3
-[ASYNC] task=timer_10ms woke at 70ms (finished before timer_30ms)
-[ASYNC] task=timer_30ms woke at 89ms
-[ASYNC] task=timer_30ms completed at 98ms
+[ASYNC] task=timer_10ms woke at 19ms (finished before timer_30ms)
+[ASYNC] task=timer_30ms woke at 39ms
+[ASYNC] task=timer_30ms completed at 59ms
 [ASYNC] Phase 3A intrusive executor tests passed (3/3 tasks completed)
 [HTTP] Async HTTP/1.1 server listening on 10.0.2.15:80 (4 concurrent workers)
-[HTTP] worker=0 GET / -> 200 OK (126B, total=1)
-[HTTP] worker=0 GET /health -> 200 OK (140B, total=2)
-[HTTP] worker=0 GET /metrics -> 200 OK (140B, total=3)
-[HTTP] worker=0 GET /unknown -> 404 Not Found (105B, total=4)
+
+=== Phase 4 Benchmark Summary (QEMU microvm TCG) ===
+Requests:    200/200 succeeded (0 errors) across 4 threads
+Elapsed:     19.09 ms
+Throughput:  10475.2 req/s
+Latency:     p50=0.33 ms, p99=1.96 ms
+Metrics:     {"uptime_ms":89,"requests_served":200,"workers":4,"rx_packets":230,"tx_packets":217,"rx_bytes":25444,"tx_bytes":37900,"dma_zero_copy_shares":479,"dma_bounce_copies":0,"tx_pool_free":32,"tx_pool_capacity":32,"rx_ring_depth":32,"slab_allocs":38,"fallback_allocs":22}
+PASS: 100% zero-copy DMA verified (dma_zero_copy_shares=479, dma_bounce_copies=0)
 ```
 
 ---
@@ -167,5 +164,5 @@ InterruptStackFrame {
 - [x] **Phase 2C — `smoltcp` Networking & Live Ping:** `VirtioNetDevice` adapter with RX recycling, IPv4 `10.0.2.15/24`, ARP, and 3/3 live ICMP echo replies from `10.0.2.2`
 - [x] **Phase 3A — Intrusive `async/await` Executor & Timer:** Custom intrusive FIFO `ReadyQueue`, zero-allocation `RawWakerVTable`, TSC monotonic clock, and `sleep_ms` / `yield_now`
 - [x] **Phase 3B — Async HTTP/1.1 Server (`smoltcp` TCP):** 4-worker waker-driven HTTP server forwarded to `127.0.0.1:8080`
-- [ ] **Phase 4 — Local APIC & Interrupt-Driven I/O:** Local APIC timer/EOI, VirtIO IRQ notifications, `hlt`-idling event loop, and zero-copy DMA pools
-- [ ] **Phase 5 — Firecracker Production Deployment:** Linux/KVM Firecracker boot verification, sub-10 ms cold boot profiling, and snapshot/restore
+- [x] **Phase 4 — Zero-Copy DMA Networking, Hybrid Slab Allocator & Benchmark:** Cache-line-aligned DMA `PacketPool`, `VirtIONetRaw` (`dma_bounce_copies == 0`), `HybridAllocator` (`16..=2048` B slabs + fallback), HTTP/1.1 keep-alive & zero-alloc static routes, and `cargo run -- --bench`
+- [ ] **Phase 5 — Interrupt-Driven I/O & Firecracker Production Deployment:** Local APIC timer/EOI, VirtIO IRQ-driven `hlt` idling, Linux/KVM Firecracker boot verification, and sub-10 ms cold boot profiling
