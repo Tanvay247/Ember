@@ -28,6 +28,7 @@ mod interrupts;
 mod memory;
 mod net;
 mod packet_pool;
+mod power;
 mod pvh;
 #[macro_use]
 mod serial;
@@ -79,7 +80,7 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     let runtime_cfg = config::parse_from_cmdline(pvh_info.cmdline);
     config::init(runtime_cfg);
     println!(
-        "[CFG] ip={}.{}.{}.{}/{} gw={}.{}.{}.{} http_port={} (source={})",
+        "[CFG] ip={}.{}.{}.{}/{} gw={}.{}.{}.{} http_port={} shutdown={} panic_reboot={} (source={})",
         runtime_cfg.ipv4[0],
         runtime_cfg.ipv4[1],
         runtime_cfg.ipv4[2],
@@ -90,6 +91,8 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
         runtime_cfg.gateway[2],
         runtime_cfg.gateway[3],
         runtime_cfg.http_port,
+        if runtime_cfg.allow_shutdown { "on" } else { "off" },
+        if runtime_cfg.panic_reboot { "on" } else { "off" },
         runtime_cfg.source.as_str()
     );
 
@@ -122,6 +125,9 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
 
     #[cfg(feature = "guard-page-test")]
     trigger_guard_page_overflow();
+
+    #[cfg(feature = "panic-test")]
+    trigger_panic_test();
 
     let t_heap = time::now_us();
     allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap initialization failed");
@@ -318,6 +324,13 @@ fn run_wx_test(cmdline: &str) {
     }
 }
 
+#[cfg(feature = "panic-test")]
+#[inline(never)]
+fn trigger_panic_test() {
+    println!("[TEST] Triggering intentional panic to verify panic=1 microVM exit...");
+    panic!("intentional panic=1 self-exit test");
+}
+
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     x86_interrupts::disable();
@@ -327,12 +340,17 @@ fn panic(info: &PanicInfo) -> ! {
     }
 
     // SAFETY: Sound here because Ember runs single-core with interrupts disabled,
-    // guarded against re-entrancy by PANICKED (AtomicBool), and halts permanently below,
+    // guarded against re-entrancy by PANICKED (AtomicBool), and exits/halts below,
     // preventing a deadlock if the panic fired while SERIAL1 was locked.
     unsafe {
         serial::SERIAL1.force_unlock();
     }
     let _ = writeln!(serial::SERIAL1.lock(), "[KERNEL PANIC] {info}");
 
+    if config::try_get().is_some_and(|cfg| cfg.panic_reboot) {
+        power::shutdown_vm("kernel_panic");
+    }
+
+    serial::flush();
     halt_forever();
 }

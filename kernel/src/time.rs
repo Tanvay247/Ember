@@ -1,12 +1,8 @@
 use alloc::vec::Vec;
-#[cfg(feature = "selftest")]
 use core::future::Future;
-#[cfg(feature = "selftest")]
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
-#[cfg(feature = "selftest")]
-use core::task::{Context, Poll};
-use core::task::Waker;
+use core::task::{Context, Poll, Waker};
 use spin::Mutex;
 
 const DEFAULT_TICKS_PER_US: u64 = 1000; // 1 GHz fallback for QEMU TCG
@@ -128,12 +124,10 @@ pub fn has_pending_timers() -> bool {
 }
 
 /// Future that resolves after at least `ms` milliseconds on the monotonic clock.
-#[cfg(feature = "selftest")]
 pub struct Sleep {
     deadline_us: u64,
 }
 
-#[cfg(feature = "selftest")]
 impl Future for Sleep {
     type Output = ();
 
@@ -148,7 +142,6 @@ impl Future for Sleep {
 }
 
 /// Creates a `Sleep` future that waits for `ms` milliseconds.
-#[cfg(feature = "selftest")]
 pub fn sleep_ms(ms: u64) -> Sleep {
     let deadline_us = now_us().saturating_add(ms.saturating_mul(1000));
     Sleep { deadline_us }

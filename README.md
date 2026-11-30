@@ -22,15 +22,15 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 * **PVH Direct Boot ELF (`XEN_ELFNOTE_PHYS32_ENTRY`):** Custom linker script (`kernel/linker.ld`) emits a `PT_NOTE` program header pointing to `_pvh_start` at physical address `0x100000` (1 MiB). The 32-to-64-bit bootstrap trampoline zeroes `.bss`, builds 2 MiB-page identity-mapped tables for the first 4 GiB (covering RAM and high MMIO addresses like `0xfeb00e00`), enables Long Mode, and calls `kernel_main(start_info_addr)`.
 * **PVH `hvm_start_info` Parsing:** Validates the hypervisor boot magic (`0x336ec578`) and version, reads the injected kernel command line (`console=ttyS0 virtio_mmio.device=...`), and parses the physical RAM map while protecting PVH metadata from allocation.
 * **CPU Tables, APIC/IOAPIC Hardware Interrupts, Strict W^X & Guard Page (`EFER.NXE` + `CR0.WP`):** Loads a kernel **GDT** (*Global Descriptor Table* — defines kernel code/data segments), **TSS** (*Task State Segment* — holds separate 20 KiB emergency IST stacks for double faults and page faults), and **IDT** (*Interrupt Descriptor Table* — routes CPU traps/faults plus hardware IRQs on vectors `0x30` `virtio-net`, `0x31` tickless one-shot LAPIC timer, and `0xFF` spurious). [`kernel/src/apic.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/apic.rs) configures the xAPIC Local APIC (`0xfee0_0000`) and IOAPIC (`0xfec0_0000`) so `virtio-net` GSIs deliver lock-free interrupts (`InterruptStatus`/`InterruptACK` + LAPIC EOI) without holding kernel spinlocks. At early boot, [`kernel/src/memory.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/memory.rs) enables `IA32_EFER.NXE` and `CR0.WP`, splits kernel 2 MiB huge pages into 4 KiB PTEs, and enforces **W^X** (*Write XOR Execute*): `.text` (`R+X`), `.rodata`/`.got`/`.note.Xen` (`R+NX`), `.data`/`.bss`/4 MiB heap (`R+W+NX`), plus an unmapped 4 KiB boot stack **guard page** so stack overflows and W^X violations trap cleanly onto the `#PF` IST stack.
-* **Serial Console & Deadlock-Free Panic Handler:** Interrupt-safe `print!` / `println!` over `COM1` (`0x3F8`) and a re-entrancy-guarded `#[panic_handler]` that disables interrupts, forces the serial lock open if needed, prints `[KERNEL PANIC]`, and halts cleanly (`hlt`).
+* **Serial Console, TX Flush & `panic=1` / Graceful MicroVM Reset (`reboot=k`):** Interrupt-safe `print!` / `println!` over `COM1` (`0x3F8`) with bounded UART TX flush (`serial::flush()`), a re-entrancy-guarded `#[panic_handler]` that honors `panic=1` auto-exit, and [`kernel/src/power.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/power.rs) (`i8042` `0x64 <- 0xFE` reset pulse + 0-limit `lidt` triple-fault fallback) so Firecracker and QEMU `-M microvm -no-reboot` exit cleanly with code `0`.
 * **Physical Frame Allocator, Paging & 4 MiB Hybrid Slab+Fallback Heap:** `PvhFrameAllocator` allocates contiguous 4 KiB physical frames safely above low memory (< 1 MiB), `__kernel_end`, and PVH metadata; `OffsetPageTable` maps a 4 MiB heap at `0x4444_4444_0000` backed by `HybridAllocator` (fast fixed-size `16..=2048`-byte **slab** free-lists — pre-sliced object buckets for small allocations — paired with `linked_list_allocator::Heap` fallback and lock-free `allocator::stats()` telemetry).
 * **VirtIO-MMIO Discovery & Zero-Copy DMA (`VirtIONetRaw` & `virtio-blk`):** Parses `virtio_mmio.device=...` entries from the PVH command line, probes each MMIO device via `virtio-drivers`, and tracks **DMA** (*Direct Memory Access* — hardware reading/writing RAM directly without the CPU copying bytes) stats (`virtio::dma_stats()`). Network I/O runs over **`VirtIONetRaw`** backed by a 64-byte cache-line-aligned **`PacketPool`** (`32 RX + 32 TX` 2048-byte ring slots in 128 KiB of contiguous `< 4 GiB` identity-mapped RAM), so **every network packet uses zero-copy DMA (`dma_bounce_copies == 0`)** without temporary bounce buffers. `virtio-blk` checks the `EMBERFS1` header on sector `0` at boot using safe bounce buffering for heap buffers.
 * **Read-Only `initfs` (`EMBERFS1`) Block Filesystem:** At boot, [`kernel/src/initfs.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/initfs.rs) reads an immutable flat filesystem (`EMBERFS1` — 512-byte superblock, up to 16 64-byte directory entries, and sector-aligned payloads) from `virtio-blk` into RAM once so `GET /static/<filename>` serves assets with zero disk I/O per request.
 * **Embedded `#![no_std]` WebAssembly (`wasmi` 2.0) Workload Runner & Rust Guest SDK:** [`kernel/src/wasm.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/wasm.rs) checks the `/handler.wasm` magic/version header (`\0asm\x01\0\0\0`) in microseconds at boot and lazily compiles the module once on the first WASM request (`wasmi` `2.0` with `prefer-btree-collections`, `validate`, and `portable-dispatch`), keeping sub-10 ms HTTP cold-starts while wiring Ember's `"ember"` host imports (`ember_uptime_ms`, `ember_log`) and executing requests with **fuel metering** and a `128 KiB` `ResourceLimiter`.
 * **Dynamic PVH Command-Line Config & `smoltcp` Networking:** [`kernel/src/config.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/config.rs) parses standard Firecracker/Linux `ip=<client>::<gw>:<netmask>::eth0:off` plus `ember.ip=`, `ember.gw=`, and `ember.port=` flags from the PVH command line (defaulting to `10.0.2.15/24`, `10.0.2.2`, port `80`). `ZeroCopyNetDriver` connects `VirtIONetRaw` + `PacketPool` straight into `smoltcp`, pre-posts all 32 RX DMA slots, reclaims completed TX slots lock-free, tracks RX/TX packet & byte counters (`net::stats()`), and verifies 3/3 live ICMP echo replies with `dma_bounce_copies == 0`.
 * **Cooperative `async/await` Executor, Tickless `sti; hlt` Idle Sleep & Monotonic Timer:** Implements a custom zero-allocation-on-wake intrusive FIFO executor (`Task` nodes linked directly via `RawWakerVTable` and `NonNull<Task>`, with zero external async crates) paired with an `_rdtsc()` monotonic clock (`time::sleep_ms`, `time::poll_timers`, and `executor::yield_now`). After a short adaptive spin window (`64` turns), idle loops arm the tickless one-shot LAPIC timer from `min(time::next_timer_delay_us(), net::poll_delay_us())`, re-check pending IRQs/tasks with `IF=0`, and enter atomic `sti; hlt` sleep (`idle_halts`, `idle_halt_us`) — dropping idle QEMU CPU usage to `< 1%` while keeping burst HTTP throughput at `~11k req/s`.
-* **Observable Async HTTP/1.1 Server (Keep-Alive, WASM GET/POST, Static Assets & Prometheus):** Logs exact boot-to-ready timing (`[BOOT] Cold-start ready in ...ms`) and runs 4 concurrent async workers on the configured HTTP port. Supports `Connection: keep-alive` and `Connection: close`, zero-allocation static `GET /` and `GET /health` routes, `GET /wasm` (with optional `?a=&b=`), `POST /wasm` (passes up to 4 KiB request bodies into guest linear memory and returns guest JSON with `X-Wasm-Fuel`), `GET /wasm/trap` (fuel exhaustion containment demo), `GET /static/<filename>`, `X-Request-Id` tracing on dynamic responses, `GET /metrics` (JSON including `ip`, `gateway`, and `http_port`), and `GET /metrics/prometheus` (`text/plain; version=0.0.4`).
-* **`cargo-unikernel` CLI & Firecracker Deployment Bundle (`tools/cargo-unikernel`):** Zero-dependency host CLI supporting `build`, `build-guest`, `run`, `bench`, `package`, `test-guard-page`, `test-wx`, `test-idle`, and `test-config`. Automatically compiles `guests/hello-wasm`, packs `assets/` into `EMBERFS1` (`initfs.img`), boots QEMU `-M microvm` (including custom `--guest-ip`, `--guest-gw`, and `--guest-port`), verifies tickless `sti; hlt` idle residency and dynamic PVH networking, benchmarks 200 concurrent HTTP/1.1 requests + WASM routes, and packages `dist/` (`ember.elf`, `initfs.img`, `firecracker.json` with `172.16.0.2/24` TAP config, `run-firecracker.sh`, `Containerfile`, `bundle-manifest.json`).
+* **Observable Async HTTP/1.1 Server (Keep-Alive, WASM GET/POST, Static Assets, Shutdown & Prometheus):** Logs exact boot-to-ready timing (`[BOOT] Cold-start ready in ...ms`) and runs 4 concurrent async workers on the configured HTTP port. Supports `Connection: keep-alive` and `Connection: close`, zero-allocation static `GET /` and `GET /health` routes, `GET /wasm` (with optional `?a=&b=`), `POST /wasm` (passes up to 4 KiB request bodies into guest linear memory and returns guest JSON with `X-Wasm-Fuel`), `GET /wasm/trap` (fuel exhaustion containment demo), `GET /static/<filename>`, `POST /shutdown` (`403 Forbidden` by default unless `ember.shutdown=1` is passed), `X-Request-Id` tracing on dynamic responses, `GET /metrics` (JSON including `ip`, `gateway`, `http_port`, `allow_shutdown`, and `panic_reboot`), and `GET /metrics/prometheus` (`text/plain; version=0.0.4`).
+* **`cargo-unikernel` CLI & Firecracker Deployment Bundle (`tools/cargo-unikernel`):** Zero-dependency host CLI supporting `build`, `build-guest`, `run`, `bench`, `package`, `test-guard-page`, `test-wx`, `test-idle`, `test-config`, and `test-shutdown`. Automatically compiles `guests/hello-wasm`, packs `assets/` into `EMBERFS1` (`initfs.img`), boots QEMU `-M microvm` (including custom `--guest-ip`, `--guest-gw`, `--guest-port`, and `--allow-shutdown`), verifies tickless `sti; hlt` idle residency, dynamic PVH networking, and `POST /shutdown`/`panic=1` self-exit, benchmarks 200 concurrent HTTP/1.1 requests + WASM routes, and packages `dist/` (`ember.elf`, `initfs.img`, `firecracker.json` with `172.16.0.2/24` TAP config, `run-firecracker.sh`, `Containerfile`, `bundle-manifest.json`).
 
 ---
 
@@ -58,7 +58,8 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 │   └── src/
 │       ├── apic.rs             # xAPIC Local APIC, tickless one-shot timer, EOI, and IOAPIC GSI redirection driver
 │       ├── boot.rs             # XEN_ELFNOTE_PHYS32_ENTRY note, 4 KiB guard + 512 KiB stack, and 32->64-bit trampoline
-│       ├── config.rs           # Dynamic PVH cmdline parser (ip=..., ember.ip=, ember.gw=, ember.port=)
+│       ├── config.rs           # Dynamic PVH cmdline parser (ip=..., ember.ip/gw/port/shutdown, reboot=k, panic=1)
+│       ├── power.rs            # MicroVM clean exit (UART flush, LAPIC timer stop, i8042 reset + triple-fault fallback)
 │       ├── pvh.rs              # PVH hvm_start_info, cmdline, and memory map parser
 │       ├── main.rs             # kernel_main(start_info_addr), boot checks, initfs/wasm/apic init, panic handler
 │       ├── gdt.rs              # GDT, TSS, 16-byte aligned IST stacks (double fault + page fault), and segment reloads
@@ -137,6 +138,15 @@ Run from the repository root:
   ```sh
   cargo run -- run --guest-ip 10.10.0.42/24 --guest-gw 10.10.0.1 --guest-port 8088 --port 8098
   ```
+* **Verify graceful `POST /shutdown`, default `403` protection, and `panic=1` auto-exit:**
+  ```sh
+  cargo run -- test-shutdown
+  ```
+  You can also enable `POST /shutdown` during interactive `run`:
+  ```sh
+  cargo run -- run --allow-shutdown
+  curl -i -X POST http://127.0.0.1:8080/shutdown
+  ```
 * **Package a production Firecracker + OCI deployment bundle into `dist/`:**
   ```sh
   cargo run -- package
@@ -154,6 +164,7 @@ Run from the repository root:
   cd kernel && cargo check --features selftest
   cd kernel && cargo check --features guard-page-test
   cd kernel && cargo check --features wx-test
+  cd kernel && cargo check --features panic-test
   ```
 * **Test HTTP & Rust-WASM endpoints from another terminal while QEMU is running:**
   ```sh
@@ -241,7 +252,7 @@ PASS: Tickless sti;hlt idle sleep verified (99.3% guest halted, host CPU 0.7%, i
 
 ---
 
-## Cloud Unikernel Roadmap (v0.5 Complete)
+## Cloud Unikernel Roadmap (v0.6 Complete)
 
 - [x] **Phase 1 — Ring-0 Core:** GDT/TSS/IST, IDT exception handlers, COM1 serial, frame allocator, `OffsetPageTable`, kernel heap
 - [x] **Phase 2A — PVH Direct Boot:** Linker script with `PT_NOTE` (`XEN_ELFNOTE_PHYS32_ENTRY`), 32→64-bit trampoline, `hvm_start_info` parser, QEMU `-M microvm` runner
@@ -259,6 +270,7 @@ PASS: Tickless sti;hlt idle sleep verified (99.3% guest halted, host CPU 0.7%, i
 - [x] **Phase 9A — Local APIC, IOAPIC & VirtIO-Net Hardware Interrupts:** xAPIC LAPIC (`0xfee0_0000`), periodic LAPIC timer (`0x31`), IOAPIC (`0xfec0_0000`) GSI routing (`virtio-net` -> `0x30`), lock-free VirtIO-MMIO `InterruptStatus`/`InterruptACK` + LAPIC EOI, and IRQ telemetry on `/metrics` & `/metrics/prometheus`
 - [x] **Phase 9B — Tickless `sti; hlt` Idle Sleep & Idle CPU Verification:** Adaptive spin-then-halt (`cli` -> re-check -> `sti; hlt`), tickless one-shot LAPIC timer (`arm_oneshot_timer_us`), `idle_halts`/`idle_halt_us` telemetry, and `cargo run -- test-idle` (`99.3%` guest halted, `0.7%` host CPU)
 - [x] **Phase 10A — Dynamic PVH Command-Line Config:** Firecracker `ip=` and `ember.ip=`/`ember.gw=`/`ember.port=` runtime boot configuration, TAP-ready `dist/firecracker.json` (`172.16.0.2/24` / `172.16.0.1`), and `cargo run -- test-config` live custom-subnet verification (`10.10.0.42/24` port `8088`)
+- [x] **Phase 10B — Graceful MicroVM Shutdown & `panic=1` / `reboot=k` Reset:** [`kernel/src/power.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/power.rs) (`serial::flush()` + `i8042` `0x64 <- 0xFE` + triple-fault reset), opt-in `POST /shutdown` (`ember.shutdown=1`, `403` by default), `panic=1` crash auto-exit, and `cargo run -- test-shutdown` self-exit verification
 
 ## Post-v0.2 Roadmap
 

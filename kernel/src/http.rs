@@ -8,7 +8,9 @@ use core::task::Poll;
 use crate::config::RuntimeConfig;
 use crate::executor::Executor;
 use crate::net::AsyncTcpSocket;
-use crate::{allocator, config, executor, initfs, interrupts, net, println, time, virtio, wasm};
+use crate::{
+    allocator, config, executor, initfs, interrupts, net, power, println, time, virtio, wasm,
+};
 
 pub const NUM_WORKERS: usize = 4;
 const SOCKET_BUF_BYTES: usize = 8192;
@@ -314,7 +316,7 @@ fn build_metrics_response(req_id: u64, close: bool) -> Vec<u8> {
     let initfs_files = initfs::file_count();
 
     let body = format!(
-        "{{\"ip\":\"{}.{}.{}.{}/{}\",\"gateway\":\"{}.{}.{}.{}\",\"http_port\":{},\"uptime_ms\":{},\"boot_ready_us\":{},\"requests_served\":{},\"workers\":{},\"initfs_files\":{},\"wasm_loaded\":{},\"wasm_compiled\":{},\"wasm_compile_us\":{},\"wasm_invocations\":{},\"wasm_traps\":{},\"wasm_fuel_consumed\":{},\"wasm_host_calls\":{},\"virtio_net_irqs\":{},\"lapic_timer_irqs\":{},\"idle_halts\":{},\"idle_halt_us\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
+        "{{\"ip\":\"{}.{}.{}.{}/{}\",\"gateway\":\"{}.{}.{}.{}\",\"http_port\":{},\"allow_shutdown\":{},\"panic_reboot\":{},\"uptime_ms\":{},\"boot_ready_us\":{},\"requests_served\":{},\"workers\":{},\"initfs_files\":{},\"wasm_loaded\":{},\"wasm_compiled\":{},\"wasm_compile_us\":{},\"wasm_invocations\":{},\"wasm_traps\":{},\"wasm_fuel_consumed\":{},\"wasm_host_calls\":{},\"virtio_net_irqs\":{},\"lapic_timer_irqs\":{},\"idle_halts\":{},\"idle_halt_us\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
         cfg.ipv4[0],
         cfg.ipv4[1],
         cfg.ipv4[2],
@@ -325,6 +327,8 @@ fn build_metrics_response(req_id: u64, close: bool) -> Vec<u8> {
         cfg.gateway[2],
         cfg.gateway[3],
         cfg.http_port,
+        cfg.allow_shutdown,
+        cfg.panic_reboot,
         time::now_ms(),
         boot_ready_us,
         req_id,
@@ -498,6 +502,7 @@ async fn http_worker(worker_id: usize, http_port: u16, sockets: [AsyncTcpSocket;
             let body_slice = &req_buf[headers_end..total_req_len];
             let wants_close = request_wants_close(header_slice);
             let req_id = REQUESTS_SERVED.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut trigger_shutdown = false;
 
             let (status, close, resp_bytes, log_method, log_path): (
                 &str,
@@ -549,6 +554,40 @@ async fn http_worker(worker_id: usize, http_port: u16, sockets: [AsyncTcpSocket;
                         ("GET", "/wasm/trap") => {
                             let (status, body) = build_wasm_trap_response(req_id, wants_close);
                             (status, wants_close, Cow::Owned(body), method, raw_path)
+                        }
+                        ("POST", "/shutdown") => {
+                            if config::get().allow_shutdown {
+                                trigger_shutdown = true;
+                                (
+                                    "200 OK",
+                                    true,
+                                    Cow::Owned(build_dynamic_status_response(
+                                        "200 OK",
+                                        "application/json",
+                                        b"{\"status\":\"shutting_down\",\"method\":\"microvm_reset\"}\n",
+                                        req_id,
+                                        None,
+                                        true,
+                                    )),
+                                    method,
+                                    raw_path,
+                                )
+                            } else {
+                                (
+                                    "403 Forbidden",
+                                    wants_close,
+                                    Cow::Owned(build_dynamic_status_response(
+                                        "403 Forbidden",
+                                        "application/json",
+                                        b"{\"error\":\"shutdown_disabled\",\"hint\":\"pass ember.shutdown=1 on PVH cmdline\"}\n",
+                                        req_id,
+                                        None,
+                                        wants_close,
+                                    )),
+                                    method,
+                                    raw_path,
+                                )
+                            }
                         }
                         ("GET", p) if p.starts_with("/static/") => {
                             let filename = &p["/static/".len()..];
@@ -613,6 +652,13 @@ async fn http_worker(worker_id: usize, http_port: u16, sockets: [AsyncTcpSocket;
                 status,
                 resp_bytes.len()
             );
+
+            if trigger_shutdown {
+                println!("[POWER] Graceful shutdown requested via POST /shutdown");
+                socket.flush_and_close().await;
+                time::sleep_ms(15).await;
+                power::shutdown_vm("http_post_shutdown");
+            }
 
             let remaining = filled - total_req_len;
             if remaining > 0 {

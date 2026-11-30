@@ -1,5 +1,5 @@
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use x86_64::registers::model_specific::Msr;
 
 pub const VIRTIO_NET_VECTOR: u8 = 0x30;
@@ -40,6 +40,7 @@ const IOAPIC_REG_VER: u32 = 0x01;
 const IOAPIC_REG_REDTBL_BASE: u32 = 0x10;
 
 static LAPIC_BASE_ADDR: AtomicU64 = AtomicU64::new(DEFAULT_LAPIC_BASE);
+static LAPIC_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// Metadata read from the Local APIC during initialization.
 #[derive(Debug, Clone, Copy)]
@@ -124,6 +125,8 @@ pub fn init() -> ApicInfo {
         (id, ver)
     };
 
+    LAPIC_INITIALIZED.store(true, Ordering::Release);
+
     ApicInfo {
         lapic_base,
         ioapic_base: IOAPIC_BASE,
@@ -145,8 +148,11 @@ pub fn arm_oneshot_timer_us(delay_us: u64) {
     }
 }
 
-/// Stops and masks the LAPIC timer.
+/// Stops and masks the LAPIC timer (safe no-op if `apic::init()` has not yet run).
 pub fn stop_timer() {
+    if !LAPIC_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
     let lapic_base = LAPIC_BASE_ADDR.load(Ordering::Acquire);
     unsafe {
         lapic_write(lapic_base, LAPIC_REG_TIMER_ICR, 0);

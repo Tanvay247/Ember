@@ -5,6 +5,8 @@ use uart_16550::SerialPort;
 use x86_64::instructions::port::Port;
 
 const COM1_PORT: u16 = 0x3F8;
+const COM1_LSR_PORT: u16 = COM1_PORT + 5;
+const COM1_LSR_TEMT: u8 = 0x40;
 
 lazy_static! {
     pub static ref SERIAL1: Mutex<SerialPort> = {
@@ -33,6 +35,18 @@ pub fn _print(args: fmt::Arguments) {
             .write_fmt(args)
             .expect("Printing to serial failed");
     });
+}
+
+/// Waits briefly for COM1's TX shift register to drain (`LSR.TEMT`) before VM teardown.
+pub fn flush() {
+    let mut lsr: Port<u8> = Port::new(COM1_LSR_PORT);
+    for _ in 0..100_000 {
+        let status = unsafe { lsr.read() };
+        if (status & COM1_LSR_TEMT) != 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
 }
 
 #[macro_export]

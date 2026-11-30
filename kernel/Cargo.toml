@@ -8,6 +8,7 @@ default = []
 selftest = []
 guard-page-test = []
 wx-test = []
+panic-test = []
 
 [dependencies]
 uart_16550 = "0.3"

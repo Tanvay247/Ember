@@ -30,6 +30,7 @@ enum Subcommand {
         release: bool,
         selftest: bool,
         no_guest_build: bool,
+        allow_shutdown: bool,
         port: u16,
         guest_ip: Option<String>,
         guest_gw: Option<String>,
@@ -64,6 +65,10 @@ enum Subcommand {
         assets: PathBuf,
     },
     TestConfig {
+        assets: PathBuf,
+    },
+    TestShutdown {
+        port: u16,
         assets: PathBuf,
     },
 }
@@ -651,6 +656,7 @@ fn run_interactive(
     kernel_elf: &Path,
     initfs_img: &Path,
     port: u16,
+    allow_shutdown: bool,
     net: Option<&NetworkSpec>,
 ) {
     if let Some(spec) = net {
@@ -662,7 +668,12 @@ fn run_interactive(
     } else {
         println!("[HOST] HTTP forwarded at http://127.0.0.1:{port}/ (Ctrl+C to stop)");
     }
-    let status = spawn_qemu_args_with_net(kernel_elf, initfs_img, port, "console=ttyS0", net)
+    let append = if allow_shutdown {
+        "console=ttyS0 reboot=k ember.shutdown=1"
+    } else {
+        "console=ttyS0"
+    };
+    let status = spawn_qemu_args_with_net(kernel_elf, initfs_img, port, append, net)
         .status()
         .expect("failed to launch qemu-system-x86_64");
     if !status.success() {
@@ -670,17 +681,18 @@ fn run_interactive(
     }
 }
 
-fn spawn_and_wait_http_ready(
+fn spawn_and_wait_http_ready_with_append(
     kernel_elf: &Path,
     initfs_img: &Path,
     port: u16,
+    append: &str,
     net: Option<&NetworkSpec>,
 ) -> (
     std::process::Child,
     Vec<String>,
     std::thread::JoinHandle<String>,
 ) {
-    let mut child = spawn_qemu_args_with_net(kernel_elf, initfs_img, port, "console=ttyS0", net)
+    let mut child = spawn_qemu_args_with_net(kernel_elf, initfs_img, port, append, net)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -1480,9 +1492,10 @@ fn run_config_test(kernel_elf: &Path, elf_bytes: u64, initfs_img: &Path) {
         "unexpected POST /wasm response: {wasm_post_resp:?}"
     );
 
-    let has_cfg_log = startup_log
-        .iter()
-        .any(|l| l.contains("[CFG] ip=10.10.0.42/24 gw=10.10.0.1 http_port=8088 (source=cmdline)"));
+    let has_cfg_log = startup_log.iter().any(|l| {
+        l.contains("[CFG] ip=10.10.0.42/24 gw=10.10.0.1 http_port=8088")
+            && l.contains("(source=cmdline)")
+    });
     let has_http_log = startup_log
         .iter()
         .any(|l| l.contains("[HTTP] Async HTTP/1.1 server listening on 10.10.0.42:8088"));
@@ -1500,6 +1513,179 @@ fn run_config_test(kernel_elf: &Path, elf_bytes: u64, initfs_img: &Path) {
     println!("Metrics:     {metrics_body}");
     println!(
         "\nPASS: Dynamic PVH cmdline network config verified (ip=10.10.0.42/24, gw=10.10.0.1, port=8088, dma_bounce_copies=0)!"
+    );
+}
+
+fn spawn_and_wait_http_ready(
+    kernel_elf: &Path,
+    initfs_img: &Path,
+    port: u16,
+    net: Option<&NetworkSpec>,
+) -> (
+    std::process::Child,
+    Vec<String>,
+    std::thread::JoinHandle<String>,
+) {
+    spawn_and_wait_http_ready_with_append(kernel_elf, initfs_img, port, "console=ttyS0", net)
+}
+
+fn wait_for_qemu_self_exit(
+    child: &mut std::process::Child,
+    timeout: Duration,
+    label: &str,
+) -> (std::process::ExitStatus, Duration) {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return (status, start.elapsed()),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("{label}: QEMU did not self-exit within {} ms", timeout.as_millis());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("{label}: failed polling QEMU exit status: {err}"),
+        }
+    }
+}
+
+fn run_shutdown_test(
+    root: &Path,
+    kernel_elf: &Path,
+    elf_bytes: u64,
+    initfs_img: &Path,
+    port: u16,
+) {
+    // 1. Default safety check: without ember.shutdown=1, POST /shutdown must return 403 Forbidden.
+    {
+        let (mut child, _, drain_handle) =
+            spawn_and_wait_http_ready(kernel_elf, initfs_img, port, None);
+        let denied_resp =
+            http_post(port, "/shutdown", &[]).expect("POST /shutdown (default) failed");
+        let health_resp = http_get(port, "/health").expect("GET /health after 403 failed");
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = drain_handle.join();
+
+        let (denied_hdr, denied_body) = split_response(&denied_resp);
+        let denied_body = denied_body.trim();
+        assert!(
+            denied_hdr.starts_with("HTTP/1.1 403 Forbidden")
+                && denied_body.contains("\"error\":\"shutdown_disabled\""),
+            "expected 403 shutdown_disabled by default, got: {denied_resp:?}"
+        );
+        let (health_hdr, health_body) = split_response(&health_resp);
+        assert!(
+            health_hdr.starts_with("HTTP/1.1 200 OK") && health_body.contains("\"status\":\"ok\""),
+            "VM unhealthy after 403 shutdown attempt: {health_resp:?}"
+        );
+        println!("Sub-test 1 (default safety): POST /shutdown -> 403 Forbidden {denied_body}");
+    }
+
+    // 2. Graceful POST /shutdown with reboot=k ember.shutdown=1: QEMU must self-exit with code 0.
+    let (http_exit, http_exit_elapsed, http_full_log, http_resp_body) = {
+        let (mut child, startup_log, drain_handle) = spawn_and_wait_http_ready_with_append(
+            kernel_elf,
+            initfs_img,
+            port,
+            "console=ttyS0 reboot=k ember.shutdown=1",
+            None,
+        );
+        let resp = http_post(port, "/shutdown", &[]).expect("POST /shutdown (enabled) failed");
+        let (hdr, body) = split_response(&resp);
+        let body = body.trim().to_string();
+        assert!(
+            hdr.starts_with("HTTP/1.1 200 OK") && body.contains("\"status\":\"shutting_down\""),
+            "unexpected POST /shutdown response: {resp:?}"
+        );
+
+        let (status, elapsed) =
+            wait_for_qemu_self_exit(&mut child, Duration::from_millis(3000), "POST /shutdown");
+        let drained = drain_handle.join().unwrap_or_default();
+        let mut full_log = startup_log;
+        full_log.extend(drained.lines().map(ToString::to_string));
+        (status, elapsed, full_log, body)
+    };
+
+    assert!(
+        http_exit.success(),
+        "QEMU exited with non-zero status on POST /shutdown: {http_exit:?}"
+    );
+    assert!(
+        http_full_log
+            .iter()
+            .any(|l| l.contains("[POWER] MicroVM shutdown initiated (reason=http_post_shutdown")),
+        "missing [POWER] shutdown log for POST /shutdown"
+    );
+    println!("\n=== Phase 10B POST /shutdown Self-Exit Log (tail) ===");
+    for line in http_full_log.iter().rev().take(8).rev() {
+        println!("{line}");
+    }
+    println!(
+        "Sub-test 2 (POST /shutdown): 200 OK {http_resp_body} -> QEMU self-exited ({http_exit}, elapsed={:.1} ms)",
+        http_exit_elapsed.as_secs_f64() * 1000.0
+    );
+
+    // 3. panic=1 crash-exit with --features panic-test: QEMU must flush panic and self-exit with code 0.
+    let (panic_elf, _) = build_kernel(root, true, &["panic-test"]);
+    let mut panic_child = spawn_qemu_args_with_net(
+        &panic_elf,
+        initfs_img,
+        port,
+        "console=ttyS0 reboot=k panic=1",
+        None,
+    )
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::inherit())
+    .spawn()
+    .expect("failed to launch qemu-system-x86_64 for panic=1 test");
+    let panic_stdout = panic_child
+        .stdout
+        .take()
+        .expect("failed to capture panic-test stdout");
+    let panic_reader_handle = std::thread::spawn(move || {
+        let mut s = String::new();
+        let mut r = BufReader::new(panic_stdout);
+        let _ = r.read_to_string(&mut s);
+        s
+    });
+
+    let (panic_exit, panic_elapsed) =
+        wait_for_qemu_self_exit(&mut panic_child, Duration::from_millis(3000), "panic=1");
+    let panic_log = panic_reader_handle.join().unwrap_or_default();
+
+    assert!(
+        panic_exit.success(),
+        "QEMU exited with non-zero status on panic=1: {panic_exit:?}"
+    );
+    assert!(
+        panic_log.contains("[KERNEL PANIC]")
+            && panic_log.contains("intentional panic=1 self-exit test")
+            && panic_log.contains("[POWER] MicroVM shutdown initiated (reason=kernel_panic"),
+        "missing expected panic/power log output in panic=1 test:\n{panic_log}"
+    );
+
+    println!("\n=== Phase 10B panic=1 Crash-Exit Log ===");
+    for line in panic_log.lines() {
+        println!("{line}");
+    }
+    println!(
+        "\n=== Phase 10B MicroVM Shutdown Summary (QEMU microvm TCG) ===\n\
+         Production ELF:       {:.1} KiB ({elf_bytes} bytes)\n\
+         Default /shutdown:    403 Forbidden (VM stays alive)\n\
+         Enabled /shutdown:    200 OK -> exit={} ({:.1} ms, zero child.kill())\n\
+         panic=1 crash exit:   exit={} ({:.1} ms, zero child.kill())",
+        elf_bytes as f64 / 1024.0,
+        http_exit,
+        http_exit_elapsed.as_secs_f64() * 1000.0,
+        panic_exit,
+        panic_elapsed.as_secs_f64() * 1000.0,
+    );
+    println!(
+        "\nPASS: Graceful POST /shutdown + default 403 protection + panic=1 auto-exit all verified (QEMU exited cleanly on its own)!"
     );
 }
 
@@ -1521,13 +1707,14 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
              Subcommands:\n\
                build           [--release] [--selftest]                                         Compile PVH ELF and verify PT_NOTE\n\
                build-guest                                                                      Compile Rust WASM guest into assets/handler.wasm\n\
-               run             [--release] [--selftest] [--no-guest-build] [--port 8080] [--guest-ip cidr] [--guest-gw ip] [--guest-port p]\n\
+               run             [--release] [--selftest] [--no-guest-build] [--allow-shutdown] [--port 8080] [--guest-ip cidr] [--guest-gw ip] [--guest-port p]\n\
                bench           [--selftest] [--no-guest-build] [--port 8080] [--requests 200] [--concurrency 4]\n\
                package         [--release] [--selftest] [--no-guest-build] [--guest-ip cidr] [--guest-gw ip] [--guest-port p] [--out dist]\n\
                test-guard-page [--assets dir]                                                   Verify stack guard page #PF IST trap\n\
                test-wx         [--assets dir]                                                   Verify hardware W^X (RO + NX)\n\
                test-idle       [--port 8080] [--assets dir]                                     Verify tickless sti;hlt idle sleep\n\
-               test-config     [--assets dir]                                                   Verify dynamic PVH cmdline IP/GW/port"
+               test-config     [--assets dir]                                                   Verify dynamic PVH cmdline IP/GW/port\n\
+               test-shutdown   [--port 8080] [--assets dir]                                     Verify 403 default, POST /shutdown, and panic=1 exit"
         );
         std::process::exit(0);
     }
@@ -1536,7 +1723,7 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
     let (cmd_name, rest): (&str, &[String]) = match raw_args.first().map(String::as_str) {
         Some(
             cmd @ ("build" | "build-guest" | "run" | "bench" | "package" | "test-guard-page"
-            | "test-wx" | "test-idle" | "test-config"),
+            | "test-wx" | "test-idle" | "test-config" | "test-shutdown"),
         ) => (cmd, &raw_args[1..]),
         Some("--elf-only") => ("build", &raw_args[1..]),
         Some("--bench") => ("bench", &raw_args[1..]),
@@ -1547,6 +1734,7 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
     let mut release = false;
     let mut selftest = false;
     let mut no_guest_build = false;
+    let mut allow_shutdown = false;
     let mut port = DEFAULT_PORT;
     let mut guest_ip: Option<String> = None;
     let mut guest_gw: Option<String> = None;
@@ -1562,6 +1750,7 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
             "--release" => release = true,
             "--selftest" => selftest = true,
             "--no-guest-build" => no_guest_build = true,
+            "--allow-shutdown" => allow_shutdown = true,
             "--port" => {
                 port = next_arg_value(rest, &mut i, "--port")
                     .parse()
@@ -1608,6 +1797,7 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
             release,
             selftest,
             no_guest_build,
+            allow_shutdown,
             port,
             guest_ip,
             guest_gw,
@@ -1635,6 +1825,7 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
         "test-wx" => Subcommand::TestWx { assets },
         "test-idle" => Subcommand::TestIdle { port, assets },
         "test-config" => Subcommand::TestConfig { assets },
+        "test-shutdown" => Subcommand::TestShutdown { port, assets },
         _ => unreachable!(),
     }
 }
@@ -1656,6 +1847,7 @@ fn main() {
             release,
             selftest,
             no_guest_build,
+            allow_shutdown,
             port,
             guest_ip,
             guest_gw,
@@ -1682,7 +1874,7 @@ fn main() {
                 } else {
                     None
                 };
-            run_interactive(&kernel_elf, &initfs_img, port, custom_net.as_ref());
+            run_interactive(&kernel_elf, &initfs_img, port, allow_shutdown, custom_net.as_ref());
         }
         Subcommand::Bench {
             selftest,
@@ -1758,6 +1950,14 @@ fn main() {
             let initfs_img = root.join("target").join("initfs.img");
             pack_initfs(&assets_dir, &initfs_img);
             run_config_test(&kernel_elf, elf_bytes, &initfs_img);
+        }
+        Subcommand::TestShutdown { port, assets } => {
+            let _ = build_wasm_guest(&root);
+            let (kernel_elf, elf_bytes) = build_kernel(&root, true, &[]);
+            let assets_dir = resolve_path(&root, &assets);
+            let initfs_img = root.join("target").join("initfs.img");
+            pack_initfs(&assets_dir, &initfs_img);
+            run_shutdown_test(&root, &kernel_elf, elf_bytes, &initfs_img, port);
         }
     }
 }

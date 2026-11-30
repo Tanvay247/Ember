@@ -25,6 +25,9 @@ pub struct RuntimeConfig {
     pub prefix_len: u8,
     pub gateway: [u8; 4],
     pub http_port: u16,
+    pub reboot_on_reset: bool,
+    pub panic_reboot: bool,
+    pub allow_shutdown: bool,
     pub source: ConfigSource,
 }
 
@@ -35,6 +38,9 @@ impl RuntimeConfig {
             prefix_len: 24,
             gateway: [10, 0, 2, 2],
             http_port: 80,
+            reboot_on_reset: true,
+            panic_reboot: false,
+            allow_shutdown: false,
             source: ConfigSource::Default,
         }
     }
@@ -51,6 +57,11 @@ pub fn init(cfg: RuntimeConfig) {
 /// Returns the active runtime configuration, falling back to `DEFAULT_CONFIG` if uninitialized.
 pub fn get() -> RuntimeConfig {
     *RUNTIME_CONFIG.get().unwrap_or(&DEFAULT_CONFIG)
+}
+
+/// Returns `Some(RuntimeConfig)` once `config::init` has run, or `None` during very early boot.
+pub fn try_get() -> Option<RuntimeConfig> {
+    RUNTIME_CONFIG.get().copied()
 }
 
 fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
@@ -167,6 +178,33 @@ pub fn parse_from_cmdline(cmdline: &str) -> RuntimeConfig {
                 }
                 _ => {
                     println!("[CFG] WARN: ignoring invalid ember.port='{}'", spec);
+                }
+            }
+        } else if let Some(val) = token.strip_prefix("reboot=") {
+            cfg.reboot_on_reset = matches!(val, "k" | "t");
+            overridden = true;
+        } else if let Some(val) = token.strip_prefix("panic=") {
+            match val.parse::<i32>() {
+                Ok(timeout) => {
+                    cfg.panic_reboot = timeout > 0;
+                    overridden = true;
+                }
+                Err(_) => {
+                    println!("[CFG] WARN: ignoring invalid panic='{}'", val);
+                }
+            }
+        } else if let Some(val) = token.strip_prefix("ember.shutdown=") {
+            match val {
+                "1" | "true" => {
+                    cfg.allow_shutdown = true;
+                    overridden = true;
+                }
+                "0" | "false" => {
+                    cfg.allow_shutdown = false;
+                    overridden = true;
+                }
+                _ => {
+                    println!("[CFG] WARN: ignoring invalid ember.shutdown='{}'", val);
                 }
             }
         }
