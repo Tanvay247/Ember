@@ -21,7 +21,7 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 
 * **PVH Direct Boot ELF (`XEN_ELFNOTE_PHYS32_ENTRY`):** Custom linker script (`kernel/linker.ld`) emits a `PT_NOTE` program header pointing to `_pvh_start` at physical address `0x100000` (1 MiB). The 32-to-64-bit bootstrap trampoline zeroes `.bss`, builds 2 MiB-page identity-mapped tables for the first 4 GiB (covering RAM and high MMIO addresses like `0xfeb00e00`), enables Long Mode, and calls `kernel_main(start_info_addr)`.
 * **PVH `hvm_start_info` Parsing:** Validates the hypervisor boot magic (`0x336ec578`) and version, reads the injected kernel command line (`console=ttyS0 virtio_mmio.device=...`), and parses the physical RAM map while protecting PVH metadata from allocation.
-* **CPU Tables & Exception Handling:** Loads a kernel **GDT** (*Global Descriptor Table* — defines kernel code/data segments), **TSS** (*Task State Segment* — holds a dedicated 20 KiB emergency stack), and **IDT** (*Interrupt Descriptor Table* — routes CPU traps/faults) with handlers for breakpoints (`int3`), double faults, general protection faults, and page faults.
+* **CPU Tables, Boot Stack Guard Page & Exception Handling:** Loads a kernel **GDT** (*Global Descriptor Table* — defines kernel code/data segments), **TSS** (*Task State Segment* — holds separate 20 KiB emergency IST stacks for double faults and page faults), and **IDT** (*Interrupt Descriptor Table* — routes CPU traps/faults). At early boot, [`kernel/src/memory.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/memory.rs) splits the 2 MiB identity huge page under the 512 KiB boot stack, unmaps a 4 KiB **guard page**, and reloads `CR3`, so any stack overflow traps cleanly onto the dedicated `#PF` IST stack with `[FAULT] STACK OVERFLOW` instead of corrupting memory.
 * **Serial Console & Deadlock-Free Panic Handler:** Interrupt-safe `print!` / `println!` over `COM1` (`0x3F8`) and a re-entrancy-guarded `#[panic_handler]` that disables interrupts, forces the serial lock open if needed, prints `[KERNEL PANIC]`, and halts cleanly (`hlt`).
 * **Physical Frame Allocator, Paging & 1 MiB Hybrid Slab+Fallback Heap:** `PvhFrameAllocator` allocates contiguous 4 KiB physical frames safely above low memory (< 1 MiB), `__kernel_end`, and PVH metadata; `OffsetPageTable` maps a 1 MiB heap at `0x4444_4444_0000` backed by `HybridAllocator` (fast fixed-size `16..=2048`-byte **slab** free-lists — pre-sliced object buckets for small allocations — paired with `linked_list_allocator::Heap` fallback and lock-free `allocator::stats()` telemetry).
 * **VirtIO-MMIO Discovery & Zero-Copy DMA (`VirtIONetRaw` & `virtio-blk`):** Parses `virtio_mmio.device=...` entries from the PVH command line, probes each MMIO device via `virtio-drivers`, and tracks **DMA** (*Direct Memory Access* — hardware reading/writing RAM directly without the CPU copying bytes) stats (`virtio::dma_stats()`). Network I/O runs over **`VirtIONetRaw`** backed by a 64-byte cache-line-aligned **`PacketPool`** (`32 RX + 32 TX` 2048-byte ring slots in 128 KiB of contiguous `< 4 GiB` identity-mapped RAM), so **every network packet uses zero-copy DMA (`dma_bounce_copies == 0`)** without temporary bounce buffers. `virtio-blk` checks the `EMBERFS1` header on sector `0` at boot using safe bounce buffering for heap buffers.
@@ -103,6 +103,10 @@ Run from the repository root:
   ```
   > *Fast Boot vs. `--selftest`:* By default (`production` mode), Ember skips synthetic startup traps, heap allocation smoke loops, ICMP ping waits, and timer tests so HTTP traffic starts in **< 6 ms**. Pass `--selftest` to `build`, `run`, `bench`, or `package` to enable Cargo's `selftest` feature and run all boot diagnostics.
   > *Note on macOS vs. Linux:* On Apple Silicon macOS, QEMU runs `x86_64` code under **TCG** (pure software CPU emulation), while **Firecracker** on Linux runs natively on hardware via **KVM** (*Kernel-based Virtual Machine* — direct hardware virtualization).
+* **Verify boot stack guard-page protection (`guard-page-test` feature):**
+  ```sh
+  cargo run -- test-guard-page
+  ```
 * **Package a production Firecracker + OCI deployment bundle into `dist/`:**
   ```sh
   cargo run -- package
@@ -112,10 +116,11 @@ Run from the repository root:
   ```sh
   ./dist/run-firecracker.sh
   ```
-* **Type-check the kernel crate standalone (both production and selftest modes):**
+* **Type-check the kernel crate standalone (all feature modes):**
   ```sh
   cd kernel && cargo check
   cd kernel && cargo check --features selftest
+  cd kernel && cargo check --features guard-page-test
   ```
 * **Test HTTP endpoints from another terminal while QEMU is running:**
   ```sh
@@ -141,6 +146,7 @@ Hello from ring0 (Ember microVM unikernel)
 [PVH] cmdline = "console=ttyS0 virtio_mmio.device=512@0xfeb00e00:12 virtio_mmio.device=512@0xfeb00c00:11"
 [MEM] Usable regions: 2, total usable RAM: 127 MiB (130687 KiB)
 [MEM] Frame allocator start: 0x1bc000
+[MEM] Boot stack guard page unmapped at 0x11a000..0x11b000
 [TIME] Monotonic TSC clock initialized (1000 ticks/us)
 [HEAP] Initialized 1024 KiB at 0x444444440000
 [VIRTIO] mmio@0xfeb00e00 size=512 irq=12 version=Legacy type=Network
@@ -169,7 +175,7 @@ PASS: 100% zero-copy DMA verified (dma_zero_copy_shares=505, dma_bounce_copies=0
 
 ---
 
-## Cloud Unikernel Roadmap (v0.1 + Phase 6A Complete)
+## Cloud Unikernel Roadmap (v0.1 + Phase 6 Complete)
 
 - [x] **Phase 1 — Ring-0 Core:** GDT/TSS/IST, IDT exception handlers, COM1 serial, frame allocator, `OffsetPageTable`, kernel heap
 - [x] **Phase 2A — PVH Direct Boot:** Linker script with `PT_NOTE` (`XEN_ELFNOTE_PHYS32_ENTRY`), 32→64-bit trampoline, `hvm_start_info` parser, QEMU `-M microvm` runner
@@ -179,11 +185,11 @@ PASS: 100% zero-copy DMA verified (dma_zero_copy_shares=505, dma_bounce_copies=0
 - [x] **Phase 3B — Async HTTP/1.1 Server (`smoltcp` TCP):** 4-worker waker-driven HTTP server forwarded to `127.0.0.1:8080`
 - [x] **Phase 4 — Zero-Copy DMA Networking, Hybrid Slab Allocator & Benchmark:** Cache-line-aligned DMA `PacketPool`, `VirtIONetRaw` (`dma_bounce_copies == 0`), `HybridAllocator` (`16..=2048` B slabs + fallback), HTTP/1.1 keep-alive & zero-alloc static routes
 - [x] **Phase 5 — Production Cloud Runtime:** Read-only `EMBERFS1` `initfs`, cold-start timing, `X-Request-Id` tracing, Prometheus metrics, `/static/*` routes, and `cargo-unikernel` CLI with Firecracker/OCI `package` bundle
-- [x] **Phase 6A — True Sub-10ms Cold-Start Mode:** Gated synthetic boot self-tests (`int3`, heap/slab smoke loops, ICMP ping, 50 ms async timer checks) behind Cargo's `selftest` feature, cutting production cold-start from `61.255 ms` to **`5.295 ms`** on QEMU TCG
+- [x] **Phase 6A — True Sub-10ms Cold-Start Mode:** Gated synthetic boot self-tests (`int3`, heap/slab smoke loops, ICMP ping, 50 ms async timer checks) behind Cargo's `selftest` feature, cutting production cold-start from `61.255 ms` to **sub-6 ms** on QEMU TCG
+- [x] **Phase 6B — Boot Stack Guard Page & `#PF` IST Stack:** 4 KiB guard page directly below the 512 KiB boot stack, 2 MiB huge-page split + `CR3` TLB flush, dedicated `PAGE_FAULT_IST_INDEX = 1`, and `cargo run -- test-guard-page` verification
 
 ## Post-v0.1 Roadmap
 
 - [ ] **WASM Guest Workload Runner:** Embed a `#![no_std]` WebAssembly runtime to run sandboxed multi-tenant functions inside Ember
 - [ ] **Firecracker KVM 1M+ pps Benchmark:** Profile hardware-virtualized KVM throughput and Local APIC interrupt-driven `hlt` idling on Linux
-- [ ] **Stack Guard Page:** Unmap a 4 KiB guard page below `BOOT_STACK` for immediate page-fault isolation on stack overflow
 - [ ] **OCI Push Integration:** Automate building and pushing `dist/Containerfile` artifacts directly to OCI container registries

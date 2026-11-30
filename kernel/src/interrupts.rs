@@ -18,6 +18,9 @@ lazy_static! {
             idt.double_fault
                 .set_handler_fn(double_fault_handler)
                 .set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX);
+            idt.page_fault
+                .set_handler_fn(page_fault_handler)
+                .set_stack_index(gdt::PAGE_FAULT_IST_INDEX);
         }
 
         idt
@@ -50,8 +53,22 @@ extern "x86-interrupt" fn page_fault_handler(
 ) {
     use x86_64::registers::control::Cr2;
 
+    let fault_addr = Cr2::read();
+    let cr2 = fault_addr.as_u64();
+    let (guard_start, guard_end) = crate::boot::boot_stack_guard_range();
+
+    if (guard_start..guard_end).contains(&cr2) {
+        println!(
+            "[FAULT] STACK OVERFLOW: hit unmapped boot stack guard page (cr2={:#x}, rip={:#x}, rsp={:#x})",
+            cr2,
+            stack_frame.instruction_pointer.as_u64(),
+            stack_frame.stack_pointer.as_u64(),
+        );
+        crate::halt_forever();
+    }
+
     println!("EXCEPTION: PAGE FAULT");
-    println!("Accessed Address: {:?}", Cr2::read());
+    println!("Accessed Address: {:?}", fault_addr);
     println!("Error Code: {:?}", error_code);
     println!("{:#?}", stack_frame);
     crate::halt_forever();

@@ -82,6 +82,17 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
         frame_allocator.min_allocatable_addr()
     );
 
+    let (guard_start, guard_end) = boot::boot_stack_guard_range();
+    memory::unmap_guard_page(VirtAddr::new(guard_start), &mut frame_allocator)
+        .expect("failed to unmap boot stack guard page");
+    println!(
+        "[MEM] Boot stack guard page unmapped at {:#x}..{:#x}",
+        guard_start, guard_end
+    );
+
+    #[cfg(feature = "guard-page-test")]
+    trigger_guard_page_overflow();
+
     allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap initialization failed");
     memory::init_global_frame_allocator(frame_allocator);
     time::init();
@@ -190,6 +201,28 @@ fn run_async_selftest(exec: &mut executor::Executor) {
     assert_eq!(completed.load(Ordering::Relaxed), 3);
     assert!(timer_10ms_done.load(Ordering::Acquire));
     println!("[ASYNC] Phase 3A intrusive executor tests passed (3/3 tasks completed)");
+}
+
+#[cfg(feature = "guard-page-test")]
+#[inline(never)]
+fn trigger_guard_page_overflow() {
+    println!("[TEST] Triggering intentional boot stack overflow into guard page...");
+
+    #[inline(never)]
+    fn recurse_stack(depth: usize) -> usize {
+        if depth == 100_000 {
+            return 0;
+        }
+        // 1 KiB per frame prevents jumping over the 4 KiB guard page in a single step.
+        let mut chunk = [0u8; 1024];
+        unsafe { core::ptr::write_volatile(&mut chunk[0], depth as u8) };
+        core::hint::black_box(&chunk);
+        let child = core::hint::black_box(recurse_stack(depth + 1));
+        unsafe { core::ptr::read_volatile(&chunk[0]) as usize }.wrapping_add(child)
+    }
+
+    let _ = core::hint::black_box(recurse_stack(0));
+    halt_forever();
 }
 
 #[panic_handler]

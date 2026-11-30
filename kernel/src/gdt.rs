@@ -4,6 +4,7 @@ use x86_64::structures::tss::TaskStateSegment;
 use x86_64::VirtAddr;
 
 pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
+pub const PAGE_FAULT_IST_INDEX: u16 = 1;
 
 const IST_STACK_SIZE: usize = 4096 * 5;
 
@@ -15,11 +16,16 @@ lazy_static! {
         let mut tss = TaskStateSegment::new();
 
         static mut DOUBLE_FAULT_STACK: IstStack = IstStack([0; IST_STACK_SIZE]);
+        static mut PAGE_FAULT_STACK: IstStack = IstStack([0; IST_STACK_SIZE]);
 
-        let stack_start = VirtAddr::from_ptr(core::ptr::addr_of!(DOUBLE_FAULT_STACK));
-        let stack_end = stack_start + IST_STACK_SIZE as u64;
+        let ist_top = |stack_ptr: *const IstStack| -> VirtAddr {
+            VirtAddr::from_ptr(stack_ptr) + IST_STACK_SIZE as u64
+        };
 
-        tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = stack_end;
+        tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] =
+            ist_top(core::ptr::addr_of!(DOUBLE_FAULT_STACK));
+        tss.interrupt_stack_table[PAGE_FAULT_IST_INDEX as usize] =
+            ist_top(core::ptr::addr_of!(PAGE_FAULT_STACK));
 
         tss
     };

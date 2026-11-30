@@ -1,6 +1,7 @@
 use spin::Mutex;
+use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::{
-    FrameAllocator, OffsetPageTable, PageSize, PageTable, PhysFrame, Size4KiB,
+    FrameAllocator, OffsetPageTable, PageSize, PageTable, PageTableFlags, PhysFrame, Size4KiB,
 };
 use x86_64::{align_down, align_up, PhysAddr, VirtAddr};
 
@@ -39,14 +40,75 @@ pub unsafe fn init(physical_memory_offset: VirtAddr) -> OffsetPageTable<'static>
 /// # Safety
 /// Same safety invariants as [`init`].
 unsafe fn active_level_4_table(physical_memory_offset: VirtAddr) -> &'static mut PageTable {
-    use x86_64::registers::control::Cr3;
-
     let (level_4_table_frame, _) = Cr3::read();
     let phys = level_4_table_frame.start_address();
     let virt = physical_memory_offset + phys.as_u64();
     let page_table_ptr: *mut PageTable = virt.as_mut_ptr();
 
     &mut *page_table_ptr
+}
+
+/// Splits any enclosing 2 MiB identity huge page into 512 x 4 KiB PTEs, unmaps
+/// `guard_vaddr`, and reloads `CR3` to flush stale 2 MiB TLB entries.
+pub fn unmap_guard_page(
+    guard_vaddr: VirtAddr,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+) -> Result<(), &'static str> {
+    if !guard_vaddr.is_aligned(Size4KiB::SIZE) {
+        return Err("guard page address is not 4 KiB aligned");
+    }
+    if guard_vaddr.as_u64() >= MAX_IDENTITY_MAPPED_ADDR {
+        return Err("guard page address outside 4 GiB identity map");
+    }
+
+    // SAFETY: Physical memory [0, 4 GiB) is identity-mapped and single-core boot
+    // guarantees exclusive access to the active page tables here.
+    let l4 = unsafe { active_level_4_table(VirtAddr::new(0)) };
+    let l4_entry = &l4[guard_vaddr.p4_index()];
+    if !l4_entry.flags().contains(PageTableFlags::PRESENT) {
+        return Err("L4 entry for guard page is not present");
+    }
+
+    let l3 = unsafe { &mut *(l4_entry.addr().as_u64() as *mut PageTable) };
+    let l3_entry = &l3[guard_vaddr.p3_index()];
+    if !l3_entry.flags().contains(PageTableFlags::PRESENT)
+        || l3_entry.flags().contains(PageTableFlags::HUGE_PAGE)
+    {
+        return Err("L3 entry for guard page invalid");
+    }
+
+    let l2 = unsafe { &mut *(l3_entry.addr().as_u64() as *mut PageTable) };
+    let l2_entry = &mut l2[guard_vaddr.p2_index()];
+    if !l2_entry.flags().contains(PageTableFlags::PRESENT) {
+        return Err("L2 entry for guard page is not present");
+    }
+
+    if l2_entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+        let huge_base = l2_entry.addr().as_u64();
+        let pt_frame = frame_allocator
+            .allocate_frame()
+            .ok_or("out of physical frames while splitting 2 MiB huge page")?;
+        let l1 = unsafe { &mut *(pt_frame.start_address().as_u64() as *mut PageTable) };
+        l1.zero();
+
+        let rw_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+        for (i, entry) in l1.iter_mut().enumerate() {
+            let page_phys = PhysAddr::new(huge_base + (i as u64) * Size4KiB::SIZE);
+            entry.set_addr(page_phys, rw_flags);
+        }
+        l2_entry.set_addr(pt_frame.start_address(), rw_flags);
+    }
+
+    let l1 = unsafe { &mut *(l2_entry.addr().as_u64() as *mut PageTable) };
+    l1[guard_vaddr.p1_index()].set_unused();
+
+    // Reload CR3 rather than relying solely on `invlpg` after splitting a 2 MiB huge page.
+    unsafe {
+        let (frame, flags) = Cr3::read();
+        Cr3::write(frame, flags);
+    }
+
+    Ok(())
 }
 
 /// Summary of usable physical RAM regions reported by PVH `hvm_start_info`.

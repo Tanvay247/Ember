@@ -1,12 +1,16 @@
 use core::arch::global_asm;
 
+const GUARD_PAGE_SIZE: usize = 4096;
 const BOOT_STACK_SIZE: usize = 512 * 1024;
 
 #[repr(C, align(4096))]
 struct PageTableStorage([u64; 512]);
 
-#[repr(C, align(16))]
-struct BootStack([u8; BOOT_STACK_SIZE]);
+#[repr(C, align(4096))]
+struct BootStackRegion {
+    guard: [u8; GUARD_PAGE_SIZE],
+    stack: [u8; BOOT_STACK_SIZE],
+}
 
 #[no_mangle]
 static mut BOOT_PML4: PageTableStorage = PageTableStorage([0; 512]);
@@ -23,7 +27,23 @@ static mut BOOT_PD: [PageTableStorage; 4] = [
 ];
 
 #[no_mangle]
-static mut BOOT_STACK: BootStack = BootStack([0; BOOT_STACK_SIZE]);
+static mut BOOT_STACK: BootStackRegion = BootStackRegion {
+    guard: [0; GUARD_PAGE_SIZE],
+    stack: [0; BOOT_STACK_SIZE],
+};
+
+/// Returns `(guard_start, guard_end)` for the 4 KiB guard page directly below the boot stack.
+pub fn boot_stack_guard_range() -> (u64, u64) {
+    let start = unsafe { core::ptr::addr_of!(BOOT_STACK.guard) as u64 };
+    (start, start + GUARD_PAGE_SIZE as u64)
+}
+
+/// Returns `(stack_bottom, stack_top)` for the 512 KiB usable boot stack.
+#[allow(dead_code)]
+pub fn boot_stack_range() -> (u64, u64) {
+    let bottom = unsafe { core::ptr::addr_of!(BOOT_STACK.stack) as u64 };
+    (bottom, bottom + BOOT_STACK_SIZE as u64)
+}
 
 global_asm!(
     r#"
@@ -131,8 +151,8 @@ global_asm!(
         mov gs, ax
         mov ss, ax
 
-        // Set 16-byte-aligned top of 64 KiB boot stack; `call` pushes 8-byte return addr (RSP % 16 == 8).
-        mov rsp, offset BOOT_STACK + {stack_size}
+        // Set 16-byte-aligned top of 512 KiB usable boot stack above the 4 KiB guard page.
+        mov rsp, offset BOOT_STACK + {guard_size} + {stack_size}
 
         // First argument (RDI): zero-extended physical address of hvm_start_info.
         mov edi, ebp
@@ -143,5 +163,6 @@ global_asm!(
         hlt
         jmp 3b
     "#,
+    guard_size = const GUARD_PAGE_SIZE,
     stack_size = const BOOT_STACK_SIZE,
 );

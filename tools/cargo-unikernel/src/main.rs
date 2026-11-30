@@ -43,6 +43,9 @@ enum Subcommand {
         out: PathBuf,
         assets: PathBuf,
     },
+    TestGuardPage {
+        assets: PathBuf,
+    },
 }
 
 fn qemu_binary() -> PathBuf {
@@ -136,7 +139,7 @@ fn verify_pvh_elf(elf_path: &Path) -> u64 {
     bytes.len() as u64
 }
 
-fn build_kernel(root: &Path, release: bool, selftest: bool) -> (PathBuf, u64) {
+fn build_kernel(root: &Path, release: bool, features: &[&str]) -> (PathBuf, u64) {
     let kernel_dir = root.join("kernel");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut build_cmd = Command::new(cargo);
@@ -148,8 +151,8 @@ fn build_kernel(root: &Path, release: bool, selftest: bool) -> (PathBuf, u64) {
     if release {
         build_cmd.arg("--release");
     }
-    if selftest {
-        build_cmd.args(["--features", "selftest"]);
+    if !features.is_empty() {
+        build_cmd.arg("--features").arg(features.join(","));
     }
 
     let status = build_cmd
@@ -160,7 +163,11 @@ fn build_kernel(root: &Path, release: bool, selftest: bool) -> (PathBuf, u64) {
     }
 
     let profile = if release { "release" } else { "debug" };
-    let mode = if selftest { "selftest" } else { "production" };
+    let mode = if features.is_empty() {
+        "production".to_string()
+    } else {
+        features.join("+")
+    };
     let kernel_elf = kernel_dir
         .join("target")
         .join("x86_64-unknown-none")
@@ -644,7 +651,8 @@ fn run_benchmark(
 }
 
 fn package_bundle(root: &Path, out_dir: &Path, assets_dir: &Path, selftest: bool) {
-    let (kernel_elf, elf_bytes) = build_kernel(root, true, selftest);
+    let features: &[&str] = if selftest { &["selftest"] } else { &[] };
+    let (kernel_elf, elf_bytes) = build_kernel(root, true, features);
     fs::create_dir_all(out_dir)
         .unwrap_or_else(|e| panic!("failed to create {}: {e}", out_dir.display()));
 
@@ -744,6 +752,103 @@ LABEL org.opencontainers.image.description="Ember Rust-native PVH x86_64 microVM
     );
 }
 
+fn run_guard_page_test(kernel_elf: &Path, initfs_img: &Path) {
+    let mut child = spawn_qemu_args(kernel_elf, initfs_img, DEFAULT_PORT)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("failed to launch qemu-system-x86_64");
+
+    let stdout = child.stdout.take().expect("failed to capture QEMU stdout");
+    let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+    let reader_handle = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    let _ = tx.send(None);
+                    break;
+                }
+                Ok(_) => {
+                    let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+                    if tx.send(Some(trimmed)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut lines = Vec::new();
+    let mut caught_overflow = false;
+    let mut hit_double_fault = false;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let timeout = if caught_overflow {
+            Duration::from_millis(50)
+        } else {
+            deadline.saturating_duration_since(now)
+        };
+        match rx.recv_timeout(timeout) {
+            Ok(Some(line)) => {
+                if line.contains("[FAULT] STACK OVERFLOW: hit unmapped boot stack guard page") {
+                    caught_overflow = true;
+                }
+                if line.contains("EXCEPTION: DOUBLE FAULT")
+                    || line.contains("EXCEPTION: GENERAL PROTECTION FAULT")
+                    || line.contains("[KERNEL PANIC]")
+                {
+                    hit_double_fault = true;
+                }
+                lines.push(line);
+                if hit_double_fault {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if caught_overflow {
+                    break;
+                }
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader_handle.join();
+
+    println!("=== QEMU Guard-Page Test Log ===");
+    for line in &lines {
+        println!("{line}");
+    }
+
+    let has_unmap = lines
+        .iter()
+        .any(|l| l.contains("[MEM] Boot stack guard page unmapped at 0x"));
+    let has_trigger = lines
+        .iter()
+        .any(|l| l.contains("[TEST] Triggering intentional boot stack overflow into guard page..."));
+
+    if !has_unmap || !has_trigger || !caught_overflow || hit_double_fault {
+        eprintln!(
+            "FAIL: guard page verification failed (unmap={has_unmap}, trigger={has_trigger}, overflow={caught_overflow}, double_fault_or_panic={hit_double_fault})"
+        );
+        std::process::exit(1);
+    }
+
+    println!("\nPASS: Stack overflow caught cleanly on dedicated #PF IST stack!");
+}
+
 fn next_arg_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
     *i += 1;
     args.get(*i)
@@ -760,17 +865,20 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
         println!(
             "cargo-unikernel — Ember microVM build, benchmark, and packaging CLI\n\n\
              Subcommands:\n\
-               build   [--release] [--selftest]                               Compile PVH ELF and verify PT_NOTE\n\
-               run     [--release] [--selftest] [--port 8080] [--assets dir]  Pack initfs and boot QEMU -M microvm\n\
-               bench   [--selftest] [--port 8080] [--requests 200] [--concurrency 4]  Run concurrent benchmark & checks\n\
-               package [--release] [--selftest] [--out dist] [--assets dir]   Build release Firecracker & OCI bundle"
+               build           [--release] [--selftest]                               Compile PVH ELF and verify PT_NOTE\n\
+               run             [--release] [--selftest] [--port 8080] [--assets dir]  Pack initfs and boot QEMU -M microvm\n\
+               bench           [--selftest] [--port 8080] [--requests 200] [--concurrency 4]  Run concurrent benchmark & checks\n\
+               package         [--release] [--selftest] [--out dist] [--assets dir]   Build release Firecracker & OCI bundle\n\
+               test-guard-page [--assets dir]                                         Verify stack guard page #PF IST trap"
         );
         std::process::exit(0);
     }
 
     // Legacy flag fallback + default `run` when invoked with no subcommand.
     let (cmd_name, rest): (&str, &[String]) = match raw_args.first().map(String::as_str) {
-        Some(cmd @ ("build" | "run" | "bench" | "package")) => (cmd, &raw_args[1..]),
+        Some(cmd @ ("build" | "run" | "bench" | "package" | "test-guard-page")) => {
+            (cmd, &raw_args[1..])
+        }
         Some("--elf-only") => ("build", &raw_args[1..]),
         Some("--bench") => ("bench", &raw_args[1..]),
         Some(_) => ("run", &raw_args[..]),
@@ -836,6 +944,7 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
             out,
             assets,
         },
+        "test-guard-page" => Subcommand::TestGuardPage { assets },
         _ => unreachable!(),
     }
 }
@@ -847,7 +956,8 @@ fn main() {
 
     match cmd {
         Subcommand::Build { release, selftest } => {
-            let _ = build_kernel(&root, release, selftest);
+            let features: &[&str] = if selftest { &["selftest"] } else { &[] };
+            let _ = build_kernel(&root, release, features);
         }
         Subcommand::Run {
             release,
@@ -855,7 +965,8 @@ fn main() {
             port,
             assets,
         } => {
-            let (kernel_elf, _) = build_kernel(&root, release, selftest);
+            let features: &[&str] = if selftest { &["selftest"] } else { &[] };
+            let (kernel_elf, _) = build_kernel(&root, release, features);
             let assets_dir = resolve_path(&root, &assets);
             let initfs_img = root.join("target").join("initfs.img");
             pack_initfs(&assets_dir, &initfs_img);
@@ -868,7 +979,8 @@ fn main() {
             concurrency,
             assets,
         } => {
-            let (kernel_elf, _) = build_kernel(&root, true, selftest);
+            let features: &[&str] = if selftest { &["selftest"] } else { &[] };
+            let (kernel_elf, _) = build_kernel(&root, true, features);
             let assets_dir = resolve_path(&root, &assets);
             let initfs_img = root.join("target").join("initfs.img");
             pack_initfs(&assets_dir, &initfs_img);
@@ -882,6 +994,13 @@ fn main() {
             let out_dir = resolve_path(&root, &out);
             let assets_dir = resolve_path(&root, &assets);
             package_bundle(&root, &out_dir, &assets_dir, selftest);
+        }
+        Subcommand::TestGuardPage { assets } => {
+            let (kernel_elf, _) = build_kernel(&root, true, &["guard-page-test"]);
+            let assets_dir = resolve_path(&root, &assets);
+            let initfs_img = root.join("target").join("initfs.img");
+            pack_initfs(&assets_dir, &initfs_img);
+            run_guard_page_test(&kernel_elf, &initfs_img);
         }
     }
 }
