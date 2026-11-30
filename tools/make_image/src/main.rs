@@ -1,4 +1,3 @@
-use bootloader::DiskImageBuilder;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -20,9 +19,8 @@ fn qemu_binary() -> PathBuf {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let image_only = args.iter().any(|arg| arg == "--image-only");
+    let elf_only = args.iter().any(|arg| arg == "--elf-only");
     let release = args.iter().any(|arg| arg == "--release");
-    let gui = args.iter().any(|arg| arg == "--gui");
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir
@@ -61,29 +59,31 @@ fn main() {
         kernel_elf.display()
     );
 
-    let out_path: PathBuf = repo_root.join("boot-bios.img");
-    DiskImageBuilder::new(kernel_elf)
-        .create_bios_image(&out_path)
-        .expect("failed to create BIOS image");
+    println!("Kernel ELF ready (PVH): {}", kernel_elf.display());
 
-    println!("Boot image created: {}", out_path.display());
-
-    if image_only {
+    if elf_only {
         return;
     }
 
-    let mut qemu_cmd = Command::new(qemu_binary());
-    qemu_cmd
-        .arg("-drive")
-        .arg(format!("format=raw,file={}", out_path.display()))
+    let qemu_status = Command::new(qemu_binary())
+        .arg("-M")
+        .arg("microvm,x-option-roms=off,pit=off,pic=off,rtc=off,acpi=off,isa-serial=on,auto-kernel-cmdline=on")
+        .arg("-m")
+        .arg("128M")
+        .arg("-kernel")
+        .arg(&kernel_elf)
+        .arg("-append")
+        .arg("console=ttyS0")
+        .arg("-netdev")
+        .arg("user,id=net0")
+        .arg("-device")
+        .arg("virtio-net-device,netdev=net0")
         .arg("-serial")
         .arg("stdio")
-        .arg("-no-reboot");
-    if !gui {
-        qemu_cmd.arg("-display").arg("none");
-    }
-
-    let qemu_status = qemu_cmd
+        .arg("-display")
+        .arg("none")
+        .arg("-no-reboot")
+        .arg("-nodefaults")
         .status()
         .expect("failed to launch qemu-system-x86_64");
 

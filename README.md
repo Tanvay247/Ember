@@ -2,36 +2,29 @@
 
 ## What is Ember?
 
-**Ember** is a small, early-stage operating system **kernel** (the core program that controls a computer's hardware) written from scratch in Rust for `x86_64` PCs.
+**Ember** is a **Rust-native, single-address-space microVM cloud runtime (unikernel)** built from scratch for `x86_64` virtual machines, targeting **Firecracker** (Linux/KVM) and **QEMU `microvm`** (locally on macOS).
 
-Unlike normal apps that run inside Windows, macOS, or Linux, Ember runs **bare-metal** — directly on the computer's hardware with no underlying operating system beneath it. Right now, Ember boots cleanly in **QEMU** (a program that pretends to be a real PC so we can safely test our OS), sets up core CPU safety tables, prints diagnostic messages, and tests physical memory allocation.
+Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and runtime directly into one minimal, single-address-space executable (`#![no_std]`, `#![no_main]`) with no user-space process switching overhead, no BIOS firmware, and no legacy PC hardware baggage. Hypervisors boot Ember directly via the **x86/HVM Direct Boot (PVH) ELF ABI** (a lightweight startup protocol where the hypervisor loads the kernel ELF straight into memory at `0x100000` and jumps directly to our entry point).
 
 ---
 
-## Why Rust?
+## Why Rust for a MicroVM Unikernel?
 
-* **Memory safety without guesswork:** Rust catches whole classes of memory bugs at compile time, before the kernel ever runs.
-* **No garbage collector:** There is no background runtime pausing the system to clean up memory, which keeps behavior predictable.
-* **Direct hardware control:** Rust lets us talk directly to CPU registers and hardware ports when needed (`unsafe` blocks stay small and isolated).
-* **`no_std` support:** **`no_std`** means building without Rust's standard library (which expects an existing OS for files, threads, and heap memory), so our code can run straight on bare metal.
+* **Memory safety in ring 0:** Everything runs in one privileged address space (**ring 0** — full CPU hardware privilege), so Rust's compile-time borrow checker is our primary safety boundary.
+* **No garbage collector:** Zero runtime stop-the-world pauses, keeping microVM latency predictable.
+* **Tiny footprint & direct hardware access:** Building with `#![no_std]` (no OS standard library) lets us write compact bare-metal drivers and page tables directly.
+* **Safe concurrency primitives:** `spin`, atomics, and interrupt-safe wrappers make low-level hardware synchronization explicit.
 
 ---
 
 ## What Works Right Now (Verified)
 
-Every item below is built and verified in the current codebase:
-
-* **Booting in QEMU via a Bootloader:** Uses a **bootloader** (a small startup program that loads our kernel into memory when the PC turns on — specifically `bootloader` `0.11`) to package a bootable disk image (`boot-bios.img`) and launch it in **QEMU** (a virtual PC emulator).
-* **CPU Setup with GDT and TSS:** Initializes the **GDT** (*Global Descriptor Table* — a table that tells the CPU which memory segments hold kernel code and data) and **TSS** (*Task State Segment* — a CPU structure holding a dedicated emergency stack so a severe crash doesn't overflow the main stack), and cleanly reloads CPU segment registers (`CS`, `SS`, `DS`, `ES`).
-* **Catching CPU Errors with the IDT:** Sets up the **IDT** (*Interrupt Descriptor Table* — a lookup table telling the CPU which function to run when an event or error happens) with handlers for:
-  * **Breakpoints (`int3`):** Intentional pause/test traps triggered by the CPU.
-  * **Double faults:** Critical backup errors caught on a separate emergency stack.
-  * **General protection faults & page faults:** Illegal CPU or memory access errors that print diagnostic details and halt safely.
-* **Printing Logs over Serial (UART):** Sends text logs over the **serial/UART** port (a simple, reliable hardware text port at `COM1` / `0x3F8` that QEMU prints straight to your terminal). Writes temporarily pause **interrupts** (signals that pause the CPU to handle urgent events) so two parts of the kernel never get stuck waiting on the same lock.
-* **Safe Crash Handling (`#[panic_handler]`):** If the kernel panics, it disables interrupts, avoids recursive panic loops, safely breaks any held serial lock, prints `[KERNEL PANIC]` with the error details, and puts the CPU to sleep (`hlt`).
-* **Physical Memory Map & Frame Allocation:** Reads the hardware memory map passed by the bootloader, prints how much usable RAM is available, and allocates 4 KiB physical memory **frames** (fixed 4,096-byte chunks of physical RAM) sequentially via `BootInfoFrameAllocator` (skipping low memory below 1 MiB).
-* **Virtual Memory Paging & Kernel Heap (`Box`, `Vec`, `String`):** Uses **paging** (a CPU system that translates fake "virtual" addresses into real "physical" RAM addresses) via `OffsetPageTable` (`bootloader_api` maps all physical RAM at a dynamic offset), maps a 100 KiB heap at `0x4444_4444_0000`, and enables Rust's `alloc` types (`Box`, `Vec`, `String`) using `linked_list_allocator`. Crash and interrupt handlers stay heap-free so they can never deadlock on the heap lock.
-* **Hardware Interrupts (8259 PIC, PIT Timer, PS/2 Keyboard & Live Serial Input):** Configures the **8259 PIC** (*Programmable Interrupt Controller* — the chip that forwards hardware signals from timers, keyboards, and ports to the CPU) to listen only to the system timer (**IRQ0**), PS/2 keyboard (**IRQ1**), and COM1 serial input (**IRQ4**), while safely handling spurious IRQ7 signals. Live timer ticks beat quietly while the CPU sleeps in `hlt`, PS/2 scancodes are decoded with `pc-keyboard`, and typing in the terminal echoes live over COM1 serial RX.
+* **PVH Direct Boot ELF (`XEN_ELFNOTE_PHYS32_ENTRY`):** Custom linker script (`kernel/linker.ld`) emits a `PT_NOTE` program header pointing to `_pvh_start` at physical address `0x100000` (1 MiB). The 32-to-64-bit bootstrap trampoline zeroes `.bss`, builds 2 MiB-page identity-mapped tables for the first 4 GiB (covering RAM and high MMIO addresses like `0xfeb00e00`), enables Long Mode, and calls `kernel_main(start_info_addr)`.
+* **PVH `hvm_start_info` Parsing:** Validates the hypervisor boot magic (`0x336ec578`) and version, reads the injected kernel command line (`console=ttyS0 virtio_mmio.device=...`), and parses the physical RAM map while protecting PVH metadata from allocation.
+* **CPU Tables & Exception Handling:** Loads a kernel **GDT** (*Global Descriptor Table* — defines kernel code/data segments), **TSS** (*Task State Segment* — holds a dedicated 20 KiB emergency stack), and **IDT** (*Interrupt Descriptor Table* — routes CPU traps/faults) with handlers for breakpoints (`int3`), double faults, general protection faults, and page faults.
+* **Serial Console & Deadlock-Free Panic Handler:** Interrupt-safe `print!` / `println!` over `COM1` (`0x3F8`) and a re-entrancy-guarded `#[panic_handler]` that disables interrupts, forces the serial lock open if needed, prints `[KERNEL PANIC]`, and halts cleanly (`hlt`).
+* **Physical Frame Allocator, Paging & 100 KiB Kernel Heap:** `PvhFrameAllocator` allocates 4 KiB physical frames safely above low memory (< 1 MiB), `__kernel_end`, and PVH metadata; `OffsetPageTable` maps a 100 KiB heap at `0x4444_4444_0000` backed by `linked_list_allocator`, verified with `Box`, `Vec`, and `String`.
+* **Direct `microvm` Runner (`tools/make_image`):** Builds the PVH ELF with zero external Rust crates and launches QEMU `-M microvm` with a `virtio-net-device` attached so QEMU injects `virtio_mmio.device=...` into the PVH command line.
 
 ---
 
@@ -39,22 +32,26 @@ Every item below is built and verified in the current codebase:
 
 ```text
 .
-├── Cargo.toml                  # Workspace config for host tools (keeps the bare-metal kernel separate)
-├── rust-toolchain.toml         # Pins the exact nightly Rust compiler, target, and tools needed to build
+├── Cargo.toml                  # Workspace config for the host microvm launcher (excludes kernel)
+├── rust-toolchain.toml         # Pins nightly-2026-05-22, x86_64-unknown-none, and llvm-tools-preview
 ├── kernel/
-│   ├── .cargo/config.toml      # Tells Cargo to compile the kernel for bare-metal x86_64 (`x86_64-unknown-none`)
-│   ├── Cargo.toml              # Kernel dependencies (`bootloader_api`, `x86_64`, `uart_16550`, `spin`, `lazy_static`, `linked_list_allocator`, `pic8259`, `pc-keyboard`)
+│   ├── .cargo/config.toml      # Sets x86_64-unknown-none, static relocation, small code model, and linker.ld
+│   ├── Cargo.toml              # Kernel dependencies (uart_16550, x86_64, lazy_static, spin, linked_list_allocator)
+│   ├── build.rs                # Re-links kernel whenever linker.ld changes
+│   ├── linker.ld               # Links PVH ELF at 0x100000 with explicit PT_LOAD and PT_NOTE headers
 │   └── src/
-│       ├── main.rs             # Kernel entry point, bootloader config, boot checkpoints, heap tests, IRQ startup, panic handler
-│       ├── allocator.rs        # Maps the 100 KiB kernel heap and sets up the global `#[global_allocator]`
-│       ├── gdt.rs              # Sets up the GDT, TSS, and emergency double-fault stack
-│       ├── interrupts.rs       # Sets up the IDT, 8259 PIC, CPU exception handlers, PIT timer, PS/2 keyboard, and COM1 RX IRQs
-│       ├── memory.rs           # Initializes `OffsetPageTable`, summarizes RAM, and implements `BootInfoFrameAllocator`
-│       └── serial.rs           # Provides `print!` / `println!` and COM1 serial RX interrupt handling
+│       ├── boot.rs             # XEN_ELFNOTE_PHYS32_ENTRY note and 32->64-bit PVH trampoline (_pvh_start)
+│       ├── pvh.rs              # PVH hvm_start_info, cmdline, and memory map parser
+│       ├── main.rs             # kernel_main(start_info_addr), boot checks, heap tests, panic handler, hlt loop
+│       ├── gdt.rs              # GDT, TSS, 16-byte aligned IST double-fault stack, and segment reloads
+│       ├── interrupts.rs       # IDT handlers for breakpoint, double fault, GPF, and page fault
+│       ├── memory.rs           # OffsetPageTable setup, PVH memory summary, and PvhFrameAllocator
+│       ├── allocator.rs        # Maps 100 KiB kernel heap and initializes #[global_allocator]
+│       └── serial.rs           # Interrupt-safe COM1 (0x3F8) print! / println! macros
 └── tools/
     └── make_image/
-        ├── Cargo.toml          # Dependencies for the host disk-image builder (`bootloader` 0.11)
-        └── src/main.rs         # Builds the kernel, creates `boot-bios.img`, and launches QEMU
+        ├── Cargo.toml          # Zero-dependency host runner crate
+        └── src/main.rs         # Builds kernel ELF and boots it in QEMU -M microvm
 ```
 
 ---
@@ -63,88 +60,71 @@ Every item below is built and verified in the current codebase:
 
 ### Prerequisites
 
-* **Rust (`rustup`):** Install Rust via [rustup.rs](https://rustup.rs/). The included `rust-toolchain.toml` file automatically installs and selects the exact pinned nightly compiler (`nightly-2026-05-22`), the bare-metal `x86_64-unknown-none` target, and `llvm-tools-preview`.
-* **QEMU:** Install `qemu-system-x86_64` (for example, `brew install qemu` on macOS or your Linux distro's QEMU package).
+* **Rust (`rustup`):** `rust-toolchain.toml` automatically selects `nightly-2026-05-22` with `x86_64-unknown-none` and `llvm-tools-preview`.
+* **QEMU:** Install `qemu-system-x86_64` (e.g., `brew install qemu` on macOS).
 
 ### Commands
 
-Run these from the root of the repository:
+Run from the repository root:
 
-* **Build the kernel, create `boot-bios.img`, and boot it in QEMU:**
+* **Build the PVH kernel ELF and boot it in QEMU `-M microvm`:**
   ```sh
   cargo run
   ```
-* **Build and boot in QEMU with a graphical window (great for testing PS/2 keyboard input):**
+* **Build only the Firecracker/QEMU-ready ELF without launching QEMU:**
   ```sh
-  cargo run -- --gui
+  cargo run -- --elf-only
   ```
-* **Only build the kernel and `boot-bios.img` (without starting QEMU):**
-  ```sh
-  cargo run -- --image-only
-  ```
-* **Build in release (optimized) mode and boot in QEMU:**
+* **Build and boot in release mode:**
   ```sh
   cargo run -- --release
   ```
-* **Quickly type-check just the kernel code for errors:**
+* **Type-check the kernel crate standalone:**
   ```sh
   cd kernel && cargo check
   ```
 
-> **Exiting QEMU:** Once Ember finishes its startup checks, it puts the virtual CPU to sleep to save host CPU. Press **`Ctrl+C`** in your terminal to stop QEMU and return to the prompt.
+> **Exiting QEMU:** Ember puts the vCPU to sleep (`hlt`) after running its startup checks. Press **`Ctrl+C`** in your terminal to stop QEMU.
 
 ---
 
-## What You Will See When It Boots
-
-After the bootloader finishes loading Ember, you will see serial output like this in your terminal:
+## Verified QEMU `microvm` Boot Output
 
 ```text
-[BOOT] Ember starting early init...
+Hello from ring0 (Ember microVM unikernel)
 [BOOT] GDT initialized
 [BOOT] IDT initialized
-[BOOT OK]
-Ember kernel initialized
 EXCEPTION: BREAKPOINT
 InterruptStackFrame {
     instruction_pointer: VirtAddr(
-        0x1000000a3c1,
+        0x10da41,
     ),
     code_segment: 8,
-    cpu_flags: 0x6,
+    cpu_flags: 0x2,
     stack_pointer: VirtAddr(
-        0x18000014d18,
+        0x138c68,
     ),
     stack_segment: 16,
 }
 [BOOT] Returned cleanly from int3 breakpoint
-[MEM] Usable regions: 3, total usable RAM: 119 MiB (122371 KiB)
-[MEM] Physical memory offset: 0x28000000000
+[PVH] magic=0x336ec578 version=1 memmap_entries=6
+[PVH] cmdline = "console=ttyS0 virtio_mmio.device=512@0xfeb00e00:12"
+[MEM] Usable regions: 2, total usable RAM: 127 MiB (130687 KiB)
+[MEM] Frame allocator start: 0x13f000
 [HEAP] Initialized 100 KiB at 0x444444440000
 [HEAP] Box<u64> = 42 at 0x444444440000
 [HEAP] Vec<usize> len=500 sum=124750
-[HEAP] String = "Ember heap ready (102400 bytes)"
+[HEAP] String = "Ember microVM heap ready (102400 bytes)"
 [HEAP] Heap allocation tests passed
-[IRQ] Hardware interrupts enabled (PIT timer, PS/2 keyboard, COM1 serial RX)
-[INPUT] Type in terminal to test live serial RX interrupts:
-hello
-[TIMER] tick #18
-[TIMER] tick #36
-[TIMER] tick #54
 ```
-
-**What this output proves:**
-* **Early CPU setup worked:** The kernel initialized serial logging, loaded its GDT and IDT, and printed `[BOOT OK]` without crashing or reboot-looping.
-* **Interrupt handling works end-to-end:** Triggering a test `int3` breakpoint jumped into our IDT handler, printed the CPU register state, and returned cleanly back to `kernel_main`.
-* **Paging and heap allocation work:** Ember read the bootloader's physical memory map and dynamic physical memory offset (`0x28000000000`), mapped a 100 KiB heap at `0x444444440000`, and successfully allocated a `Box<u64>`, a 500-element `Vec<usize>`, and a formatted `String`.
-* **Live hardware interrupts work:** While the CPU rests in `hlt`, the hardware timer wakes it up cleanly every second (`[TIMER] tick #...`), and typing `hello` in the terminal triggers COM1 IRQ4 to echo characters back live without deadlocking.
 
 ---
 
-## Roadmap (What We Plan to Build Next)
+## Cloud Unikernel Roadmap
 
-Everything below is **Planned / Not Yet Built**:
-
-- [ ] **Multitasking / async executor** *(Planned — switch between or cooperatively run multiple tasks)*
-- [ ] **Basic shell or text UI** *(Planned — an interactive prompt over serial or screen output)*
-- [ ] **Filesystem & Virtio storage/networking** *(Planned — read/write files and talk to virtual disk/network devices)*
+- [x] **Phase 1 — Ring-0 Core:** GDT/TSS/IST, IDT exception handlers, COM1 serial, frame allocator, `OffsetPageTable`, 100 KiB heap
+- [x] **Phase 2A — PVH Direct Boot:** Linker script with `PT_NOTE` (`XEN_ELFNOTE_PHYS32_ENTRY`), 32→64-bit trampoline, `hvm_start_info` parser, QEMU `-M microvm` runner
+- [ ] **Phase 2B — APIC & VirtIO-MMIO Discovery:** Local APIC timer/EOI (PIC-free microVM), parse `virtio_mmio.device=...` from PVH `cmdline`, probe VirtIO device magic/features
+- [ ] **Phase 3 — VirtIO-Net & Zero-Copy Networking:** Virtqueue ring buffers, TX/RX packet queues, ARP/IP/UDP/TCP via `smoltcp`
+- [ ] **Phase 4 — Cooperative Async Runtime:** Interrupt-driven `Waker` executor sleeping in `hlt` between microVM I/O events
+- [ ] **Phase 5 — Firecracker Production Deployment:** Linux/KVM Firecracker boot verification, sub-10 ms cold boot profiling, and snapshot/restore

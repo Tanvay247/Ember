@@ -5,8 +5,6 @@
 extern crate alloc;
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
-use bootloader_api::config::Mapping;
-use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
 use core::fmt::Write;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -14,21 +12,15 @@ use x86_64::instructions::interrupts as x86_interrupts;
 use x86_64::VirtAddr;
 
 mod allocator;
+mod boot;
 mod gdt;
 mod interrupts;
 mod memory;
+mod pvh;
 #[macro_use]
 mod serial;
 
 static PANICKED: AtomicBool = AtomicBool::new(false);
-
-pub static BOOTLOADER_CONFIG: BootloaderConfig = {
-    let mut config = BootloaderConfig::new_default();
-    config.mappings.physical_memory = Some(Mapping::Dynamic);
-    config
-};
-
-entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 
 /// Halts the CPU between interrupts in an idle loop.
 pub fn halt_loop() -> ! {
@@ -43,8 +35,9 @@ pub fn halt_forever() -> ! {
     halt_loop();
 }
 
-fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
-    println!("[BOOT] Ember starting early init...");
+#[no_mangle]
+pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
+    println!("Hello from ring0 (Ember microVM unikernel)");
 
     gdt::init();
     println!("[BOOT] GDT initialized");
@@ -52,28 +45,29 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     interrupts::init_idt();
     println!("[BOOT] IDT initialized");
 
-    println!("[BOOT OK]");
-    println!("Ember kernel initialized");
-
     x86_interrupts::int3();
     println!("[BOOT] Returned cleanly from int3 breakpoint");
 
-    memory::print_memory_summary(&boot_info.memory_regions);
-
-    let phys_mem_offset = VirtAddr::new(
-        boot_info
-            .physical_memory_offset
-            .into_option()
-            .expect("bootloader did not map physical memory"),
-    );
+    let pvh_info = unsafe { pvh::PvhBootInfo::parse(start_info_addr) }
+        .expect("failed to parse PVH hvm_start_info");
     println!(
-        "[MEM] Physical memory offset: {:#x}",
-        phys_mem_offset.as_u64()
+        "[PVH] magic={:#x} version={} memmap_entries={}",
+        pvh_info.magic,
+        pvh_info.version,
+        pvh_info.memmap.len()
     );
+    println!("[PVH] cmdline = \"{}\"", pvh_info.cmdline);
 
-    let mut mapper = unsafe { memory::init(phys_mem_offset) };
+    memory::print_memory_summary(pvh_info.memmap);
+
+    // Physical memory [0, 4 GiB) is identity-mapped at virtual offset 0 by `_pvh_start`.
+    let mut mapper = unsafe { memory::init(VirtAddr::new(0)) };
     let mut frame_allocator =
-        unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_regions) };
+        unsafe { memory::PvhFrameAllocator::init(pvh_info.memmap, pvh_info.metadata_end) };
+    println!(
+        "[MEM] Frame allocator start: {:#x}",
+        frame_allocator.min_allocatable_addr()
+    );
 
     allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap initialization failed");
     println!(
@@ -93,15 +87,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     assert_eq!(sum, 499 * 500 / 2);
     println!("[HEAP] Vec<usize> len={} sum={}", numbers.len(), sum);
 
-    let greeting: String = format!("Ember heap ready ({} bytes)", allocator::HEAP_SIZE);
+    let greeting: String = format!("Ember microVM heap ready ({} bytes)", allocator::HEAP_SIZE);
     println!("[HEAP] String = \"{}\"", greeting);
 
     println!("[HEAP] Heap allocation tests passed");
-
-    interrupts::init_pics();
-    x86_interrupts::enable();
-    println!("[IRQ] Hardware interrupts enabled (PIT timer, PS/2 keyboard, COM1 serial RX)");
-    println!("[INPUT] Type in terminal to test live serial RX interrupts:");
 
     halt_loop();
 }

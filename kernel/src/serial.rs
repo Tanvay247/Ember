@@ -11,34 +11,14 @@ lazy_static! {
         let mut serial_port = unsafe { SerialPort::new(COM1_PORT) };
         serial_port.init();
 
-        // uart_16550's init() sets IER (0x3F9) = 0x01 and FCR (0x3FA) = 0xC7 (14-byte trigger).
-        // Set a 1-byte RX FIFO trigger (0x07) and explicitly confirm Received Data Available IRQ (0x01).
+        // Keep COM1 interrupts disabled until VirtIO/IRQ support is configured.
         unsafe {
             let mut ier: Port<u8> = Port::new(COM1_PORT + 1);
-            let mut fcr: Port<u8> = Port::new(COM1_PORT + 2);
-            fcr.write(0x07);
-            ier.write(0x01);
+            ier.write(0x00);
         }
 
         Mutex::new(serial_port)
     };
-}
-
-/// Drains pending COM1 RX bytes and echoes printable ASCII characters over serial.
-pub fn handle_rx_interrupt() {
-    use x86_64::instructions::interrupts;
-
-    interrupts::without_interrupts(|| {
-        let mut serial = SERIAL1.lock();
-        while let Ok(byte) = serial.try_receive() {
-            match byte {
-                b'\r' | b'\n' => serial.send(b'\n'),
-                0x08 | 0x7F => serial.send(8),
-                b if b.is_ascii_graphic() || b == b' ' => serial.send(b),
-                _ => {}
-            }
-        }
-    });
 }
 
 #[doc(hidden)]
