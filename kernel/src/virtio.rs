@@ -2,7 +2,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
 use virtio_drivers::device::blk::{SECTOR_SIZE, VirtIOBlk};
-use virtio_drivers::device::net::VirtIONetRaw;
+use virtio_drivers::device::net::VirtIONet;
 use virtio_drivers::transport::mmio::{MmioTransport, VirtIOHeader};
 use virtio_drivers::transport::{DeviceType, Transport};
 use virtio_drivers::{BufferDirection, Hal, PAGE_SIZE, PhysAddr};
@@ -12,6 +12,17 @@ use crate::memory;
 
 const IDENTITY_MAP_LIMIT: u64 = 0x1_0000_0000;
 const BLK_TEST_SIGNATURE: &[u8] = b"EMBER-VIRTIO-BLK-OK";
+const NET_QUEUE_SIZE: usize = 16;
+const NET_RX_BUF_LEN: usize = 2048;
+
+pub type EmberVirtioNet = VirtIONet<EmberHal, MmioTransport<'static>, NET_QUEUE_SIZE>;
+pub type EmberVirtioBlk = VirtIOBlk<EmberHal, MmioTransport<'static>>;
+
+/// Initialized VirtIO devices discovered from the PVH command line.
+pub struct VirtioDevices {
+    pub net: Option<EmberVirtioNet>,
+    pub blk: Option<EmberVirtioBlk>,
+}
 
 /// Parsed VirtIO-MMIO device descriptor from the kernel command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,19 +160,19 @@ pub fn parse_cmdline_devices(cmdline: &str) -> Vec<VirtioMmioDeviceInfo> {
 }
 
 /// Probes all VirtIO-MMIO devices from `cmdline`, initializing `virtio-net` and `virtio-blk`.
-pub fn probe_and_init_devices(cmdline: &str) {
+pub fn probe_and_init_devices(cmdline: &str) -> VirtioDevices {
     let devices = parse_cmdline_devices(cmdline);
     assert!(
         !devices.is_empty(),
         "no virtio_mmio.device=... entries found in cmdline"
     );
 
-    let mut found_net = false;
-    let mut found_blk = false;
+    let mut net_dev = None;
+    let mut blk_dev = None;
 
     for dev in devices {
         let header = unsafe { EmberHal::mmio_phys_to_virt(dev.base, dev.size) }.cast::<VirtIOHeader>();
-        let transport = unsafe { MmioTransport::new(header, dev.size) }
+        let transport: MmioTransport<'static> = unsafe { MmioTransport::new(header, dev.size) }
             .unwrap_or_else(|err| panic!("failed to open MMIO at {:#x}: {:?}", dev.base, err));
 
         let version = transport.version();
@@ -173,17 +184,17 @@ pub fn probe_and_init_devices(cmdline: &str) {
 
         match dev_type {
             DeviceType::Network => {
-                let net = VirtIONetRaw::<EmberHal, MmioTransport, 16>::new(transport)
+                let net = EmberVirtioNet::new(transport, NET_RX_BUF_LEN)
                     .expect("failed to initialize virtio-net");
                 let mac = net.mac_address();
                 println!(
                     "[VIRTIO-NET] MAC = {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                     mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
                 );
-                found_net = true;
+                net_dev = Some(net);
             }
             DeviceType::Block => {
-                let mut blk = VirtIOBlk::<EmberHal, MmioTransport>::new(transport)
+                let mut blk = EmberVirtioBlk::new(transport)
                     .expect("failed to initialize virtio-blk");
                 let sectors = blk.capacity();
                 let kib = sectors.saturating_mul(SECTOR_SIZE as u64) / 1024;
@@ -202,7 +213,7 @@ pub fn probe_and_init_devices(cmdline: &str) {
                 );
                 let sig_str = core::str::from_utf8(&sector0[..sig_len]).unwrap();
                 println!("[VIRTIO-BLK] sector 0 signature = \"{}\" (OK)", sig_str);
-                found_blk = true;
+                blk_dev = Some(blk);
             }
             other => {
                 println!("[VIRTIO] skipping unhandled device type {:?}", other);
@@ -210,6 +221,11 @@ pub fn probe_and_init_devices(cmdline: &str) {
         }
     }
 
-    assert!(found_net, "virtio-net device not found");
-    assert!(found_blk, "virtio-blk device not found");
+    assert!(net_dev.is_some(), "virtio-net device not found");
+    assert!(blk_dev.is_some(), "virtio-blk device not found");
+
+    VirtioDevices {
+        net: net_dev,
+        blk: blk_dev,
+    }
 }

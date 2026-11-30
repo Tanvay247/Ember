@@ -16,6 +16,7 @@ mod boot;
 mod gdt;
 mod interrupts;
 mod memory;
+mod net;
 mod pvh;
 #[macro_use]
 mod serial;
@@ -94,7 +95,10 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
 
     println!("[HEAP] Heap allocation tests passed");
 
-    virtio::probe_and_init_devices(pvh_info.cmdline);
+    let devices = virtio::probe_and_init_devices(pvh_info.cmdline);
+    let _virtio_blk = devices.blk.expect("virtio-blk device missing");
+    let virtio_net = devices.net.expect("virtio-net device missing");
+    net::run_ping_test(virtio_net);
 
     halt_loop();
 }

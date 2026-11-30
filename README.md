@@ -25,6 +25,7 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 * **Serial Console & Deadlock-Free Panic Handler:** Interrupt-safe `print!` / `println!` over `COM1` (`0x3F8`) and a re-entrancy-guarded `#[panic_handler]` that disables interrupts, forces the serial lock open if needed, prints `[KERNEL PANIC]`, and halts cleanly (`hlt`).
 * **Physical Frame Allocator, Paging & 1 MiB Kernel Heap:** `PvhFrameAllocator` allocates contiguous 4 KiB physical frames safely above low memory (< 1 MiB), `__kernel_end`, and PVH metadata; `OffsetPageTable` maps a 1 MiB heap at `0x4444_4444_0000` backed by `linked_list_allocator`, verified with `Box`, `Vec`, and `String`.
 * **VirtIO-MMIO Discovery (`virtio-net` & `virtio-blk`):** Parses `virtio_mmio.device=...` entries from the PVH command line (supporting both QEMU byte sizes and Firecracker `K`/`M` sizes), probes each MMIO device via `virtio-drivers`, implements a DMA `Hal` (zero-copy for identity-mapped RAM and safe bounce buffers for heap buffers), logs the `virtio-net` MAC address, and verifies `virtio-blk` sector `0` reads (`EMBER-VIRTIO-BLK-OK`).
+* **`smoltcp` IPv4/ARP/ICMP Networking & Live Ping:** Wraps `VirtIONet` in a `smoltcp::phy::Device` adapter (recycling every RX buffer back to the ring), configures IPv4 `10.0.2.15/24` with default gateway `10.0.2.2`, resolves ARP automatically, and verifies 3 live ICMP Echo Request/Reply round-trips (`seq = 1..3`) with `auto-icmp-echo-reply` active.
 * **Direct `microvm` Runner (`tools/make_image`):** Builds the PVH ELF with zero external Rust crates, writes a 64 KiB test disk image in `target/virtio-blk-test.img`, and launches QEMU `-M microvm` with both `virtio-net-device` and `virtio-blk-device` attached so QEMU injects both `virtio_mmio.device=...` entries into the PVH command line.
 
 ---
@@ -37,18 +38,19 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 ├── rust-toolchain.toml         # Pins nightly-2026-05-22, x86_64-unknown-none, and llvm-tools-preview
 ├── kernel/
 │   ├── .cargo/config.toml      # Sets x86_64-unknown-none, static relocation, small code model, and linker.ld
-│   ├── Cargo.toml              # Kernel dependencies (uart_16550, x86_64, lazy_static, spin, linked_list_allocator, virtio-drivers)
+│   ├── Cargo.toml              # Kernel dependencies (uart_16550, x86_64, lazy_static, spin, linked_list_allocator, virtio-drivers, smoltcp)
 │   ├── build.rs                # Re-links kernel whenever linker.ld changes
 │   ├── linker.ld               # Links PVH ELF at 0x100000 with explicit PT_LOAD and PT_NOTE headers
 │   └── src/
 │       ├── boot.rs             # XEN_ELFNOTE_PHYS32_ENTRY note and 32->64-bit PVH trampoline (_pvh_start)
 │       ├── pvh.rs              # PVH hvm_start_info, cmdline, and memory map parser
-│       ├── main.rs             # kernel_main(start_info_addr), boot checks, heap + VirtIO tests, panic handler, hlt loop
+│       ├── main.rs             # kernel_main(start_info_addr), boot checks, heap/VirtIO/ping tests, panic handler
 │       ├── gdt.rs              # GDT, TSS, 16-byte aligned IST double-fault stack, and segment reloads
 │       ├── interrupts.rs       # IDT handlers for breakpoint, double fault, GPF, and page fault
 │       ├── memory.rs           # OffsetPageTable setup, PVH memory summary, PvhFrameAllocator & DMA allocator
 │       ├── allocator.rs        # Maps 1 MiB kernel heap and initializes #[global_allocator]
 │       ├── virtio.rs           # VirtIO-MMIO cmdline parser, EmberHal DMA bridge, virtio-net & virtio-blk init
+│       ├── net.rs              # smoltcp Device adapter, _rdtsc() clock, IPv4 interface, and live ICMP ping test
 │       └── serial.rs           # Interrupt-safe COM1 (0x3F8) print! / println! macros
 └── tools/
     └── make_image/
@@ -123,6 +125,11 @@ InterruptStackFrame {
 [VIRTIO] mmio@0xfeb00c00 size=512 irq=11 version=Legacy type=Block
 [VIRTIO-BLK] capacity = 128 sectors (64 KiB)
 [VIRTIO-BLK] sector 0 signature = "EMBER-VIRTIO-BLK-OK" (OK)
+[NET] Interface up: ip=10.0.2.15/24 gw=10.0.2.2 mac=52:54:00:12:34:56
+[NET] ICMP echo reply from 10.0.2.2: seq=1 bytes=10 (OK)
+[NET] ICMP echo reply from 10.0.2.2: seq=2 bytes=10 (OK)
+[NET] ICMP echo reply from 10.0.2.2: seq=3 bytes=10 (OK)
+[NET] Phase 2 network ping test passed (3/3 replies)
 ```
 
 ---
@@ -132,7 +139,7 @@ InterruptStackFrame {
 - [x] **Phase 1 — Ring-0 Core:** GDT/TSS/IST, IDT exception handlers, COM1 serial, frame allocator, `OffsetPageTable`, kernel heap
 - [x] **Phase 2A — PVH Direct Boot:** Linker script with `PT_NOTE` (`XEN_ELFNOTE_PHYS32_ENTRY`), 32→64-bit trampoline, `hvm_start_info` parser, QEMU `-M microvm` runner
 - [x] **Phase 2B — VirtIO-MMIO Discovery & Drivers:** Parse `virtio_mmio.device=...` from PVH `cmdline`, implement `EmberHal` DMA bridge, initialize `virtio-net` & `virtio-blk`
-- [ ] **Phase 2C — `smoltcp` Networking & Live Packets:** Wire `virtio-net` into `smoltcp` (DHCP/static IP, ICMP ping, TCP echo)
-- [ ] **Phase 3 — Local APIC & Interrupt-Driven I/O:** Local APIC timer/EOI (PIC-free microVM) and VirtIO IRQ notifications
+- [x] **Phase 2C — `smoltcp` Networking & Live Ping:** `VirtioNetDevice` adapter with RX recycling, IPv4 `10.0.2.15/24`, ARP, and 3/3 live ICMP echo replies from `10.0.2.2`
+- [ ] **Phase 3 — Local APIC & Interrupt-Driven I/O:** Local APIC timer/EOI (PIC-free microVM), VirtIO IRQ notifications, and TCP/HTTP server
 - [ ] **Phase 4 — Cooperative Async Runtime & Zero-Copy Pools:** Interrupt-driven `Waker` executor sleeping in `hlt` with zero-copy DMA buffer pools
 - [ ] **Phase 5 — Firecracker Production Deployment:** Linux/KVM Firecracker boot verification, sub-10 ms cold boot profiling, and snapshot/restore
