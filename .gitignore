@@ -1,5 +1,6 @@
 /target/
 /kernel/target/
+/guests/*/target/
 /dist/
 /boot-bios.img
 *.img

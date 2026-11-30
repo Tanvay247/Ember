@@ -11,7 +11,9 @@ use crate::{allocator, initfs, net, println, time, virtio, wasm};
 
 pub const NUM_WORKERS: usize = 4;
 const HTTP_PORT: u16 = 80;
-const SOCKET_BUF_BYTES: usize = 4096;
+const SOCKET_BUF_BYTES: usize = 8192;
+const REQ_BUF_BYTES: usize = 8192;
+const MAX_HTTP_BODY_BYTES: usize = 4096;
 
 static REQUESTS_SERVED: AtomicU64 = AtomicU64::new(0);
 static BOOT_READY_US: AtomicU64 = AtomicU64::new(0);
@@ -24,6 +26,7 @@ const RESP_HEALTH_KEEP: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/j
 const RESP_NOT_FOUND_CLOSE: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 14\r\nConnection: close\r\n\r\n404 Not Found\n";
 const RESP_NOT_FOUND_KEEP: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 14\r\nConnection: keep-alive\r\n\r\n404 Not Found\n";
 const RESP_BAD_REQUEST_CLOSE: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 16\r\nConnection: close\r\n\r\n400 Bad Request\n";
+const RESP_PAYLOAD_TOO_LARGE_CLOSE: &[u8] = b"HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nContent-Length: 22\r\nConnection: close\r\n\r\n413 Payload Too Large\n";
 
 /// Spawns the concurrent HTTP/1.1 worker tasks onto `executor`.
 pub fn spawn_server(executor: &mut Executor) {
@@ -113,20 +116,39 @@ fn select_static(
     Cow::Borrowed(if close { on_close } else { on_keep })
 }
 
+fn parse_content_length(headers: &[u8]) -> Result<usize, ()> {
+    let text = core::str::from_utf8(headers).map_err(|_| ())?;
+    for line in text.lines().skip(1) {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                return value.trim().parse::<usize>().map_err(|_| ());
+            }
+        }
+    }
+    Ok(0)
+}
+
 fn build_dynamic_status_response(
     status_line: &str,
     content_type: &str,
     body: &[u8],
     req_id: u64,
+    extra_header: Option<&str>,
     close: bool,
 ) -> Vec<u8> {
     let conn = if close { "close" } else { "keep-alive" };
+    let extra = extra_header.unwrap_or("");
     let header = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Request-Id: {}\r\nConnection: {}\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Request-Id: {}\r\n{}Connection: {}\r\n\r\n",
         status_line,
         content_type,
         body.len(),
         req_id,
+        extra,
         conn
     );
     let mut out = Vec::with_capacity(header.len() + body.len());
@@ -136,7 +158,7 @@ fn build_dynamic_status_response(
 }
 
 fn build_dynamic_response(content_type: &str, body: &[u8], req_id: u64, close: bool) -> Vec<u8> {
-    build_dynamic_status_response("200 OK", content_type, body, req_id, close)
+    build_dynamic_status_response("200 OK", content_type, body, req_id, None, close)
 }
 
 fn parse_wasm_args(raw_path: &str) -> (i32, i32) {
@@ -189,6 +211,44 @@ fn build_wasm_response(raw_path: &str, req_id: u64, close: bool) -> (&'static st
                     "application/json",
                     body.as_bytes(),
                     req_id,
+                    None,
+                    close,
+                ),
+            )
+        }
+    }
+}
+
+fn build_wasm_post_response(body_bytes: &[u8], req_id: u64, close: bool) -> (&'static str, Vec<u8>) {
+    match wasm::run_post_handler(req_id as u32, body_bytes) {
+        Ok(res) => {
+            let fuel_hdr = format!("X-Wasm-Fuel: {}\r\n", res.fuel_consumed);
+            let mut out_body = res.json_body;
+            if !out_body.ends_with('\n') {
+                out_body.push('\n');
+            }
+            (
+                "200 OK",
+                build_dynamic_status_response(
+                    "200 OK",
+                    "application/json",
+                    out_body.as_bytes(),
+                    req_id,
+                    Some(&fuel_hdr),
+                    close,
+                ),
+            )
+        }
+        Err(err) => {
+            let body = format!("{{\"error\":\"{}\"}}\n", err);
+            (
+                "500 Internal Server Error",
+                build_dynamic_status_response(
+                    "500 Internal Server Error",
+                    "application/json",
+                    body.as_bytes(),
+                    req_id,
+                    None,
                     close,
                 ),
             )
@@ -211,6 +271,7 @@ fn build_wasm_trap_response(req_id: u64, close: bool) -> (&'static str, Vec<u8>)
                     "application/json",
                     body.as_bytes(),
                     req_id,
+                    None,
                     close,
                 ),
             )
@@ -222,6 +283,7 @@ fn build_wasm_trap_response(req_id: u64, close: bool) -> (&'static str, Vec<u8>)
                 "application/json",
                 b"{\"status\":\"unexpected_return\"}\n",
                 req_id,
+                None,
                 close,
             ),
         ),
@@ -249,7 +311,7 @@ fn build_metrics_response(req_id: u64, close: bool) -> Vec<u8> {
     let initfs_files = initfs::file_count();
 
     let body = format!(
-        "{{\"uptime_ms\":{},\"boot_ready_us\":{},\"requests_served\":{},\"workers\":{},\"initfs_files\":{},\"wasm_loaded\":{},\"wasm_invocations\":{},\"wasm_traps\":{},\"wasm_fuel_consumed\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
+        "{{\"uptime_ms\":{},\"boot_ready_us\":{},\"requests_served\":{},\"workers\":{},\"initfs_files\":{},\"wasm_loaded\":{},\"wasm_invocations\":{},\"wasm_traps\":{},\"wasm_fuel_consumed\":{},\"wasm_host_calls\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
         time::now_ms(),
         boot_ready_us,
         req_id,
@@ -259,6 +321,7 @@ fn build_metrics_response(req_id: u64, close: bool) -> Vec<u8> {
         wasm_stats.invocations,
         wasm_stats.traps,
         wasm_stats.total_fuel_consumed,
+        wasm_stats.host_calls,
         net_stats.rx_packets,
         net_stats.tx_packets,
         net_stats.rx_bytes,
@@ -294,7 +357,8 @@ fn build_prometheus_response(req_id: u64, close: bool) -> Vec<u8> {
          # TYPE ember_initfs_files gauge\nember_initfs_files {}\n\
          # TYPE ember_wasm_invocations_total counter\nember_wasm_invocations_total {}\n\
          # TYPE ember_wasm_traps_total counter\nember_wasm_traps_total {}\n\
-         # TYPE ember_wasm_fuel_consumed_total counter\nember_wasm_fuel_consumed_total {}\n",
+         # TYPE ember_wasm_fuel_consumed_total counter\nember_wasm_fuel_consumed_total {}\n\
+         # TYPE ember_wasm_host_calls_total counter\nember_wasm_host_calls_total {}\n",
         time::now_ms(),
         boot_ready_us,
         req_id,
@@ -306,7 +370,8 @@ fn build_prometheus_response(req_id: u64, close: bool) -> Vec<u8> {
         initfs_files,
         wasm_stats.invocations,
         wasm_stats.traps,
-        wasm_stats.total_fuel_consumed
+        wasm_stats.total_fuel_consumed,
+        wasm_stats.host_calls
     );
     build_dynamic_response("text/plain; version=0.0.4", body.as_bytes(), req_id, close)
 }
@@ -328,7 +393,7 @@ async fn accept_any(sockets: &[AsyncTcpSocket; 2]) -> usize {
 }
 
 async fn http_worker(worker_id: usize, sockets: [AsyncTcpSocket; 2]) {
-    let mut req_buf = [0u8; SOCKET_BUF_BYTES];
+    let mut req_buf = [0u8; REQ_BUF_BYTES];
 
     loop {
         let idx = accept_any(&sockets).await;
@@ -350,9 +415,57 @@ async fn http_worker(worker_id: usize, sockets: [AsyncTcpSocket; 2]) {
                 break;
             }
 
-            let req_len = end.unwrap_or(filled);
-            let req_slice = &req_buf[..req_len];
-            let wants_close = end.is_none() || request_wants_close(req_slice);
+            let Some(headers_end) = end else {
+                let req_id = REQUESTS_SERVED.fetch_add(1, Ordering::Relaxed) + 1;
+                let _ = socket.write_all(RESP_BAD_REQUEST_CLOSE).await;
+                println!(
+                    "[HTTP] worker={} id={} BAD - -> 400 Bad Request ({}B)",
+                    worker_id,
+                    req_id,
+                    RESP_BAD_REQUEST_CLOSE.len()
+                );
+                break;
+            };
+
+            let Ok(content_length) = parse_content_length(&req_buf[..headers_end]) else {
+                let req_id = REQUESTS_SERVED.fetch_add(1, Ordering::Relaxed) + 1;
+                let _ = socket.write_all(RESP_BAD_REQUEST_CLOSE).await;
+                println!(
+                    "[HTTP] worker={} id={} BAD - -> 400 Bad Request ({}B)",
+                    worker_id,
+                    req_id,
+                    RESP_BAD_REQUEST_CLOSE.len()
+                );
+                break;
+            };
+
+            if content_length > MAX_HTTP_BODY_BYTES {
+                let req_id = REQUESTS_SERVED.fetch_add(1, Ordering::Relaxed) + 1;
+                let _ = socket.write_all(RESP_PAYLOAD_TOO_LARGE_CLOSE).await;
+                println!(
+                    "[HTTP] worker={} id={} POST - -> 413 Payload Too Large ({}B)",
+                    worker_id,
+                    req_id,
+                    RESP_PAYLOAD_TOO_LARGE_CLOSE.len()
+                );
+                break;
+            }
+
+            let total_req_len = headers_end + content_length;
+            while filled < total_req_len {
+                let n = socket.read(&mut req_buf[filled..]).await;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled < total_req_len {
+                break;
+            }
+
+            let header_slice = &req_buf[..headers_end];
+            let body_slice = &req_buf[headers_end..total_req_len];
+            let wants_close = request_wants_close(header_slice);
             let req_id = REQUESTS_SERVED.fetch_add(1, Ordering::Relaxed) + 1;
 
             let (status, close, resp_bytes, log_method, log_path): (
@@ -361,107 +474,102 @@ async fn http_worker(worker_id: usize, sockets: [AsyncTcpSocket; 2]) {
                 Cow<'static, [u8]>,
                 &str,
                 &str,
-            ) = if end.is_none() {
-                (
+            ) = match parse_request_line(header_slice) {
+                Some((method, raw_path)) => {
+                    let path = raw_path.split('?').next().unwrap_or(raw_path);
+                    match (method, path) {
+                        ("GET", "/") => (
+                            "200 OK",
+                            wants_close,
+                            select_static(wants_close, RESP_ROOT_CLOSE, RESP_ROOT_KEEP),
+                            method,
+                            raw_path,
+                        ),
+                        ("GET", "/health") => (
+                            "200 OK",
+                            wants_close,
+                            select_static(wants_close, RESP_HEALTH_CLOSE, RESP_HEALTH_KEEP),
+                            method,
+                            raw_path,
+                        ),
+                        ("GET", "/metrics") => (
+                            "200 OK",
+                            wants_close,
+                            Cow::Owned(build_metrics_response(req_id, wants_close)),
+                            method,
+                            raw_path,
+                        ),
+                        ("GET", "/metrics/prometheus") => (
+                            "200 OK",
+                            wants_close,
+                            Cow::Owned(build_prometheus_response(req_id, wants_close)),
+                            method,
+                            raw_path,
+                        ),
+                        ("GET", "/wasm") => {
+                            let (status, body) = build_wasm_response(raw_path, req_id, wants_close);
+                            (status, wants_close, Cow::Owned(body), method, raw_path)
+                        }
+                        ("POST", "/wasm") => {
+                            let (status, body) =
+                                build_wasm_post_response(body_slice, req_id, wants_close);
+                            (status, wants_close, Cow::Owned(body), method, raw_path)
+                        }
+                        ("GET", "/wasm/trap") => {
+                            let (status, body) = build_wasm_trap_response(req_id, wants_close);
+                            (status, wants_close, Cow::Owned(body), method, raw_path)
+                        }
+                        ("GET", p) if p.starts_with("/static/") => {
+                            let filename = &p["/static/".len()..];
+                            match (!filename.is_empty())
+                                .then(|| initfs::get(filename))
+                                .flatten()
+                            {
+                                Some(payload) => (
+                                    "200 OK",
+                                    wants_close,
+                                    Cow::Owned(build_dynamic_response(
+                                        content_type_for_path(filename),
+                                        payload,
+                                        req_id,
+                                        wants_close,
+                                    )),
+                                    method,
+                                    raw_path,
+                                ),
+                                None => (
+                                    "404 Not Found",
+                                    wants_close,
+                                    select_static(
+                                        wants_close,
+                                        RESP_NOT_FOUND_CLOSE,
+                                        RESP_NOT_FOUND_KEEP,
+                                    ),
+                                    method,
+                                    raw_path,
+                                ),
+                            }
+                        }
+                        _ => (
+                            "404 Not Found",
+                            wants_close,
+                            select_static(
+                                wants_close,
+                                RESP_NOT_FOUND_CLOSE,
+                                RESP_NOT_FOUND_KEEP,
+                            ),
+                            method,
+                            raw_path,
+                        ),
+                    }
+                }
+                None => (
                     "400 Bad Request",
                     true,
                     Cow::Borrowed(RESP_BAD_REQUEST_CLOSE),
                     "BAD",
                     "-",
-                )
-            } else {
-                match parse_request_line(req_slice) {
-                    Some((method, raw_path)) => {
-                        let path = raw_path.split('?').next().unwrap_or(raw_path);
-                        match (method, path) {
-                            ("GET", "/") => (
-                                "200 OK",
-                                wants_close,
-                                select_static(wants_close, RESP_ROOT_CLOSE, RESP_ROOT_KEEP),
-                                method,
-                                raw_path,
-                            ),
-                            ("GET", "/health") => (
-                                "200 OK",
-                                wants_close,
-                                select_static(wants_close, RESP_HEALTH_CLOSE, RESP_HEALTH_KEEP),
-                                method,
-                                raw_path,
-                            ),
-                            ("GET", "/metrics") => (
-                                "200 OK",
-                                wants_close,
-                                Cow::Owned(build_metrics_response(req_id, wants_close)),
-                                method,
-                                raw_path,
-                            ),
-                            ("GET", "/metrics/prometheus") => (
-                                "200 OK",
-                                wants_close,
-                                Cow::Owned(build_prometheus_response(req_id, wants_close)),
-                                method,
-                                raw_path,
-                            ),
-                            ("GET", "/wasm") => {
-                                let (status, body) = build_wasm_response(raw_path, req_id, wants_close);
-                                (status, wants_close, Cow::Owned(body), method, raw_path)
-                            }
-                            ("GET", "/wasm/trap") => {
-                                let (status, body) = build_wasm_trap_response(req_id, wants_close);
-                                (status, wants_close, Cow::Owned(body), method, raw_path)
-                            }
-                            ("GET", p) if p.starts_with("/static/") => {
-                                let filename = &p["/static/".len()..];
-                                match (!filename.is_empty())
-                                    .then(|| initfs::get(filename))
-                                    .flatten()
-                                {
-                                    Some(payload) => (
-                                        "200 OK",
-                                        wants_close,
-                                        Cow::Owned(build_dynamic_response(
-                                            content_type_for_path(filename),
-                                            payload,
-                                            req_id,
-                                            wants_close,
-                                        )),
-                                        method,
-                                        raw_path,
-                                    ),
-                                    None => (
-                                        "404 Not Found",
-                                        wants_close,
-                                        select_static(
-                                            wants_close,
-                                            RESP_NOT_FOUND_CLOSE,
-                                            RESP_NOT_FOUND_KEEP,
-                                        ),
-                                        method,
-                                        raw_path,
-                                    ),
-                                }
-                            }
-                            _ => (
-                                "404 Not Found",
-                                wants_close,
-                                select_static(
-                                    wants_close,
-                                    RESP_NOT_FOUND_CLOSE,
-                                    RESP_NOT_FOUND_KEEP,
-                                ),
-                                method,
-                                raw_path,
-                            ),
-                        }
-                    }
-                    None => (
-                        "400 Bad Request",
-                        true,
-                        Cow::Borrowed(RESP_BAD_REQUEST_CLOSE),
-                        "BAD",
-                        "-",
-                    ),
-                }
+                ),
             };
 
             let write_ok = socket.write_all(resp_bytes.as_ref()).await.is_ok();
@@ -475,9 +583,9 @@ async fn http_worker(worker_id: usize, sockets: [AsyncTcpSocket; 2]) {
                 resp_bytes.len()
             );
 
-            let remaining = filled - req_len;
+            let remaining = filled - total_req_len;
             if remaining > 0 {
-                req_buf.copy_within(req_len..filled, 0);
+                req_buf.copy_within(total_req_len..filled, 0);
             }
             filled = remaining;
 

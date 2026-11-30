@@ -25,14 +25,17 @@ enum Subcommand {
         release: bool,
         selftest: bool,
     },
+    BuildGuest,
     Run {
         release: bool,
         selftest: bool,
+        no_guest_build: bool,
         port: u16,
         assets: PathBuf,
     },
     Bench {
         selftest: bool,
+        no_guest_build: bool,
         port: u16,
         requests: usize,
         concurrency: usize,
@@ -40,6 +43,7 @@ enum Subcommand {
     },
     Package {
         selftest: bool,
+        no_guest_build: bool,
         out: PathBuf,
         assets: PathBuf,
     },
@@ -183,6 +187,45 @@ fn build_kernel(root: &Path, release: bool, features: &[&str]) -> (PathBuf, u64)
     (kernel_elf, size_bytes)
 }
 
+fn build_wasm_guest(root: &Path) -> PathBuf {
+    let guest_dir = root.join("guests").join("hello-wasm");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let status = Command::new(cargo)
+        .current_dir(&guest_dir)
+        .args(["build", "--release", "--target", "wasm32-unknown-unknown"])
+        .status()
+        .expect("failed to invoke cargo build for hello-wasm guest");
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+
+    let built_wasm = guest_dir
+        .join("target")
+        .join("wasm32-unknown-unknown")
+        .join("release")
+        .join("hello_wasm.wasm");
+    let dst_wasm = root.join("assets").join("handler.wasm");
+    if let Some(parent) = dst_wasm.parent() {
+        fs::create_dir_all(parent).expect("failed to create assets directory");
+    }
+    fs::copy(&built_wasm, &dst_wasm).unwrap_or_else(|e| {
+        panic!(
+            "failed to copy {} to {}: {e}",
+            built_wasm.display(),
+            dst_wasm.display()
+        )
+    });
+    let size = fs::metadata(&dst_wasm)
+        .expect("failed to stat assets/handler.wasm")
+        .len();
+    println!(
+        "WASM guest ready (wasm32-unknown-unknown): {} ({} bytes)",
+        dst_wasm.display(),
+        size
+    );
+    dst_wasm
+}
+
 fn pack_initfs(assets_dir: &Path, out_img: &Path) -> Vec<(String, usize)> {
     assert!(
         assets_dir.is_dir(),
@@ -324,20 +367,32 @@ fn parse_content_length(headers: &str) -> Option<usize> {
     })
 }
 
-fn http_request_on_stream(
+fn http_send_on_stream(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
     port: u16,
+    method: &str,
     path: &str,
+    body: &[u8],
     close: bool,
 ) -> Result<String, String> {
     let conn = if close { "close" } else { "keep-alive" };
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: {conn}\r\n\r\n"
-    );
+    let req_headers = if body.is_empty() && method == "GET" {
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: {conn}\r\n\r\n")
+    } else {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
+            body.len()
+        )
+    };
     stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("write failed: {e}"))?;
+        .write_all(req_headers.as_bytes())
+        .map_err(|e| format!("write headers failed: {e}"))?;
+    if !body.is_empty() {
+        stream
+            .write_all(body)
+            .map_err(|e| format!("write body failed: {e}"))?;
+    }
 
     let mut chunk = [0u8; 2048];
     let header_end = loop {
@@ -387,10 +442,26 @@ fn http_request_on_stream(
     Ok(resp)
 }
 
+fn http_request_on_stream(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    port: u16,
+    path: &str,
+    close: bool,
+) -> Result<String, String> {
+    http_send_on_stream(stream, buf, port, "GET", path, &[], close)
+}
+
 fn http_get(port: u16, path: &str) -> Result<String, String> {
     let mut stream = open_bench_stream(port)?;
     let mut buf = Vec::new();
-    http_request_on_stream(&mut stream, &mut buf, port, path, true)
+    http_send_on_stream(&mut stream, &mut buf, port, "GET", path, &[], true)
+}
+
+fn http_post(port: u16, path: &str, body: &[u8]) -> Result<String, String> {
+    let mut stream = open_bench_stream(port)?;
+    let mut buf = Vec::new();
+    http_send_on_stream(&mut stream, &mut buf, port, "POST", path, body, true)
 }
 
 fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
@@ -555,10 +626,12 @@ fn run_benchmark(
 
     let elapsed = bench_start.elapsed();
 
-    // Verify initfs static serving, sandboxed WASM execution & fuel-trap containment, and observability.
+    // Verify initfs static serving, Rust-to-WASM GET/POST & fuel-trap containment, and observability.
     let index_resp = http_get(port, "/static/index.html").expect("GET /static/index.html failed");
     let config_resp = http_get(port, "/static/config.json").expect("GET /static/config.json failed");
     let wasm_resp = http_get(port, "/wasm?a=19&b=23").expect("GET /wasm?a=19&b=23 failed");
+    let wasm_post_resp =
+        http_post(port, "/wasm", b"hello ember cloud").expect("POST /wasm failed");
     let wasm_trap_resp = http_get(port, "/wasm/trap").expect("GET /wasm/trap failed");
     let post_trap_health = http_get(port, "/health").expect("GET /health after trap failed");
     let prom_resp =
@@ -595,8 +668,21 @@ fn run_benchmark(
             && wasm_hdr.contains("X-Request-Id:")
             && wasm_body.contains("\"runtime\":\"ember-wasmi\"")
             && wasm_body.contains("\"sum\":42")
+            && wasm_body.contains("Hello from Rust-WASM guest on Ember")
             && wasm_fuel > 0,
         "unexpected /wasm?a=19&b=23 response: {wasm_resp:?}"
+    );
+
+    let (wasm_post_hdr, wasm_post_body) = split_response(&wasm_post_resp);
+    let wasm_post_body = wasm_post_body.trim();
+    assert!(
+        wasm_post_hdr.starts_with("HTTP/1.1 200 OK")
+            && wasm_post_hdr.contains("Content-Type: application/json")
+            && wasm_post_hdr.contains("X-Request-Id:")
+            && wasm_post_hdr.contains("X-Wasm-Fuel:")
+            && wasm_post_body.contains("\"guest\":\"hello-wasm\"")
+            && wasm_post_body.contains("\"echo_upper\":\"HELLO EMBER CLOUD\""),
+        "unexpected POST /wasm response: {wasm_post_resp:?}"
     );
 
     let (trap_hdr, trap_body) = split_response(&wasm_trap_resp);
@@ -621,8 +707,9 @@ fn run_benchmark(
             && prom_hdr.contains("Content-Type: text/plain; version=0.0.4")
             && prom_body.contains("ember_dma_bounce_copies_total 0")
             && prom_body.contains(&expected_prom_initfs)
-            && prom_body.contains("ember_wasm_invocations_total 1")
-            && prom_body.contains("ember_wasm_traps_total 1"),
+            && prom_body.contains("ember_wasm_invocations_total 2")
+            && prom_body.contains("ember_wasm_traps_total 1")
+            && prom_body.contains("ember_wasm_host_calls_total"),
         "unexpected /metrics/prometheus response: {prom_resp:?}"
     );
 
@@ -654,17 +741,31 @@ fn run_benchmark(
     let initfs_files = extract_json_u64(metrics_body, "initfs_files").unwrap_or(0);
     let wasm_invocations = extract_json_u64(metrics_body, "wasm_invocations").unwrap_or(0);
     let wasm_traps = extract_json_u64(metrics_body, "wasm_traps").unwrap_or(0);
+    let wasm_host_calls = extract_json_u64(metrics_body, "wasm_host_calls").unwrap_or(0);
     let cold_start_ms = boot_ready_us as f64 / 1000.0;
     let mode = if selftest { "selftest" } else { "production" };
 
-    println!("\n=== Phase 7A Benchmark Summary (QEMU microvm TCG, mode={mode}) ===");
+    let guest_logs: Vec<_> = drained_log
+        .lines()
+        .filter(|l| l.contains("[WASM-GUEST]"))
+        .collect();
+    if !guest_logs.is_empty() {
+        println!("\n=== WASM Guest Host Import Logs ===");
+        for l in &guest_logs {
+            println!("{l}");
+        }
+    }
+
+    println!("\n=== Phase 7B Benchmark Summary (QEMU microvm TCG, mode={mode}) ===");
     println!("Cold-start:  {cold_start_ms:.3} ms (boot_ready_us={boot_ready_us})");
     println!("Requests:    {succeeded}/{total_requests} succeeded ({errors} errors) across {concurrency} threads");
     println!("Elapsed:     {:.2} ms", elapsed_secs * 1000.0);
     println!("Throughput:  {:.1} req/s", rps);
     println!("Latency:     p50={p50_ms:.2} ms, p99={p99_ms:.2} ms");
     println!("Static OK:   /static/index.html ({}B), /static/config.json ({}B)", index_body.len(), config_body.len());
-    println!("WASM OK:     /wasm?a=19&b=23 -> {wasm_body} | /wasm/trap -> 429 {trap_body}");
+    println!("WASM GET:    /wasm?a=19&b=23 -> {wasm_body}");
+    println!("WASM POST:   /wasm -> {wasm_post_body}");
+    println!("WASM TRAP:   /wasm/trap -> 429 {trap_body}");
     println!("Metrics:     {metrics_body}");
     println!("\n=== /metrics/prometheus ===\n{}", prom_body.trim());
 
@@ -681,16 +782,17 @@ fn run_benchmark(
         || dma_bounce != 0
         || boot_ready_us == 0
         || initfs_files != expected_initfs_files as u64
-        || wasm_invocations < 1
+        || wasm_invocations < 2
+        || wasm_host_calls < 2
         || wasm_traps < 1
     {
         eprintln!(
-            "FAIL: invalid telemetry (dma_zc={dma_zc}, dma_bounce={dma_bounce}, boot_ready_us={boot_ready_us}, initfs_files={initfs_files}, wasm_invocations={wasm_invocations}, wasm_traps={wasm_traps})"
+            "FAIL: invalid telemetry (dma_zc={dma_zc}, dma_bounce={dma_bounce}, boot_ready_us={boot_ready_us}, initfs_files={initfs_files}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps})"
         );
         std::process::exit(1);
     }
     println!(
-        "\nPASS: 100% zero-copy DMA + WASM sandbox verified (dma_zero_copy_shares={dma_zc}, dma_bounce_copies=0, initfs_files={initfs_files}, wasm_invocations={wasm_invocations}, wasm_traps={wasm_traps})"
+        "\nPASS: 100% zero-copy DMA + Rust-WASM guest verified (dma_zero_copy_shares={dma_zc}, dma_bounce_copies=0, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps})"
     );
 }
 
@@ -909,18 +1011,19 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
         println!(
             "cargo-unikernel — Ember microVM build, benchmark, and packaging CLI\n\n\
              Subcommands:\n\
-               build           [--release] [--selftest]                               Compile PVH ELF and verify PT_NOTE\n\
-               run             [--release] [--selftest] [--port 8080] [--assets dir]  Pack initfs and boot QEMU -M microvm\n\
-               bench           [--selftest] [--port 8080] [--requests 200] [--concurrency 4]  Run concurrent benchmark & checks\n\
-               package         [--release] [--selftest] [--out dist] [--assets dir]   Build release Firecracker & OCI bundle\n\
-               test-guard-page [--assets dir]                                         Verify stack guard page #PF IST trap"
+               build           [--release] [--selftest]                                         Compile PVH ELF and verify PT_NOTE\n\
+               build-guest                                                                      Compile Rust WASM guest into assets/handler.wasm\n\
+               run             [--release] [--selftest] [--no-guest-build] [--port 8080] [--assets dir]\n\
+               bench           [--selftest] [--no-guest-build] [--port 8080] [--requests 200] [--concurrency 4]\n\
+               package         [--release] [--selftest] [--no-guest-build] [--out dist] [--assets dir]\n\
+               test-guard-page [--assets dir]                                                   Verify stack guard page #PF IST trap"
         );
         std::process::exit(0);
     }
 
     // Legacy flag fallback + default `run` when invoked with no subcommand.
     let (cmd_name, rest): (&str, &[String]) = match raw_args.first().map(String::as_str) {
-        Some(cmd @ ("build" | "run" | "bench" | "package" | "test-guard-page")) => {
+        Some(cmd @ ("build" | "build-guest" | "run" | "bench" | "package" | "test-guard-page")) => {
             (cmd, &raw_args[1..])
         }
         Some("--elf-only") => ("build", &raw_args[1..]),
@@ -931,6 +1034,7 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
 
     let mut release = false;
     let mut selftest = false;
+    let mut no_guest_build = false;
     let mut port = DEFAULT_PORT;
     let mut assets = PathBuf::from(DEFAULT_ASSETS);
     let mut out = PathBuf::from(DEFAULT_DIST);
@@ -942,6 +1046,7 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
         match rest[i].as_str() {
             "--release" => release = true,
             "--selftest" => selftest = true,
+            "--no-guest-build" => no_guest_build = true,
             "--port" => {
                 port = next_arg_value(rest, &mut i, "--port")
                     .parse()
@@ -970,14 +1075,17 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
 
     match cmd_name {
         "build" => Subcommand::Build { release, selftest },
+        "build-guest" => Subcommand::BuildGuest,
         "run" => Subcommand::Run {
             release,
             selftest,
+            no_guest_build,
             port,
             assets,
         },
         "bench" => Subcommand::Bench {
             selftest,
+            no_guest_build,
             port,
             requests,
             concurrency,
@@ -985,6 +1093,7 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
         },
         "package" => Subcommand::Package {
             selftest,
+            no_guest_build,
             out,
             assets,
         },
@@ -1003,12 +1112,19 @@ fn main() {
             let features: &[&str] = if selftest { &["selftest"] } else { &[] };
             let _ = build_kernel(&root, release, features);
         }
+        Subcommand::BuildGuest => {
+            let _ = build_wasm_guest(&root);
+        }
         Subcommand::Run {
             release,
             selftest,
+            no_guest_build,
             port,
             assets,
         } => {
+            if !no_guest_build {
+                let _ = build_wasm_guest(&root);
+            }
             let features: &[&str] = if selftest { &["selftest"] } else { &[] };
             let (kernel_elf, _) = build_kernel(&root, release, features);
             let assets_dir = resolve_path(&root, &assets);
@@ -1018,11 +1134,15 @@ fn main() {
         }
         Subcommand::Bench {
             selftest,
+            no_guest_build,
             port,
             requests,
             concurrency,
             assets,
         } => {
+            if !no_guest_build {
+                let _ = build_wasm_guest(&root);
+            }
             let features: &[&str] = if selftest { &["selftest"] } else { &[] };
             let (kernel_elf, _) = build_kernel(&root, true, features);
             let assets_dir = resolve_path(&root, &assets);
@@ -1040,9 +1160,13 @@ fn main() {
         }
         Subcommand::Package {
             selftest,
+            no_guest_build,
             out,
             assets,
         } => {
+            if !no_guest_build {
+                let _ = build_wasm_guest(&root);
+            }
             let out_dir = resolve_path(&root, &out);
             let assets_dir = resolve_path(&root, &assets);
             package_bundle(&root, &out_dir, &assets_dir, selftest);

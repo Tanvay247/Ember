@@ -2,24 +2,30 @@ use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 use wasmi::errors::LimiterError;
-use wasmi::{Config, Engine, Instance, Linker, Module, ResourceLimiter, Store, TrapCode};
+use wasmi::{
+    Caller, Config, Engine, Extern, Instance, Linker, Module, ResourceLimiter, Store, TrapCode,
+};
 
-use crate::initfs;
+use crate::{initfs, time};
 
 pub const MAX_FUEL: u64 = 100_000;
 pub const TRAP_TEST_FUEL: u64 = 10_000;
 pub const MAX_WASM_MEMORY_BYTES: usize = 2 * 65_536; // 128 KiB (2 Wasm pages)
 const MAX_WASM_TABLE_ELEMENTS: usize = 256;
+const MAX_LOG_BYTES: usize = 256;
+const MAX_OUTPUT_BYTES: usize = 8192;
 
 static WASM_RUNTIME: Mutex<Option<WasmRuntime>> = Mutex::new(None);
 static WASM_LOADED: AtomicBool = AtomicBool::new(false);
 static WASM_INVOCATIONS: AtomicU64 = AtomicU64::new(0);
 static WASM_TRAPS: AtomicU64 = AtomicU64::new(0);
 static WASM_FUEL_CONSUMED: AtomicU64 = AtomicU64::new(0);
+static WASM_HOST_CALLS: AtomicU64 = AtomicU64::new(0);
 
 struct WasmRuntime {
     engine: Engine,
     module: Module,
+    linker: Linker<WasmLimiter>,
 }
 
 struct WasmLimiter;
@@ -58,11 +64,17 @@ impl ResourceLimiter for WasmLimiter {
     }
 }
 
-/// Result of running the sandboxed WASM HTTP handler.
+/// Result of running the sandboxed WASM `GET /wasm` handler.
 pub struct WasmExecResult {
     pub body: String,
     pub fuel_consumed: u64,
     pub computed: i32,
+}
+
+/// Result of running the sandboxed WASM `POST /wasm` handler.
+pub struct WasmPostResult {
+    pub json_body: String,
+    pub fuel_consumed: u64,
 }
 
 /// Live telemetry counters for embedded `wasmi` execution.
@@ -71,6 +83,7 @@ pub struct WasmStats {
     pub invocations: u64,
     pub traps: u64,
     pub total_fuel_consumed: u64,
+    pub host_calls: u64,
 }
 
 pub fn stats() -> WasmStats {
@@ -79,10 +92,12 @@ pub fn stats() -> WasmStats {
         invocations: WASM_INVOCATIONS.load(Ordering::Relaxed),
         traps: WASM_TRAPS.load(Ordering::Relaxed),
         total_fuel_consumed: WASM_FUEL_CONSUMED.load(Ordering::Relaxed),
+        host_calls: WASM_HOST_CALLS.load(Ordering::Relaxed),
     }
 }
 
-/// Validates and pre-compiles `/handler.wasm` from `initfs` once at boot.
+/// Validates and pre-compiles `/handler.wasm` from `initfs` once at boot,
+/// and binds Ember's `"ember"` host import module (`ember_uptime_ms`, `ember_log`).
 pub fn init_from_initfs() {
     let wasm_bytes = initfs::get("handler.wasm").expect("handler.wasm missing from initfs");
 
@@ -91,11 +106,54 @@ pub fn init_from_initfs() {
     let engine = Engine::new(&config);
     let module = Module::new(&engine, wasm_bytes).expect("failed to compile /handler.wasm");
 
-    *WASM_RUNTIME.lock() = Some(WasmRuntime { engine, module });
+    let mut linker = Linker::<WasmLimiter>::new(&engine);
+    linker
+        .func_wrap(
+            "ember",
+            "ember_uptime_ms",
+            |_caller: Caller<'_, WasmLimiter>| -> u64 {
+                WASM_HOST_CALLS.fetch_add(1, Ordering::Relaxed);
+                time::now_ms()
+            },
+        )
+        .expect("failed to register ember_uptime_ms host import");
+
+    linker
+        .func_wrap(
+            "ember",
+            "ember_log",
+            |caller: Caller<'_, WasmLimiter>, ptr: i32, len: i32| {
+                WASM_HOST_CALLS.fetch_add(1, Ordering::Relaxed);
+                let (Ok(start), Ok(raw_len)) = (usize::try_from(ptr), usize::try_from(len)) else {
+                    return;
+                };
+                let capped_len = raw_len.min(MAX_LOG_BYTES);
+                let Some(end) = start.checked_add(capped_len) else {
+                    return;
+                };
+                let Some(Extern::Memory(mem)) = caller.get_export("memory") else {
+                    return;
+                };
+                let data = mem.data(&caller);
+                let Some(slice) = data.get(start..end) else {
+                    return;
+                };
+                if let Ok(msg) = core::str::from_utf8(slice) {
+                    println!("[WASM-GUEST] {}", msg);
+                }
+            },
+        )
+        .expect("failed to register ember_log host import");
+
+    *WASM_RUNTIME.lock() = Some(WasmRuntime {
+        engine,
+        module,
+        linker,
+    });
     WASM_LOADED.store(true, Ordering::Relaxed);
 
     println!(
-        "[WASM] Loaded & compiled /handler.wasm ({} bytes, fuel_limit={}, mem_limit={}KiB)",
+        "[WASM] Loaded & compiled /handler.wasm ({} bytes, fuel_limit={}, mem_limit={}KiB, host_imports=ember)",
         wasm_bytes.len(),
         MAX_FUEL,
         MAX_WASM_MEMORY_BYTES / 1024
@@ -105,10 +163,10 @@ pub fn init_from_initfs() {
 fn instantiate_with_fuel(
     fuel_budget: u64,
 ) -> Result<(Store<WasmLimiter>, Instance), &'static str> {
-    let (engine, module) = {
+    let (engine, module, linker) = {
         let guard = WASM_RUNTIME.lock();
         let rt = guard.as_ref().ok_or("WASM runtime not initialized")?;
-        (rt.engine.clone(), rt.module.clone())
+        (rt.engine.clone(), rt.module.clone(), rt.linker.clone())
     };
 
     let mut store = Store::new(&engine, WasmLimiter);
@@ -117,11 +175,45 @@ fn instantiate_with_fuel(
         .set_fuel(fuel_budget)
         .map_err(|_| "failed to set WASM fuel")?;
 
-    let linker = Linker::<WasmLimiter>::new(&engine);
     let instance = linker
         .instantiate_and_start(&mut store, &module)
         .map_err(|_| "failed to instantiate WASM module")?;
     Ok((store, instance))
+}
+
+fn read_guest_output(
+    store: &mut Store<WasmLimiter>,
+    instance: &Instance,
+    out_len_raw: i32,
+) -> Result<String, &'static str> {
+    let out_len = usize::try_from(out_len_raw).map_err(|_| "negative WASM response length")?;
+    if out_len > MAX_OUTPUT_BYTES {
+        return Err("WASM response length exceeds cap");
+    }
+
+    let out_offset = match instance.get_typed_func::<(), i32>(&*store, "output_ptr") {
+        Ok(f) => {
+            let ptr = f
+                .call(&mut *store, ())
+                .map_err(|_| "WASM trap during 'output_ptr'")?;
+            usize::try_from(ptr).map_err(|_| "negative WASM output_ptr")?
+        }
+        Err(_) => 0,
+    };
+
+    let memory = instance
+        .get_memory(&*store, "memory")
+        .ok_or("missing exported memory 'memory'")?;
+    let mem_data = memory.data(&*store);
+    let end = out_offset
+        .checked_add(out_len)
+        .ok_or("WASM output range overflow")?;
+    let slice = mem_data
+        .get(out_offset..end)
+        .ok_or("WASM response slice out of bounds")?;
+
+    let msg = core::str::from_utf8(slice).map_err(|_| "WASM response payload is not valid UTF-8")?;
+    Ok(String::from(msg))
 }
 
 /// Runs `add(a, b)` and `handle_request(req_id)` inside a fresh sandboxed `Store`.
@@ -142,20 +234,8 @@ pub fn run_handler(req_id: u32, a: i32, b: i32) -> Result<WasmExecResult, &'stat
         .call(&mut store, req_id as i32)
         .map_err(|_| "WASM trap during 'handle_request'")?;
 
-    let out_len = usize::try_from(out_len_raw).map_err(|_| "negative WASM response length")?;
-    let memory = instance
-        .get_memory(&store, "memory")
-        .ok_or("missing exported memory 'memory'")?;
-    let mem_data = memory.data(&store);
-    if out_len > mem_data.len() || out_len > 4096 {
-        return Err("WASM response length out of bounds");
-    }
-    let msg = core::str::from_utf8(&mem_data[..out_len])
-        .map_err(|_| "WASM response payload is not valid UTF-8")?;
-    let body = String::from(msg);
-
-    let remaining = store.get_fuel().unwrap_or(0);
-    let fuel_consumed = MAX_FUEL.saturating_sub(remaining);
+    let body = read_guest_output(&mut store, &instance, out_len_raw)?;
+    let fuel_consumed = MAX_FUEL.saturating_sub(store.get_fuel().unwrap_or(0));
 
     WASM_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
     WASM_FUEL_CONSUMED.fetch_add(fuel_consumed, Ordering::Relaxed);
@@ -164,6 +244,66 @@ pub fn run_handler(req_id: u32, a: i32, b: i32) -> Result<WasmExecResult, &'stat
         body,
         fuel_consumed,
         computed,
+    })
+}
+
+/// Copies `body` into the guest's `input_ptr()` buffer and invokes `handle_post(req_id, len)`.
+pub fn run_post_handler(req_id: u32, body: &[u8]) -> Result<WasmPostResult, &'static str> {
+    let (mut store, instance) = instantiate_with_fuel(MAX_FUEL)?;
+
+    let in_ptr_fn = instance
+        .get_typed_func::<(), i32>(&store, "input_ptr")
+        .map_err(|_| "missing exported function 'input_ptr'")?;
+    let in_cap_fn = instance
+        .get_typed_func::<(), i32>(&store, "input_cap")
+        .map_err(|_| "missing exported function 'input_cap'")?;
+    let in_offset = usize::try_from(
+        in_ptr_fn
+            .call(&mut store, ())
+            .map_err(|_| "WASM trap during 'input_ptr'")?,
+    )
+    .map_err(|_| "negative WASM input_ptr")?;
+    let in_cap = usize::try_from(
+        in_cap_fn
+            .call(&mut store, ())
+            .map_err(|_| "WASM trap during 'input_cap'")?,
+    )
+    .map_err(|_| "negative WASM input_cap")?;
+
+    if body.len() > in_cap {
+        return Err("request body exceeds WASM guest input_cap");
+    }
+
+    let memory = instance
+        .get_memory(&store, "memory")
+        .ok_or("missing exported memory 'memory'")?;
+    {
+        let mem_data = memory.data_mut(&mut store);
+        let end = in_offset
+            .checked_add(body.len())
+            .ok_or("WASM input range overflow")?;
+        let dst = mem_data
+            .get_mut(in_offset..end)
+            .ok_or("WASM input buffer out of bounds")?;
+        dst.copy_from_slice(body);
+    }
+
+    let post_fn = instance
+        .get_typed_func::<(i32, i32), i32>(&store, "handle_post")
+        .map_err(|_| "missing exported function 'handle_post'")?;
+    let out_len_raw = post_fn
+        .call(&mut store, (req_id as i32, body.len() as i32))
+        .map_err(|_| "WASM trap during 'handle_post'")?;
+
+    let json_body = read_guest_output(&mut store, &instance, out_len_raw)?;
+    let fuel_consumed = MAX_FUEL.saturating_sub(store.get_fuel().unwrap_or(0));
+
+    WASM_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
+    WASM_FUEL_CONSUMED.fetch_add(fuel_consumed, Ordering::Relaxed);
+
+    Ok(WasmPostResult {
+        json_body,
+        fuel_consumed,
     })
 }
 
@@ -177,8 +317,7 @@ pub fn run_fuel_trap_test() -> Result<(), (&'static str, u64)> {
         .map_err(|_| ("missing exported function 'spin_forever'", 0))?;
 
     let res = spin_fn.call(&mut store, ());
-    let remaining = store.get_fuel().unwrap_or(0);
-    let fuel_consumed = TRAP_TEST_FUEL.saturating_sub(remaining);
+    let fuel_consumed = TRAP_TEST_FUEL.saturating_sub(store.get_fuel().unwrap_or(0));
 
     match res {
         Ok(_) => Err(("expected infinite loop trap, function returned", fuel_consumed)),
