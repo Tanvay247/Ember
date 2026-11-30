@@ -19,6 +19,7 @@ mod memory;
 mod pvh;
 #[macro_use]
 mod serial;
+mod virtio;
 
 static PANICKED: AtomicBool = AtomicBool::new(false);
 
@@ -70,6 +71,7 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     );
 
     allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap initialization failed");
+    memory::init_global_frame_allocator(frame_allocator);
     println!(
         "[HEAP] Initialized {} KiB at {:#x}",
         allocator::HEAP_SIZE / 1024,
@@ -91,6 +93,8 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     println!("[HEAP] String = \"{}\"", greeting);
 
     println!("[HEAP] Heap allocation tests passed");
+
+    virtio::probe_and_init_devices(pvh_info.cmdline);
 
     halt_loop();
 }

@@ -1,3 +1,4 @@
+use spin::Mutex;
 use x86_64::structures::paging::{
     FrameAllocator, OffsetPageTable, PageSize, PageTable, PhysFrame, Size4KiB,
 };
@@ -12,9 +13,15 @@ const MIN_ALLOCATABLE_ADDR: u64 = 0x10_0000;
 /// Bootstrap identity map in `boot.rs` covers the first 4 GiB via 2 MiB huge pages.
 const MAX_IDENTITY_MAPPED_ADDR: u64 = 0x1_0000_0000;
 
+const MAX_FREE_DMA_RANGES: usize = 64;
+
 extern "C" {
     static __kernel_end: u8;
 }
+
+static GLOBAL_FRAME_ALLOCATOR: Mutex<Option<PvhFrameAllocator>> = Mutex::new(None);
+static FREE_DMA_RANGES: Mutex<[Option<(u64, usize)>; MAX_FREE_DMA_RANGES]> =
+    Mutex::new([None; MAX_FREE_DMA_RANGES]);
 
 /// Initializes a new `OffsetPageTable` backed by the active level-4 page table.
 ///
@@ -112,10 +119,14 @@ impl PvhFrameAllocator {
     pub fn min_allocatable_addr(&self) -> u64 {
         self.min_addr
     }
-}
 
-unsafe impl FrameAllocator<Size4KiB> for PvhFrameAllocator {
-    fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
+    /// Allocates `pages` contiguous 4 KiB physical frames within the 4 GiB identity-mapped range.
+    pub fn allocate_contiguous(&mut self, pages: usize) -> Option<PhysAddr> {
+        if pages == 0 {
+            return None;
+        }
+        let needed_bytes = (pages as u64).checked_mul(Size4KiB::SIZE)?;
+
         while let Some(entry) = self.memmap.get(self.region_index) {
             if entry.type_ != HVM_MEMMAP_TYPE_RAM {
                 self.region_index += 1;
@@ -138,9 +149,11 @@ unsafe impl FrameAllocator<Size4KiB> for PvhFrameAllocator {
             }
 
             let addr = self.next_addr.max(region_start);
-            if addr < region_end {
-                self.next_addr = addr + Size4KiB::SIZE;
-                return PhysFrame::from_start_address(PhysAddr::new(addr)).ok();
+            if let Some(end) = addr.checked_add(needed_bytes) {
+                if end <= region_end {
+                    self.next_addr = end;
+                    return Some(PhysAddr::new(addr));
+                }
             }
 
             self.region_index += 1;
@@ -148,5 +161,63 @@ unsafe impl FrameAllocator<Size4KiB> for PvhFrameAllocator {
         }
 
         None
+    }
+}
+
+unsafe impl FrameAllocator<Size4KiB> for PvhFrameAllocator {
+    fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
+        self.allocate_contiguous(1)
+            .and_then(|addr| PhysFrame::from_start_address(addr).ok())
+    }
+}
+
+/// Registers the initialized `PvhFrameAllocator` globally for DMA allocation.
+pub fn init_global_frame_allocator(allocator: PvhFrameAllocator) {
+    *GLOBAL_FRAME_ALLOCATOR.lock() = Some(allocator);
+}
+
+/// Allocates `pages` contiguous 4 KiB physical frames from the DMA free list or global allocator.
+pub fn alloc_contiguous_pages(pages: usize) -> Option<PhysAddr> {
+    if pages == 0 {
+        return None;
+    }
+
+    {
+        let mut free_list = FREE_DMA_RANGES.lock();
+        for slot in free_list.iter_mut() {
+            if let Some((addr, avail_pages)) = *slot {
+                if avail_pages >= pages {
+                    if avail_pages == pages {
+                        *slot = None;
+                    } else {
+                        let remainder_addr = addr + (pages as u64) * Size4KiB::SIZE;
+                        *slot = Some((remainder_addr, avail_pages - pages));
+                    }
+                    return Some(PhysAddr::new(addr));
+                }
+            }
+        }
+    }
+
+    let mut guard = GLOBAL_FRAME_ALLOCATOR.lock();
+    guard.as_mut()?.allocate_contiguous(pages)
+}
+
+/// Returns `pages` contiguous DMA frames starting at `paddr` to the free list.
+///
+/// # Safety
+/// `paddr` and `pages` must match a prior `alloc_contiguous_pages(pages)` call and must no
+/// longer be accessed by any driver or hardware device.
+pub unsafe fn dealloc_contiguous_pages(paddr: PhysAddr, pages: usize) {
+    if pages == 0 {
+        return;
+    }
+
+    let mut free_list = FREE_DMA_RANGES.lock();
+    for slot in free_list.iter_mut() {
+        if slot.is_none() {
+            *slot = Some((paddr.as_u64(), pages));
+            return;
+        }
     }
 }

@@ -1,5 +1,9 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const BLK_IMAGE_SIZE: usize = 64 * 1024;
+const BLK_TEST_SIGNATURE: &[u8] = b"EMBER-VIRTIO-BLK-OK";
 
 fn qemu_binary() -> PathBuf {
     if let Some(qemu) = std::env::var_os("QEMU") {
@@ -15,6 +19,15 @@ fn qemu_binary() -> PathBuf {
     }
 
     PathBuf::from("qemu-system-x86_64")
+}
+
+fn ensure_test_block_image(path: &Path) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("failed to create target directory for test disk image");
+    }
+    let mut image = vec![0u8; BLK_IMAGE_SIZE];
+    image[..BLK_TEST_SIGNATURE.len()].copy_from_slice(BLK_TEST_SIGNATURE);
+    fs::write(path, image).expect("failed to write virtio-blk test disk image");
 }
 
 fn main() {
@@ -65,6 +78,9 @@ fn main() {
         return;
     }
 
+    let blk_image = repo_root.join("target").join("virtio-blk-test.img");
+    ensure_test_block_image(&blk_image);
+
     let qemu_status = Command::new(qemu_binary())
         .arg("-M")
         .arg("microvm,x-option-roms=off,pit=off,pic=off,rtc=off,acpi=off,isa-serial=on,auto-kernel-cmdline=on")
@@ -78,6 +94,10 @@ fn main() {
         .arg("user,id=net0")
         .arg("-device")
         .arg("virtio-net-device,netdev=net0")
+        .arg("-drive")
+        .arg(format!("id=blk0,file={},format=raw,if=none", blk_image.display()))
+        .arg("-device")
+        .arg("virtio-blk-device,drive=blk0")
         .arg("-serial")
         .arg("stdio")
         .arg("-display")

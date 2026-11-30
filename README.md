@@ -23,8 +23,9 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 * **PVH `hvm_start_info` Parsing:** Validates the hypervisor boot magic (`0x336ec578`) and version, reads the injected kernel command line (`console=ttyS0 virtio_mmio.device=...`), and parses the physical RAM map while protecting PVH metadata from allocation.
 * **CPU Tables & Exception Handling:** Loads a kernel **GDT** (*Global Descriptor Table* — defines kernel code/data segments), **TSS** (*Task State Segment* — holds a dedicated 20 KiB emergency stack), and **IDT** (*Interrupt Descriptor Table* — routes CPU traps/faults) with handlers for breakpoints (`int3`), double faults, general protection faults, and page faults.
 * **Serial Console & Deadlock-Free Panic Handler:** Interrupt-safe `print!` / `println!` over `COM1` (`0x3F8`) and a re-entrancy-guarded `#[panic_handler]` that disables interrupts, forces the serial lock open if needed, prints `[KERNEL PANIC]`, and halts cleanly (`hlt`).
-* **Physical Frame Allocator, Paging & 100 KiB Kernel Heap:** `PvhFrameAllocator` allocates 4 KiB physical frames safely above low memory (< 1 MiB), `__kernel_end`, and PVH metadata; `OffsetPageTable` maps a 100 KiB heap at `0x4444_4444_0000` backed by `linked_list_allocator`, verified with `Box`, `Vec`, and `String`.
-* **Direct `microvm` Runner (`tools/make_image`):** Builds the PVH ELF with zero external Rust crates and launches QEMU `-M microvm` with a `virtio-net-device` attached so QEMU injects `virtio_mmio.device=...` into the PVH command line.
+* **Physical Frame Allocator, Paging & 1 MiB Kernel Heap:** `PvhFrameAllocator` allocates contiguous 4 KiB physical frames safely above low memory (< 1 MiB), `__kernel_end`, and PVH metadata; `OffsetPageTable` maps a 1 MiB heap at `0x4444_4444_0000` backed by `linked_list_allocator`, verified with `Box`, `Vec`, and `String`.
+* **VirtIO-MMIO Discovery (`virtio-net` & `virtio-blk`):** Parses `virtio_mmio.device=...` entries from the PVH command line (supporting both QEMU byte sizes and Firecracker `K`/`M` sizes), probes each MMIO device via `virtio-drivers`, implements a DMA `Hal` (zero-copy for identity-mapped RAM and safe bounce buffers for heap buffers), logs the `virtio-net` MAC address, and verifies `virtio-blk` sector `0` reads (`EMBER-VIRTIO-BLK-OK`).
+* **Direct `microvm` Runner (`tools/make_image`):** Builds the PVH ELF with zero external Rust crates, writes a 64 KiB test disk image in `target/virtio-blk-test.img`, and launches QEMU `-M microvm` with both `virtio-net-device` and `virtio-blk-device` attached so QEMU injects both `virtio_mmio.device=...` entries into the PVH command line.
 
 ---
 
@@ -36,17 +37,18 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 ├── rust-toolchain.toml         # Pins nightly-2026-05-22, x86_64-unknown-none, and llvm-tools-preview
 ├── kernel/
 │   ├── .cargo/config.toml      # Sets x86_64-unknown-none, static relocation, small code model, and linker.ld
-│   ├── Cargo.toml              # Kernel dependencies (uart_16550, x86_64, lazy_static, spin, linked_list_allocator)
+│   ├── Cargo.toml              # Kernel dependencies (uart_16550, x86_64, lazy_static, spin, linked_list_allocator, virtio-drivers)
 │   ├── build.rs                # Re-links kernel whenever linker.ld changes
 │   ├── linker.ld               # Links PVH ELF at 0x100000 with explicit PT_LOAD and PT_NOTE headers
 │   └── src/
 │       ├── boot.rs             # XEN_ELFNOTE_PHYS32_ENTRY note and 32->64-bit PVH trampoline (_pvh_start)
 │       ├── pvh.rs              # PVH hvm_start_info, cmdline, and memory map parser
-│       ├── main.rs             # kernel_main(start_info_addr), boot checks, heap tests, panic handler, hlt loop
+│       ├── main.rs             # kernel_main(start_info_addr), boot checks, heap + VirtIO tests, panic handler, hlt loop
 │       ├── gdt.rs              # GDT, TSS, 16-byte aligned IST double-fault stack, and segment reloads
 │       ├── interrupts.rs       # IDT handlers for breakpoint, double fault, GPF, and page fault
-│       ├── memory.rs           # OffsetPageTable setup, PVH memory summary, and PvhFrameAllocator
-│       ├── allocator.rs        # Maps 100 KiB kernel heap and initializes #[global_allocator]
+│       ├── memory.rs           # OffsetPageTable setup, PVH memory summary, PvhFrameAllocator & DMA allocator
+│       ├── allocator.rs        # Maps 1 MiB kernel heap and initializes #[global_allocator]
+│       ├── virtio.rs           # VirtIO-MMIO cmdline parser, EmberHal DMA bridge, virtio-net & virtio-blk init
 │       └── serial.rs           # Interrupt-safe COM1 (0x3F8) print! / println! macros
 └── tools/
     └── make_image/
@@ -108,23 +110,29 @@ InterruptStackFrame {
 }
 [BOOT] Returned cleanly from int3 breakpoint
 [PVH] magic=0x336ec578 version=1 memmap_entries=6
-[PVH] cmdline = "console=ttyS0 virtio_mmio.device=512@0xfeb00e00:12"
+[PVH] cmdline = "console=ttyS0 virtio_mmio.device=512@0xfeb00e00:12 virtio_mmio.device=512@0xfeb00c00:11"
 [MEM] Usable regions: 2, total usable RAM: 127 MiB (130687 KiB)
-[MEM] Frame allocator start: 0x13f000
-[HEAP] Initialized 100 KiB at 0x444444440000
+[MEM] Frame allocator start: 0x165000
+[HEAP] Initialized 1024 KiB at 0x444444440000
 [HEAP] Box<u64> = 42 at 0x444444440000
 [HEAP] Vec<usize> len=500 sum=124750
-[HEAP] String = "Ember microVM heap ready (102400 bytes)"
+[HEAP] String = "Ember microVM heap ready (1048576 bytes)"
 [HEAP] Heap allocation tests passed
+[VIRTIO] mmio@0xfeb00e00 size=512 irq=12 version=Legacy type=Network
+[VIRTIO-NET] MAC = 52:54:00:12:34:56
+[VIRTIO] mmio@0xfeb00c00 size=512 irq=11 version=Legacy type=Block
+[VIRTIO-BLK] capacity = 128 sectors (64 KiB)
+[VIRTIO-BLK] sector 0 signature = "EMBER-VIRTIO-BLK-OK" (OK)
 ```
 
 ---
 
 ## Cloud Unikernel Roadmap
 
-- [x] **Phase 1 — Ring-0 Core:** GDT/TSS/IST, IDT exception handlers, COM1 serial, frame allocator, `OffsetPageTable`, 100 KiB heap
+- [x] **Phase 1 — Ring-0 Core:** GDT/TSS/IST, IDT exception handlers, COM1 serial, frame allocator, `OffsetPageTable`, kernel heap
 - [x] **Phase 2A — PVH Direct Boot:** Linker script with `PT_NOTE` (`XEN_ELFNOTE_PHYS32_ENTRY`), 32→64-bit trampoline, `hvm_start_info` parser, QEMU `-M microvm` runner
-- [ ] **Phase 2B — APIC & VirtIO-MMIO Discovery:** Local APIC timer/EOI (PIC-free microVM), parse `virtio_mmio.device=...` from PVH `cmdline`, probe VirtIO device magic/features
-- [ ] **Phase 3 — VirtIO-Net & Zero-Copy Networking:** Virtqueue ring buffers, TX/RX packet queues, ARP/IP/UDP/TCP via `smoltcp`
-- [ ] **Phase 4 — Cooperative Async Runtime:** Interrupt-driven `Waker` executor sleeping in `hlt` between microVM I/O events
+- [x] **Phase 2B — VirtIO-MMIO Discovery & Drivers:** Parse `virtio_mmio.device=...` from PVH `cmdline`, implement `EmberHal` DMA bridge, initialize `virtio-net` & `virtio-blk`
+- [ ] **Phase 2C — `smoltcp` Networking & Live Packets:** Wire `virtio-net` into `smoltcp` (DHCP/static IP, ICMP ping, TCP echo)
+- [ ] **Phase 3 — Local APIC & Interrupt-Driven I/O:** Local APIC timer/EOI (PIC-free microVM) and VirtIO IRQ notifications
+- [ ] **Phase 4 — Cooperative Async Runtime & Zero-Copy Pools:** Interrupt-driven `Waker` executor sleeping in `hlt` with zero-copy DMA buffer pools
 - [ ] **Phase 5 — Firecracker Production Deployment:** Linux/KVM Firecracker boot verification, sub-10 ms cold boot profiling, and snapshot/restore
