@@ -113,6 +113,14 @@ pub fn poll_timers() -> usize {
     count
 }
 
+/// Returns microseconds until the earliest queued timer expires (`Some(0)` if already due).
+pub fn next_timer_delay_us() -> Option<u64> {
+    let now = now_us();
+    let timers = TIMERS.lock();
+    let min_deadline = timers.iter().map(|entry| entry.deadline_us).min()?;
+    Some(min_deadline.saturating_sub(now))
+}
+
 /// Returns `true` if any timer deadlines are still waiting in the queue.
 #[allow(dead_code)]
 pub fn has_pending_timers() -> bool {

@@ -155,10 +155,9 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     // Clear any pre-IRQ VirtIO status (e.g., from selftest ping) before edge-triggered routing.
     let _ = virtio::ack_net_interrupt_from_isr();
     apic::route_ioapic_irq(net_irq, apic::VIRTIO_NET_VECTOR, apic_info.lapic_id);
-    apic::start_periodic_timer(1_000_000);
     let apic_us = time::now_us().saturating_sub(t_apic);
     println!(
-        "[APIC] LAPIC@{:#x} (id={}, ver={:#x}) + IOAPIC@{:#x} ready (virtio-net gsi={} -> vec={:#x}, timer -> vec={:#x})",
+        "[APIC] LAPIC@{:#x} (id={}, ver={:#x}) + IOAPIC@{:#x} ready (virtio-net gsi={} -> vec={:#x}, tickless timer -> vec={:#x})",
         apic_info.lapic_base,
         apic_info.lapic_id,
         apic_info.lapic_version,

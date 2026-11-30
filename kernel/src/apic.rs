@@ -30,8 +30,8 @@ const LAPIC_REG_TIMER_DCR: u64 = 0x3E0;
 
 const LAPIC_SVR_SW_ENABLE: u32 = 1 << 8;
 const LAPIC_LVT_MASKED: u32 = 1 << 16;
-const LAPIC_TIMER_PERIODIC: u32 = 1 << 17;
-const LAPIC_TIMER_DIV_16: u32 = 0x3;
+const LAPIC_TIMER_DIV_128: u32 = 0xB;
+const APIC_BUS_TICKS_PER_US: u64 = 8; // ~1 GHz / 128 divider = 7.8125 ticks/us
 
 // IOAPIC MMIO registers.
 const IOAPIC_REGSEL_OFFSET: u64 = 0x00;
@@ -132,27 +132,29 @@ pub fn init() -> ApicInfo {
     }
 }
 
-/// Starts the periodic LAPIC timer delivering interrupts on `LAPIC_TIMER_VECTOR`.
-pub fn start_periodic_timer(initial_count: u32) {
+/// Arms the Local APIC timer in tickless one-shot mode for approximately `delay_us`.
+pub fn arm_oneshot_timer_us(delay_us: u64) {
     let lapic_base = LAPIC_BASE_ADDR.load(Ordering::Acquire);
+    let ticks = delay_us
+        .saturating_mul(APIC_BUS_TICKS_PER_US)
+        .clamp(1, u32::MAX as u64) as u32;
     unsafe {
-        lapic_write(lapic_base, LAPIC_REG_TIMER_DCR, LAPIC_TIMER_DIV_16);
-        lapic_write(
-            lapic_base,
-            LAPIC_REG_LVT_TIMER,
-            LAPIC_TIMER_PERIODIC | (LAPIC_TIMER_VECTOR as u32),
-        );
-        lapic_write(lapic_base, LAPIC_REG_TIMER_ICR, initial_count);
+        lapic_write(lapic_base, LAPIC_REG_TIMER_DCR, LAPIC_TIMER_DIV_128);
+        lapic_write(lapic_base, LAPIC_REG_LVT_TIMER, LAPIC_TIMER_VECTOR as u32);
+        lapic_write(lapic_base, LAPIC_REG_TIMER_ICR, ticks);
     }
 }
 
 /// Stops and masks the LAPIC timer.
-#[allow(dead_code)]
 pub fn stop_timer() {
     let lapic_base = LAPIC_BASE_ADDR.load(Ordering::Acquire);
     unsafe {
         lapic_write(lapic_base, LAPIC_REG_TIMER_ICR, 0);
-        lapic_write(lapic_base, LAPIC_REG_LVT_TIMER, LAPIC_LVT_MASKED);
+        lapic_write(
+            lapic_base,
+            LAPIC_REG_LVT_TIMER,
+            LAPIC_LVT_MASKED | (LAPIC_TIMER_VECTOR as u32),
+        );
     }
 }
 

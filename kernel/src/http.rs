@@ -7,7 +7,7 @@ use core::task::Poll;
 
 use crate::executor::Executor;
 use crate::net::AsyncTcpSocket;
-use crate::{allocator, initfs, interrupts, net, println, time, virtio, wasm};
+use crate::{allocator, executor, initfs, interrupts, net, println, time, virtio, wasm};
 
 pub const NUM_WORKERS: usize = 4;
 const HTTP_PORT: u16 = 80;
@@ -308,11 +308,12 @@ fn build_metrics_response(req_id: u64, close: bool) -> Vec<u8> {
     let alloc_stats = allocator::stats();
     let wasm_stats = wasm::stats();
     let irq_stats = interrupts::irq_stats();
+    let idle_stats = executor::idle_stats();
     let boot_ready_us = BOOT_READY_US.load(Ordering::Relaxed);
     let initfs_files = initfs::file_count();
 
     let body = format!(
-        "{{\"uptime_ms\":{},\"boot_ready_us\":{},\"requests_served\":{},\"workers\":{},\"initfs_files\":{},\"wasm_loaded\":{},\"wasm_compiled\":{},\"wasm_compile_us\":{},\"wasm_invocations\":{},\"wasm_traps\":{},\"wasm_fuel_consumed\":{},\"wasm_host_calls\":{},\"virtio_net_irqs\":{},\"lapic_timer_irqs\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
+        "{{\"uptime_ms\":{},\"boot_ready_us\":{},\"requests_served\":{},\"workers\":{},\"initfs_files\":{},\"wasm_loaded\":{},\"wasm_compiled\":{},\"wasm_compile_us\":{},\"wasm_invocations\":{},\"wasm_traps\":{},\"wasm_fuel_consumed\":{},\"wasm_host_calls\":{},\"virtio_net_irqs\":{},\"lapic_timer_irqs\":{},\"idle_halts\":{},\"idle_halt_us\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
         time::now_ms(),
         boot_ready_us,
         req_id,
@@ -327,6 +328,8 @@ fn build_metrics_response(req_id: u64, close: bool) -> Vec<u8> {
         wasm_stats.host_calls,
         irq_stats.virtio_net_irqs,
         irq_stats.lapic_timer_irqs,
+        idle_stats.idle_halts,
+        idle_stats.idle_halt_us,
         net_stats.rx_packets,
         net_stats.tx_packets,
         net_stats.rx_bytes,
@@ -348,6 +351,7 @@ fn build_prometheus_response(req_id: u64, close: bool) -> Vec<u8> {
     let alloc_stats = allocator::stats();
     let wasm_stats = wasm::stats();
     let irq_stats = interrupts::irq_stats();
+    let idle_stats = executor::idle_stats();
     let boot_ready_us = BOOT_READY_US.load(Ordering::Relaxed);
     let initfs_files = initfs::file_count();
 
@@ -357,6 +361,8 @@ fn build_prometheus_response(req_id: u64, close: bool) -> Vec<u8> {
          # TYPE ember_http_requests_total counter\nember_http_requests_total {}\n\
          # TYPE ember_virtio_net_irqs_total counter\nember_virtio_net_irqs_total {}\n\
          # TYPE ember_lapic_timer_irqs_total counter\nember_lapic_timer_irqs_total {}\n\
+         # TYPE ember_idle_halts_total counter\nember_idle_halts_total {}\n\
+         # TYPE ember_idle_halt_us_total counter\nember_idle_halt_us_total {}\n\
          # TYPE ember_net_rx_packets_total counter\nember_net_rx_packets_total {}\n\
          # TYPE ember_net_tx_packets_total counter\nember_net_tx_packets_total {}\n\
          # TYPE ember_dma_zero_copy_shares_total counter\nember_dma_zero_copy_shares_total {}\n\
@@ -373,6 +379,8 @@ fn build_prometheus_response(req_id: u64, close: bool) -> Vec<u8> {
         req_id,
         irq_stats.virtio_net_irqs,
         irq_stats.lapic_timer_irqs,
+        idle_stats.idle_halts,
+        idle_stats.idle_halt_us,
         net_stats.rx_packets,
         net_stats.tx_packets,
         dma_zero_copy_shares,

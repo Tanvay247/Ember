@@ -11,10 +11,27 @@ use core::task::Poll;
 use core::task::{Context, RawWaker, RawWakerVTable, Waker};
 use spin::Mutex;
 
-use crate::time;
+use crate::{apic, interrupts, net, time};
 
 static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
+static IDLE_HALTS: AtomicU64 = AtomicU64::new(0);
+static IDLE_HALT_US: AtomicU64 = AtomicU64::new(0);
 static READY_QUEUE: Mutex<ReadyQueue> = Mutex::new(ReadyQueue::new());
+
+/// Lock-free CPU idle halt telemetry.
+#[derive(Debug, Clone, Copy)]
+pub struct IdleStats {
+    pub idle_halts: u64,
+    pub idle_halt_us: u64,
+}
+
+/// Returns current idle halt count and cumulative microseconds spent in `hlt`.
+pub fn idle_stats() -> IdleStats {
+    IdleStats {
+        idle_halts: IDLE_HALTS.load(Ordering::Relaxed),
+        idle_halt_us: IDLE_HALT_US.load(Ordering::Relaxed),
+    }
+}
 
 struct Task {
     #[allow(dead_code)]
@@ -162,39 +179,45 @@ impl Executor {
         READY_QUEUE.lock().enqueue(task);
     }
 
+    /// Dequeues and polls one ready-queue batch, returning how many tasks ran.
+    fn poll_ready_batch(&mut self) -> usize {
+        let batch = READY_QUEUE.lock().len();
+        let mut polled = 0usize;
+
+        for _ in 0..batch {
+            let Some(task) = READY_QUEUE.lock().dequeue() else {
+                break;
+            };
+            polled += 1;
+
+            // SAFETY: Cooperative single-core polling guarantees only one mutable borrow
+            // of `task.future` at a time.
+            let future_slot = unsafe { &mut *task.future.get() };
+            let Some(future) = future_slot.as_mut() else {
+                continue;
+            };
+
+            let waker = make_waker(Arc::clone(&task));
+            let mut cx = Context::from_waker(&waker);
+            if future.as_mut().poll(&mut cx).is_ready() {
+                *future_slot = None;
+                task.completed.store(true, Ordering::Release);
+                self.active_tasks -= 1;
+            }
+        }
+
+        polled
+    }
+
     /// Drives `poll_io()`, expired timers, and ready tasks until all spawned tasks complete.
     #[cfg(feature = "selftest")]
     pub fn run_until_complete_with<F: FnMut()>(&mut self, mut poll_io: F) {
         while self.active_tasks > 0 {
             poll_io();
             time::poll_timers();
+            let polled = self.poll_ready_batch();
 
-            let batch = READY_QUEUE.lock().len();
-            let mut polled_any = false;
-
-            for _ in 0..batch {
-                let Some(task) = READY_QUEUE.lock().dequeue() else {
-                    break;
-                };
-                polled_any = true;
-
-                // SAFETY: Cooperative single-core polling guarantees only one mutable borrow
-                // of `task.future` at a time.
-                let future_slot = unsafe { &mut *task.future.get() };
-                let Some(future) = future_slot.as_mut() else {
-                    continue;
-                };
-
-                let waker = make_waker(Arc::clone(&task));
-                let mut cx = Context::from_waker(&waker);
-                if future.as_mut().poll(&mut cx).is_ready() {
-                    *future_slot = None;
-                    task.completed.store(true, Ordering::Release);
-                    self.active_tasks -= 1;
-                }
-            }
-
-            if !polled_any && self.active_tasks > 0 {
+            if polled == 0 && self.active_tasks > 0 {
                 core::hint::spin_loop();
             }
         }
@@ -206,40 +229,69 @@ impl Executor {
         self.run_until_complete_with(|| {});
     }
 
-    /// Continuously drives `poll_io()`, expired timers, and ready tasks forever.
-    pub fn run_forever_with<F: FnMut()>(&mut self, mut poll_io: F) -> ! {
+    /// Continuously drives `poll_io()`, timers, and ready tasks with adaptive `sti; hlt` idle sleep.
+    pub fn run_forever_with<F: FnMut() -> bool>(&mut self, mut poll_io: F) -> ! {
+        const ADAPTIVE_SPIN_ITERS: u32 = 64;
+        const MIN_ONESHOT_TIMER_US: u64 = 500;
+        let mut idle_spins: u32 = 0;
+
         loop {
-            poll_io();
-            time::poll_timers();
+            let io_did_work = poll_io();
+            let woken_timers = time::poll_timers();
+            let polled_tasks = self.poll_ready_batch();
 
-            let batch = READY_QUEUE.lock().len();
-            let mut polled_any = false;
-
-            for _ in 0..batch {
-                let Some(task) = READY_QUEUE.lock().dequeue() else {
-                    break;
-                };
-                polled_any = true;
-
-                // SAFETY: Cooperative single-core polling guarantees only one mutable borrow
-                // of `task.future` at a time.
-                let future_slot = unsafe { &mut *task.future.get() };
-                let Some(future) = future_slot.as_mut() else {
-                    continue;
-                };
-
-                let waker = make_waker(Arc::clone(&task));
-                let mut cx = Context::from_waker(&waker);
-                if future.as_mut().poll(&mut cx).is_ready() {
-                    *future_slot = None;
-                    task.completed.store(true, Ordering::Release);
-                    self.active_tasks -= 1;
-                }
+            if io_did_work || woken_timers > 0 || polled_tasks > 0 {
+                idle_spins = 0;
+                continue;
             }
 
-            if !polled_any {
+            idle_spins = idle_spins.saturating_add(1);
+            if idle_spins < ADAPTIVE_SPIN_ITERS {
                 core::hint::spin_loop();
+                continue;
             }
+
+            let next_delay_us = match (time::next_timer_delay_us(), net::poll_delay_us()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if next_delay_us == Some(0) {
+                idle_spins = 0;
+                continue;
+            }
+
+            // Re-check pending IRQ and ready queue with interrupts disabled before sleeping.
+            x86_64::instructions::interrupts::disable();
+            let has_pending_work =
+                interrupts::peek_net_irq_pending() || READY_QUEUE.lock().len() > 0;
+            if has_pending_work {
+                x86_64::instructions::interrupts::enable();
+                idle_spins = 0;
+                continue;
+            }
+
+            if let Some(delay_us) = next_delay_us {
+                apic::arm_oneshot_timer_us(delay_us.max(MIN_ONESHOT_TIMER_US));
+            } else {
+                apic::stop_timer();
+            }
+
+            let halt_start_us = time::now_us();
+            // SAFETY: Interrupts are disabled (IF=0) and no spinlocks are held.
+            // x86_64 guarantees the interrupt shadow of `sti` defers IRQ delivery until
+            // `hlt` begins executing, preventing lost wakeups. Omit `preserves_flags`
+            // because `sti` modifies RFLAGS.IF.
+            unsafe {
+                core::arch::asm!("sti", "hlt", options(nomem, nostack));
+            }
+            apic::stop_timer();
+
+            let halt_elapsed_us = time::now_us().saturating_sub(halt_start_us);
+            IDLE_HALTS.fetch_add(1, Ordering::Relaxed);
+            IDLE_HALT_US.fetch_add(halt_elapsed_us, Ordering::Relaxed);
+            idle_spins = 0;
         }
     }
 }

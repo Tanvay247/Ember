@@ -4,7 +4,7 @@ use core::future::poll_fn;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
-use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
 #[cfg(feature = "selftest")]
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -418,15 +418,27 @@ pub fn run_ping_test() {
     stack.sockets.remove(icmp_handle);
 }
 
-/// Polls the `smoltcp` interface once and immediately releases `NET_STACK`.
-pub fn poll() {
-    let _ = crate::interrupts::take_net_irq_pending();
+/// Polls the `smoltcp` interface once, returning `true` if network activity occurred.
+pub fn poll() -> bool {
+    let had_irq = crate::interrupts::take_net_irq_pending();
     let mut guard = NET_STACK.lock();
-    if let Some(stack) = guard.as_mut() {
-        stack
-            .iface
-            .poll(time::smoltcp_now(), &mut stack.device, &mut stack.sockets);
-    }
+    let Some(stack) = guard.as_mut() else {
+        return had_irq;
+    };
+    let res = stack
+        .iface
+        .poll(time::smoltcp_now(), &mut stack.device, &mut stack.sockets);
+    had_irq || res != PollResult::None
+}
+
+/// Returns the delay until `smoltcp` next expects a protocol timeout or timer poll.
+pub fn poll_delay_us() -> Option<u64> {
+    let mut guard = NET_STACK.lock();
+    let stack = guard.as_mut()?;
+    stack
+        .iface
+        .poll_delay(time::smoltcp_now(), &stack.sockets)
+        .map(|d| d.total_micros())
 }
 
 /// Allocates a new `tcp::Socket` with the requested RX/TX capacities and registers it.

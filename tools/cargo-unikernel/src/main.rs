@@ -53,6 +53,10 @@ enum Subcommand {
     TestWx {
         assets: PathBuf,
     },
+    TestIdle {
+        port: u16,
+        assets: PathBuf,
+    },
 }
 
 fn qemu_binary() -> PathBuf {
@@ -502,18 +506,15 @@ fn run_interactive(kernel_elf: &Path, initfs_img: &Path, port: u16) {
     }
 }
 
-fn run_benchmark(
+fn spawn_and_wait_http_ready(
     kernel_elf: &Path,
-    elf_bytes: u64,
     initfs_img: &Path,
     port: u16,
-    total_requests: usize,
-    concurrency: usize,
-    expected_initfs_files: usize,
-    selftest: bool,
+) -> (
+    std::process::Child,
+    Vec<String>,
+    std::thread::JoinHandle<String>,
 ) {
-    assert!(concurrency > 0 && total_requests >= concurrency);
-
     let mut child = spawn_qemu_args(kernel_elf, initfs_img, port)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -568,6 +569,24 @@ fn run_benchmark(
         let _ = reader.read_to_string(&mut drained);
         drained
     });
+
+    (child, startup_log, drain_handle)
+}
+
+fn run_benchmark(
+    kernel_elf: &Path,
+    elf_bytes: u64,
+    initfs_img: &Path,
+    port: u16,
+    total_requests: usize,
+    concurrency: usize,
+    expected_initfs_files: usize,
+    selftest: bool,
+) {
+    assert!(concurrency > 0 && total_requests >= concurrency);
+
+    let (mut child, startup_log, drain_handle) =
+        spawn_and_wait_http_ready(kernel_elf, initfs_img, port);
 
     println!("=== QEMU Startup Log ===");
     for line in &startup_log {
@@ -721,6 +740,8 @@ fn run_benchmark(
             && prom_body.contains("ember_dma_bounce_copies_total 0")
             && prom_body.contains("ember_virtio_net_irqs_total")
             && prom_body.contains("ember_lapic_timer_irqs_total")
+            && prom_body.contains("ember_idle_halts_total")
+            && prom_body.contains("ember_idle_halt_us_total")
             && prom_body.contains(&expected_prom_initfs)
             && prom_body.contains("ember_wasm_compile_us")
             && prom_body.contains("ember_wasm_invocations_total 2")
@@ -765,8 +786,11 @@ fn run_benchmark(
     let wasm_host_calls = extract_json_u64(metrics_body, "wasm_host_calls").unwrap_or(0);
     let virtio_net_irqs = extract_json_u64(metrics_body, "virtio_net_irqs").unwrap_or(0);
     let lapic_timer_irqs = extract_json_u64(metrics_body, "lapic_timer_irqs").unwrap_or(0);
+    let idle_halts = extract_json_u64(metrics_body, "idle_halts").unwrap_or(0);
+    let idle_halt_us = extract_json_u64(metrics_body, "idle_halt_us").unwrap_or(0);
     let cold_start_ms = boot_ready_us as f64 / 1000.0;
     let wasm_compile_ms = wasm_compile_us as f64 / 1000.0;
+    let idle_halt_ms = idle_halt_us as f64 / 1000.0;
     let elf_kib = elf_bytes as f64 / 1024.0;
     let mode = if selftest { "selftest" } else { "production" };
 
@@ -781,7 +805,7 @@ fn run_benchmark(
         }
     }
 
-    println!("\n=== Phase 9A Benchmark Summary (QEMU microvm TCG, mode={mode}) ===");
+    println!("\n=== Phase 9B Benchmark Summary (QEMU microvm TCG, mode={mode}) ===");
     println!("ELF size:     {elf_kib:.1} KiB ({elf_bytes} bytes)");
     println!("Cold-start:   {cold_start_ms:.3} ms (boot_ready_us={boot_ready_us})");
     println!("WASM compile: {wasm_compile_ms:.3} ms (lazy first request, wasm_compile_us={wasm_compile_us})");
@@ -790,6 +814,7 @@ fn run_benchmark(
     println!("Throughput:   {:.1} req/s", rps);
     println!("Latency:      p50={p50_ms:.2} ms, p99={p99_ms:.2} ms");
     println!("IRQs:         virtio_net={virtio_net_irqs}, lapic_timer={lapic_timer_irqs}");
+    println!("Idle:         halts={idle_halts}, halted={idle_halt_ms:.2} ms");
     println!("Static OK:    /static/index.html ({}B), /static/config.json ({}B)", index_body.len(), config_body.len());
     println!("WASM GET:     /wasm?a=19&b=23 -> {wasm_body}");
     println!("WASM POST:    /wasm -> {wasm_post_body}");
@@ -815,15 +840,14 @@ fn run_benchmark(
         || wasm_host_calls < 2
         || wasm_traps < 1
         || virtio_net_irqs == 0
-        || lapic_timer_irqs == 0
     {
         eprintln!(
-            "FAIL: invalid telemetry (dma_zc={dma_zc}, dma_bounce={dma_bounce}, boot_ready_us={boot_ready_us}, wasm_compile_us={wasm_compile_us}, initfs_files={initfs_files}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps}, virtio_net_irqs={virtio_net_irqs}, lapic_timer_irqs={lapic_timer_irqs})"
+            "FAIL: invalid telemetry (dma_zc={dma_zc}, dma_bounce={dma_bounce}, boot_ready_us={boot_ready_us}, wasm_compile_us={wasm_compile_us}, initfs_files={initfs_files}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps}, virtio_net_irqs={virtio_net_irqs})"
         );
         std::process::exit(1);
     }
     println!(
-        "\nPASS: 100% zero-copy DMA + hardware IRQs + Rust-WASM guest verified (dma_zero_copy_shares={dma_zc}, dma_bounce_copies=0, virtio_net_irqs={virtio_net_irqs}, lapic_timer_irqs={lapic_timer_irqs}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps})"
+        "\nPASS: 100% zero-copy DMA + hardware IRQs + Rust-WASM guest verified (dma_zero_copy_shares={dma_zc}, dma_bounce_copies=0, virtio_net_irqs={virtio_net_irqs}, lapic_timer_irqs={lapic_timer_irqs}, idle_halts={idle_halts}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps})"
     );
 }
 
@@ -1075,6 +1099,145 @@ fn run_wx_test(kernel_elf: &Path, initfs_img: &Path) {
     );
 }
 
+fn parse_ps_cputime_ms(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    let (hours, mins, secs_str) = match parts.as_slice() {
+        [m, s] => (0u64, m.parse::<u64>().ok()?, *s),
+        [h, m, s] => (h.parse::<u64>().ok()?, m.parse::<u64>().ok()?, *s),
+        _ => return None,
+    };
+
+    let (whole_s, frac_ms) = if let Some((s, frac)) = secs_str.split_once('.') {
+        let secs = s.parse::<u64>().ok()?;
+        let digits: String = frac.chars().take(3).collect();
+        let padded = format!("{digits:0<3}");
+        let ms = padded.parse::<u64>().ok()?;
+        (secs, ms)
+    } else {
+        (secs_str.parse::<u64>().ok()?, 0u64)
+    };
+
+    Some(hours * 3_600_000 + mins * 60_000 + whole_s * 1_000 + frac_ms)
+}
+
+fn sample_process_cpu_ms(pid: u32) -> Option<u64> {
+    let output = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "time="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_ps_cputime_ms(&text)
+}
+
+fn run_idle_test(kernel_elf: &Path, elf_bytes: u64, initfs_img: &Path, port: u16) {
+    const IDLE_SLEEP_MS: u64 = 1500;
+
+    let (mut child, startup_log, drain_handle) =
+        spawn_and_wait_http_ready(kernel_elf, initfs_img, port);
+
+    println!("=== QEMU Startup Log ===");
+    for line in &startup_log {
+        println!("{line}");
+    }
+
+    let m0_resp = http_get(port, "/metrics").expect("initial /metrics failed");
+    let (_, m0_body) = split_response(&m0_resp);
+    let m0_body = m0_body.trim();
+
+    let u0 = extract_json_u64(m0_body, "uptime_ms").unwrap_or(0);
+    let h0 = extract_json_u64(m0_body, "idle_halts").unwrap_or(0);
+    let hu0 = extract_json_u64(m0_body, "idle_halt_us").unwrap_or(0);
+    let v0 = extract_json_u64(m0_body, "virtio_net_irqs").unwrap_or(0);
+    let lt0 = extract_json_u64(m0_body, "lapic_timer_irqs").unwrap_or(0);
+
+    let pid = child.id();
+    let cpu0 = sample_process_cpu_ms(pid);
+    let t0 = Instant::now();
+    std::thread::sleep(Duration::from_millis(IDLE_SLEEP_MS));
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let cpu1 = sample_process_cpu_ms(pid);
+
+    let m1_resp = http_get(port, "/metrics").expect("post-idle /metrics failed");
+    let (_, m1_body) = split_response(&m1_resp);
+    let m1_body = m1_body.trim();
+
+    let health_resp = http_get(port, "/health").expect("post-idle /health failed");
+    let (health_hdr, health_body) = split_response(&health_resp);
+    let health_body = health_body.trim();
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = drain_handle.join();
+
+    let u1 = extract_json_u64(m1_body, "uptime_ms").unwrap_or(0);
+    let h1 = extract_json_u64(m1_body, "idle_halts").unwrap_or(0);
+    let hu1 = extract_json_u64(m1_body, "idle_halt_us").unwrap_or(0);
+    let v1 = extract_json_u64(m1_body, "virtio_net_irqs").unwrap_or(0);
+    let lt1 = extract_json_u64(m1_body, "lapic_timer_irqs").unwrap_or(0);
+    let dma_bounce = extract_json_u64(m1_body, "dma_bounce_copies").unwrap_or(u64::MAX);
+
+    let delta_uptime_ms = u1.saturating_sub(u0);
+    let delta_halts = h1.saturating_sub(h0);
+    let delta_halt_us = hu1.saturating_sub(hu0);
+    let delta_net_irqs = v1.saturating_sub(v0);
+    let delta_timer_irqs = lt1.saturating_sub(lt0);
+
+    let halt_pct = if delta_uptime_ms > 0 {
+        (delta_halt_us as f64 / (delta_uptime_ms as f64 * 1000.0)) * 100.0
+    } else {
+        0.0
+    };
+    let cpu_ms = match (cpu0, cpu1) {
+        (Some(a), Some(b)) => b.saturating_sub(a),
+        _ => 0,
+    };
+    let cpu_pct = (cpu_ms as f64 / elapsed_ms.max(1) as f64) * 100.0;
+    let elf_kib = elf_bytes as f64 / 1024.0;
+
+    println!("\n=== Phase 9B Idle Sleep Summary (QEMU microvm TCG) ===");
+    println!("ELF size:              {elf_kib:.1} KiB ({elf_bytes} bytes)");
+    println!("Idle window:           {elapsed_ms} ms");
+    println!("Guest uptime delta:    {delta_uptime_ms} ms");
+    println!(
+        "Guest hlt time:        {:.2} ms ({halt_pct:.1}% halted across {delta_halts} halts)",
+        delta_halt_us as f64 / 1000.0
+    );
+    println!(
+        "IRQs during idle+wake: virtio_net=+{delta_net_irqs}, lapic_timer=+{delta_timer_irqs}"
+    );
+    println!("Host QEMU CPU delta:   {cpu_ms} ms ({cpu_pct:.1}% of 1 core)");
+    println!("Post-idle /health:     200 OK {health_body}");
+
+    let halt_pct_int = if delta_uptime_ms > 0 {
+        (delta_halt_us * 100) / (delta_uptime_ms * 1000)
+    } else {
+        0
+    };
+
+    assert!(
+        health_hdr.starts_with("HTTP/1.1 200 OK") && health_body.contains("\"status\":\"ok\""),
+        "unexpected post-idle /health response: {health_resp:?}"
+    );
+    if delta_halts == 0 || delta_uptime_ms == 0 || halt_pct_int < 80 || dma_bounce != 0 || delta_net_irqs == 0 {
+        eprintln!(
+            "FAIL: idle sleep check failed (delta_halts={delta_halts}, delta_uptime_ms={delta_uptime_ms}, halt_pct={halt_pct:.1}%, dma_bounce={dma_bounce}, delta_net_irqs={delta_net_irqs})"
+        );
+        std::process::exit(1);
+    }
+
+    println!(
+        "\nPASS: Tickless sti;hlt idle sleep verified ({halt_pct:.1}% guest halted, host CPU {cpu_pct:.1}%, instant VirtIO IRQ wakeup)!"
+    );
+}
+
 fn next_arg_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
     *i += 1;
     args.get(*i)
@@ -1097,7 +1260,8 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
                bench           [--selftest] [--no-guest-build] [--port 8080] [--requests 200] [--concurrency 4]\n\
                package         [--release] [--selftest] [--no-guest-build] [--out dist] [--assets dir]\n\
                test-guard-page [--assets dir]                                                   Verify stack guard page #PF IST trap\n\
-               test-wx         [--assets dir]                                                   Verify hardware W^X (RO + NX)"
+               test-wx         [--assets dir]                                                   Verify hardware W^X (RO + NX)\n\
+               test-idle       [--port 8080] [--assets dir]                                     Verify tickless sti;hlt idle sleep"
         );
         std::process::exit(0);
     }
@@ -1106,7 +1270,7 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
     let (cmd_name, rest): (&str, &[String]) = match raw_args.first().map(String::as_str) {
         Some(
             cmd @ ("build" | "build-guest" | "run" | "bench" | "package" | "test-guard-page"
-            | "test-wx"),
+            | "test-wx" | "test-idle"),
         ) => (cmd, &raw_args[1..]),
         Some("--elf-only") => ("build", &raw_args[1..]),
         Some("--bench") => ("bench", &raw_args[1..]),
@@ -1181,6 +1345,7 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
         },
         "test-guard-page" => Subcommand::TestGuardPage { assets },
         "test-wx" => Subcommand::TestWx { assets },
+        "test-idle" => Subcommand::TestIdle { port, assets },
         _ => unreachable!(),
     }
 }
@@ -1268,6 +1433,14 @@ fn main() {
             let initfs_img = root.join("target").join("initfs.img");
             pack_initfs(&assets_dir, &initfs_img);
             run_wx_test(&kernel_elf, &initfs_img);
+        }
+        Subcommand::TestIdle { port, assets } => {
+            let _ = build_wasm_guest(&root);
+            let (kernel_elf, elf_bytes) = build_kernel(&root, true, &[]);
+            let assets_dir = resolve_path(&root, &assets);
+            let initfs_img = root.join("target").join("initfs.img");
+            pack_initfs(&assets_dir, &initfs_img);
+            run_idle_test(&kernel_elf, elf_bytes, &initfs_img, port);
         }
     }
 }

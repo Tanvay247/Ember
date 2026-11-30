@@ -21,16 +21,16 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 
 * **PVH Direct Boot ELF (`XEN_ELFNOTE_PHYS32_ENTRY`):** Custom linker script (`kernel/linker.ld`) emits a `PT_NOTE` program header pointing to `_pvh_start` at physical address `0x100000` (1 MiB). The 32-to-64-bit bootstrap trampoline zeroes `.bss`, builds 2 MiB-page identity-mapped tables for the first 4 GiB (covering RAM and high MMIO addresses like `0xfeb00e00`), enables Long Mode, and calls `kernel_main(start_info_addr)`.
 * **PVH `hvm_start_info` Parsing:** Validates the hypervisor boot magic (`0x336ec578`) and version, reads the injected kernel command line (`console=ttyS0 virtio_mmio.device=...`), and parses the physical RAM map while protecting PVH metadata from allocation.
-* **CPU Tables, APIC/IOAPIC Hardware Interrupts, Strict W^X & Guard Page (`EFER.NXE` + `CR0.WP`):** Loads a kernel **GDT** (*Global Descriptor Table* — defines kernel code/data segments), **TSS** (*Task State Segment* — holds separate 20 KiB emergency IST stacks for double faults and page faults), and **IDT** (*Interrupt Descriptor Table* — routes CPU traps/faults plus hardware IRQs on vectors `0x30` `virtio-net`, `0x31` LAPIC timer, and `0xFF` spurious). [`kernel/src/apic.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/apic.rs) configures the xAPIC Local APIC (`0xfee0_0000`) and IOAPIC (`0xfec0_0000`) so `virtio-net` GSIs deliver lock-free interrupts (`InterruptStatus`/`InterruptACK` + LAPIC EOI) without holding kernel spinlocks. At early boot, [`kernel/src/memory.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/memory.rs) enables `IA32_EFER.NXE` and `CR0.WP`, splits kernel 2 MiB huge pages into 4 KiB PTEs, and enforces **W^X** (*Write XOR Execute*): `.text` (`R+X`), `.rodata`/`.got`/`.note.Xen` (`R+NX`), `.data`/`.bss`/4 MiB heap (`R+W+NX`), plus an unmapped 4 KiB boot stack **guard page** so stack overflows and W^X violations trap cleanly onto the `#PF` IST stack.
+* **CPU Tables, APIC/IOAPIC Hardware Interrupts, Strict W^X & Guard Page (`EFER.NXE` + `CR0.WP`):** Loads a kernel **GDT** (*Global Descriptor Table* — defines kernel code/data segments), **TSS** (*Task State Segment* — holds separate 20 KiB emergency IST stacks for double faults and page faults), and **IDT** (*Interrupt Descriptor Table* — routes CPU traps/faults plus hardware IRQs on vectors `0x30` `virtio-net`, `0x31` tickless one-shot LAPIC timer, and `0xFF` spurious). [`kernel/src/apic.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/apic.rs) configures the xAPIC Local APIC (`0xfee0_0000`) and IOAPIC (`0xfec0_0000`) so `virtio-net` GSIs deliver lock-free interrupts (`InterruptStatus`/`InterruptACK` + LAPIC EOI) without holding kernel spinlocks. At early boot, [`kernel/src/memory.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/memory.rs) enables `IA32_EFER.NXE` and `CR0.WP`, splits kernel 2 MiB huge pages into 4 KiB PTEs, and enforces **W^X** (*Write XOR Execute*): `.text` (`R+X`), `.rodata`/`.got`/`.note.Xen` (`R+NX`), `.data`/`.bss`/4 MiB heap (`R+W+NX`), plus an unmapped 4 KiB boot stack **guard page** so stack overflows and W^X violations trap cleanly onto the `#PF` IST stack.
 * **Serial Console & Deadlock-Free Panic Handler:** Interrupt-safe `print!` / `println!` over `COM1` (`0x3F8`) and a re-entrancy-guarded `#[panic_handler]` that disables interrupts, forces the serial lock open if needed, prints `[KERNEL PANIC]`, and halts cleanly (`hlt`).
 * **Physical Frame Allocator, Paging & 4 MiB Hybrid Slab+Fallback Heap:** `PvhFrameAllocator` allocates contiguous 4 KiB physical frames safely above low memory (< 1 MiB), `__kernel_end`, and PVH metadata; `OffsetPageTable` maps a 4 MiB heap at `0x4444_4444_0000` backed by `HybridAllocator` (fast fixed-size `16..=2048`-byte **slab** free-lists — pre-sliced object buckets for small allocations — paired with `linked_list_allocator::Heap` fallback and lock-free `allocator::stats()` telemetry).
 * **VirtIO-MMIO Discovery & Zero-Copy DMA (`VirtIONetRaw` & `virtio-blk`):** Parses `virtio_mmio.device=...` entries from the PVH command line, probes each MMIO device via `virtio-drivers`, and tracks **DMA** (*Direct Memory Access* — hardware reading/writing RAM directly without the CPU copying bytes) stats (`virtio::dma_stats()`). Network I/O runs over **`VirtIONetRaw`** backed by a 64-byte cache-line-aligned **`PacketPool`** (`32 RX + 32 TX` 2048-byte ring slots in 128 KiB of contiguous `< 4 GiB` identity-mapped RAM), so **every network packet uses zero-copy DMA (`dma_bounce_copies == 0`)** without temporary bounce buffers. `virtio-blk` checks the `EMBERFS1` header on sector `0` at boot using safe bounce buffering for heap buffers.
 * **Read-Only `initfs` (`EMBERFS1`) Block Filesystem:** At boot, [`kernel/src/initfs.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/initfs.rs) reads an immutable flat filesystem (`EMBERFS1` — 512-byte superblock, up to 16 64-byte directory entries, and sector-aligned payloads) from `virtio-blk` into RAM once so `GET /static/<filename>` serves assets with zero disk I/O per request.
 * **Embedded `#![no_std]` WebAssembly (`wasmi` 2.0) Workload Runner & Rust Guest SDK:** [`kernel/src/wasm.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/wasm.rs) checks the `/handler.wasm` magic/version header (`\0asm\x01\0\0\0`) in microseconds at boot and lazily compiles the module once on the first WASM request (`wasmi` `2.0` with `prefer-btree-collections`, `validate`, and `portable-dispatch`), keeping sub-10 ms HTTP cold-starts while wiring Ember's `"ember"` host imports (`ember_uptime_ms`, `ember_log`) and executing requests with **fuel metering** and a `128 KiB` `ResourceLimiter`.
 * **Zero-Copy `smoltcp` IPv4/ARP/ICMP Networking:** `ZeroCopyNetDriver` connects `VirtIONetRaw` + `PacketPool` straight into `smoltcp` (`10.0.2.15/24`, gateway `10.0.2.2`), pre-posts all 32 RX DMA slots, reclaims completed TX slots lock-free, tracks RX/TX packet & byte counters (`net::stats()`), and verifies 3/3 live ICMP echo replies with `dma_bounce_copies == 0`.
-* **Cooperative `async/await` Executor & Monotonic Timer:** Implements a custom zero-allocation-on-wake intrusive FIFO executor (`Task` nodes linked directly via `RawWakerVTable` and `NonNull<Task>`, with zero external async crates) paired with an `_rdtsc()` monotonic clock (`time::sleep_ms`, `time::poll_timers`, and `executor::yield_now`).
+* **Cooperative `async/await` Executor, Tickless `sti; hlt` Idle Sleep & Monotonic Timer:** Implements a custom zero-allocation-on-wake intrusive FIFO executor (`Task` nodes linked directly via `RawWakerVTable` and `NonNull<Task>`, with zero external async crates) paired with an `_rdtsc()` monotonic clock (`time::sleep_ms`, `time::poll_timers`, and `executor::yield_now`). After a short adaptive spin window (`64` turns), idle loops arm the tickless one-shot LAPIC timer from `min(time::next_timer_delay_us(), net::poll_delay_us())`, re-check pending IRQs/tasks with `IF=0`, and enter atomic `sti; hlt` sleep (`idle_halts`, `idle_halt_us`) — dropping idle QEMU CPU usage to `< 1%` while keeping burst HTTP throughput at `~10.8k req/s`.
 * **Observable Async HTTP/1.1 Server (Keep-Alive, WASM GET/POST, Static Assets & Prometheus):** Logs exact boot-to-ready timing (`[BOOT] Cold-start ready in ...ms`) and runs 4 concurrent async workers on port `80`. Supports `Connection: keep-alive` and `Connection: close`, zero-allocation static `GET /` and `GET /health` routes, `GET /wasm` (with optional `?a=&b=`), `POST /wasm` (passes up to 4 KiB request bodies into guest linear memory and returns guest JSON with `X-Wasm-Fuel`), `GET /wasm/trap` (fuel exhaustion containment demo), `GET /static/<filename>`, `X-Request-Id` tracing on dynamic responses, `GET /metrics` (JSON), and `GET /metrics/prometheus` (`text/plain; version=0.0.4`).
-* **`cargo-unikernel` CLI & Firecracker Deployment Bundle (`tools/cargo-unikernel`):** Zero-dependency host CLI supporting `build`, `build-guest`, `run`, `bench`, `package`, and `test-guard-page`. Automatically compiles `guests/hello-wasm`, packs `assets/` into `EMBERFS1` (`initfs.img`), boots QEMU `-M microvm`, benchmarks 200 concurrent HTTP/1.1 requests + WASM routes with zero-copy assertions, and packages `dist/` (`ember.elf`, `initfs.img`, `firecracker.json`, `run-firecracker.sh`, `Containerfile`, `bundle-manifest.json`) for Firecracker/OCI deployment.
+* **`cargo-unikernel` CLI & Firecracker Deployment Bundle (`tools/cargo-unikernel`):** Zero-dependency host CLI supporting `build`, `build-guest`, `run`, `bench`, `package`, `test-guard-page`, `test-wx`, and `test-idle`. Automatically compiles `guests/hello-wasm`, packs `assets/` into `EMBERFS1` (`initfs.img`), boots QEMU `-M microvm`, verifies tickless `sti; hlt` idle residency and IRQ wakeup, benchmarks 200 concurrent HTTP/1.1 requests + WASM routes with zero-copy assertions, and packages `dist/` (`ember.elf`, `initfs.img`, `firecracker.json`, `run-firecracker.sh`, `Containerfile`, `bundle-manifest.json`) for Firecracker/OCI deployment.
 
 ---
 
@@ -56,7 +56,7 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 │   ├── build.rs                # Re-links kernel whenever linker.ld changes
 │   ├── linker.ld               # Links PVH ELF at 0x100000 with explicit PT_LOAD and PT_NOTE headers
 │   └── src/
-│       ├── apic.rs             # xAPIC Local APIC, periodic timer, EOI, and IOAPIC GSI redirection driver
+│       ├── apic.rs             # xAPIC Local APIC, tickless one-shot timer, EOI, and IOAPIC GSI redirection driver
 │       ├── boot.rs             # XEN_ELFNOTE_PHYS32_ENTRY note, 4 KiB guard + 512 KiB stack, and 32->64-bit trampoline
 │       ├── pvh.rs              # PVH hvm_start_info, cmdline, and memory map parser
 │       ├── main.rs             # kernel_main(start_info_addr), boot checks, initfs/wasm/apic init, panic handler
@@ -124,6 +124,10 @@ Run from the repository root:
   ```sh
   cargo run -- test-wx
   ```
+* **Verify tickless `sti; hlt` idle CPU sleep and instant VirtIO-Net IRQ wakeup:**
+  ```sh
+  cargo run -- test-idle
+  ```
 * **Package a production Firecracker + OCI deployment bundle into `dist/`:**
   ```sh
   cargo run -- package
@@ -170,13 +174,13 @@ Run from the repository root:
 
 ---
 
-## Verified QEMU `microvm` Benchmark Output (`cargo run -- bench`)
+## Verified QEMU `microvm` Benchmark Output (`cargo run -- bench` & `test-idle`)
 
 ```text
 [TIME] Monotonic TSC clock initialized (1000 ticks/us)
-[MEM] Frame allocator start: 0x284000
-[MEM] W^X enforced (EFER.NXE=1, CR0.WP=1): text=187p R+X, rodata=52p R+NX, data=148p R+W+NX
-[MEM] Boot stack guard page unmapped at 0x1f7000..0x1f8000
+[MEM] Frame allocator start: 0x285000
+[MEM] W^X enforced (EFER.NXE=1, CR0.WP=1): text=188p R+X, rodata=52p R+NX, data=148p R+W+NX
+[MEM] Boot stack guard page unmapped at 0x1f8000..0x1f9000
 [HEAP] Initialized 4096 KiB at 0x444444440000
 [INITFS] Mounted EMBERFS1 (4 files, 2393 bytes from virtio-blk)
 [INITFS]   /about.txt (108 bytes)
@@ -185,35 +189,49 @@ Run from the repository root:
 [INITFS]   /index.html (552 bytes)
 [WASM] Registered /handler.wasm (1669 bytes, lazy-compile, fuel_limit=100000, mem_limit=128KiB)
 [NET] Interface up: ip=10.0.2.15/24 gw=10.0.2.2 mac=52:54:00:12:34:56
-[APIC] LAPIC@0xfee00000 (id=0, ver=0x14) + IOAPIC@0xfec00000 ready (virtio-net gsi=12 -> vec=0x30, timer -> vec=0x31)
-[BOOT] Stage timings (us): wx=491 heap=343 virtio=4249 initfs=850 wasm=221 net=643 apic=245
-[BOOT] Cold-start ready in 8.602ms (mode=production)
+[APIC] LAPIC@0xfee00000 (id=0, ver=0x14) + IOAPIC@0xfec00000 ready (virtio-net gsi=12 -> vec=0x30, tickless timer -> vec=0x31)
+[BOOT] Stage timings (us): wx=469 heap=320 virtio=3320 initfs=798 wasm=223 net=599 apic=206
+[BOOT] Cold-start ready in 7.119ms (mode=production)
 [HTTP] Async HTTP/1.1 server listening on 10.0.2.15:80 (4 concurrent workers)
 
 === WASM Guest Host Import Logs ===
 [WASM-GUEST] hello-wasm handling GET /wasm
 [WASM-GUEST] hello-wasm handling POST /wasm
 
-=== Phase 9A Benchmark Summary (QEMU microvm TCG, mode=production) ===
-ELF size:     967.3 KiB (990504 bytes)
-Cold-start:   8.602 ms (boot_ready_us=8602)
-WASM compile: 17.572 ms (lazy first request, wasm_compile_us=17572)
+=== Phase 9B Benchmark Summary (QEMU microvm TCG, mode=production) ===
+ELF size:     971.3 KiB (994600 bytes)
+Cold-start:   7.119 ms (boot_ready_us=7119)
+WASM compile: 15.715 ms (lazy first request, wasm_compile_us=15715)
 Requests:     200/200 succeeded (0 errors) across 4 threads
-Elapsed:      18.48 ms
-Throughput:   10824.5 req/s
-Latency:      p50=0.31 ms, p99=2.31 ms
-IRQs:         virtio_net=234, lapic_timer=4
+Elapsed:      18.44 ms
+Throughput:   10848.3 req/s
+Latency:      p50=0.31 ms, p99=2.05 ms
+IRQs:         virtio_net=218, lapic_timer=0
+Idle:         halts=12, halted=6.37 ms
 Static OK:    /static/index.html (552B), /static/config.json (64B)
-WASM GET:     /wasm?a=19&b=23 -> {"runtime":"ember-wasmi","module":"/handler.wasm","message":"Hello from Rust-WASM guest on Ember (uptime=69ms)!","sum":42,"fuel_consumed":5056,"req_id":203}
-WASM POST:    /wasm -> {"guest":"hello-wasm","req_id":204,"uptime_ms":79,"input_bytes":17,"echo_upper":"HELLO EMBER CLOUD"}
+WASM GET:     /wasm?a=19&b=23 -> {"runtime":"ember-wasmi","module":"/handler.wasm","message":"Hello from Rust-WASM guest on Ember (uptime=63ms)!","sum":42,"fuel_consumed":5056,"req_id":203}
+WASM POST:    /wasm -> {"guest":"hello-wasm","req_id":204,"uptime_ms":71,"input_bytes":17,"echo_upper":"HELLO EMBER CLOUD"}
 WASM TRAP:    /wasm/trap -> 429 {"status":"trapped","reason":"out_of_fuel","fuel_budget":10000}
-Metrics:      {"uptime_ms":82,"boot_ready_us":8602,"requests_served":208,"workers":4,"initfs_files":4,"wasm_loaded":true,"wasm_compiled":true,"wasm_compile_us":17572,"wasm_invocations":2,"wasm_traps":1,"wasm_fuel_consumed":26625,"wasm_host_calls":4,"virtio_net_irqs":234,"lapic_timer_irqs":4,"rx_packets":261,"tx_packets":242,"rx_bytes":27795,"tx_bytes":42170,"dma_zero_copy_shares":535,"dma_bounce_copies":0,"tx_pool_free":32,"tx_pool_capacity":32,"rx_ring_depth":32,"slab_allocs":322,"fallback_allocs":27}
-PASS: 100% zero-copy DMA + hardware IRQs + Rust-WASM guest verified (dma_zero_copy_shares=535, dma_bounce_copies=0, virtio_net_irqs=234, lapic_timer_irqs=4, wasm_invocations=2, wasm_host_calls=4, wasm_traps=1)
+Metrics:      {"uptime_ms":74,"boot_ready_us":7119,"requests_served":208,"workers":4,"initfs_files":4,"wasm_loaded":true,"wasm_compiled":true,"wasm_compile_us":15715,"wasm_invocations":2,"wasm_traps":1,"wasm_fuel_consumed":26625,"wasm_host_calls":4,"virtio_net_irqs":218,"lapic_timer_irqs":0,"idle_halts":12,"idle_halt_us":6366,"rx_packets":262,"tx_packets":242,"rx_bytes":27855,"tx_bytes":42304,"dma_zero_copy_shares":536,"dma_bounce_copies":0,"tx_pool_free":32,"tx_pool_capacity":32,"rx_ring_depth":32,"slab_allocs":322,"fallback_allocs":27}
+PASS: 100% zero-copy DMA + hardware IRQs + Rust-WASM guest verified (dma_zero_copy_shares=536, dma_bounce_copies=0, virtio_net_irqs=218, lapic_timer_irqs=0, idle_halts=12, wasm_invocations=2, wasm_host_calls=4, wasm_traps=1)
+```
+
+```text
+=== Phase 9B Idle Sleep Summary (QEMU microvm TCG) ===
+ELF size:              971.3 KiB (994600 bytes)
+Idle window:           1504 ms
+Guest uptime delta:    1517 ms
+Guest hlt time:        1506.55 ms (99.3% halted across 137 halts)
+IRQs during idle+wake: virtio_net=+6, lapic_timer=+136
+Host QEMU CPU delta:   10 ms (0.7% of 1 core)
+Post-idle /health:     200 OK {"status":"ok","runtime":"ember","arch":"x86_64"}
+
+PASS: Tickless sti;hlt idle sleep verified (99.3% guest halted, host CPU 0.7%, instant VirtIO IRQ wakeup)!
 ```
 
 ---
 
-## Cloud Unikernel Roadmap (v0.4 Complete)
+## Cloud Unikernel Roadmap (v0.5 Complete)
 
 - [x] **Phase 1 — Ring-0 Core:** GDT/TSS/IST, IDT exception handlers, COM1 serial, frame allocator, `OffsetPageTable`, kernel heap
 - [x] **Phase 2A — PVH Direct Boot:** Linker script with `PT_NOTE` (`XEN_ELFNOTE_PHYS32_ENTRY`), 32→64-bit trampoline, `hvm_start_info` parser, QEMU `-M microvm` runner
@@ -229,6 +247,7 @@ PASS: 100% zero-copy DMA + hardware IRQs + Rust-WASM guest verified (dma_zero_co
 - [x] **Phase 8A — Strict W^X Memory Hardening:** 4 KiB-aligned `.text` (`R+X`), `.rodata`/`.got`/`.note.Xen` (`R+NX`), `.data`/`.bss`/heap (`R+W+NX`), `IA32_EFER.NXE` + `CR0.WP`, and `cargo run -- test-wx` hardware fault verification
 - [x] **Phase 8B — Release Binary Shrinking & Sub-10ms Cold-Start:** Fat LTO, `strip = "symbols"`, `opt-level = "z"` for `wasmi*`/`wasmparser`, batched heap & W^X+guard-page TLB flushes, lazy-compile-once WASM loading, and boot-stage microsecond profiling (`963.3 KiB` ELF, `7.048 ms` cold-start)
 - [x] **Phase 9A — Local APIC, IOAPIC & VirtIO-Net Hardware Interrupts:** xAPIC LAPIC (`0xfee0_0000`), periodic LAPIC timer (`0x31`), IOAPIC (`0xfec0_0000`) GSI routing (`virtio-net` -> `0x30`), lock-free VirtIO-MMIO `InterruptStatus`/`InterruptACK` + LAPIC EOI, and IRQ telemetry on `/metrics` & `/metrics/prometheus`
+- [x] **Phase 9B — Tickless `sti; hlt` Idle Sleep & Idle CPU Verification:** Adaptive spin-then-halt (`cli` -> re-check -> `sti; hlt`), tickless one-shot LAPIC timer (`arm_oneshot_timer_us`), `idle_halts`/`idle_halt_us` telemetry, and `cargo run -- test-idle` (`99.3%` guest halted, `0.7%` host CPU)
 
 ## Post-v0.2 Roadmap
 

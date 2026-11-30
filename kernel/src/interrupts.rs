@@ -29,6 +29,11 @@ pub fn irq_stats() -> IrqStats {
     }
 }
 
+/// Returns whether a VirtIO-Net IRQ is pending without consuming the flag.
+pub fn peek_net_irq_pending() -> bool {
+    NET_IRQ_PENDING.load(Ordering::Acquire)
+}
+
 /// Atomically consumes and clears the pending VirtIO-Net IRQ flag.
 pub fn take_net_irq_pending() -> bool {
     NET_IRQ_PENDING.swap(false, Ordering::AcqRel)
