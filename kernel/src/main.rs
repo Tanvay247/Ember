@@ -16,6 +16,7 @@ mod boot;
 mod executor;
 mod gdt;
 mod http;
+mod initfs;
 mod interrupts;
 mod memory;
 mod net;
@@ -111,10 +112,12 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     );
 
     let devices = virtio::probe_and_init_devices(pvh_info.cmdline);
-    let _virtio_blk = devices.blk.expect("virtio-blk device missing");
+    let mut virtio_blk = devices.blk.expect("virtio-blk device missing");
     let virtio_net = devices.net.expect("virtio-net device missing");
 
-    // Reset DMA stats after the heap-backed virtio-blk test so networking stats prove 0 bounce copies.
+    initfs::mount(&mut virtio_blk);
+
+    // Reset DMA stats after heap-backed virtio-blk reads so networking stats prove 0 bounce copies.
     virtio::reset_dma_stats();
     net::run_ping_test_and_init_stack(virtio_net);
 

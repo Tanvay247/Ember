@@ -1,4 +1,4 @@
 [workspace]
 resolver = "2"
-members = ["tools/make_image"]
+members = ["tools/cargo-unikernel"]
 exclude = ["kernel"]

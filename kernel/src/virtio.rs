@@ -12,7 +12,7 @@ use x86_64::PhysAddr as X86PhysAddr;
 use crate::memory;
 
 const IDENTITY_MAP_LIMIT: u64 = 0x1_0000_0000;
-const BLK_TEST_SIGNATURE: &[u8] = b"EMBER-VIRTIO-BLK-OK";
+const BLK_TEST_SIGNATURE: &[u8] = b"EMBERFS1";
 pub const NET_QUEUE_SIZE: usize = 64;
 
 pub type EmberVirtioNet = VirtIONetRaw<EmberHal, MmioTransport<'static>, NET_QUEUE_SIZE>;

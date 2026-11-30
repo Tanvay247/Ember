@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "make_image"
+name = "cargo-unikernel"
 version = "0.1.0"

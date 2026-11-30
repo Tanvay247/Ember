@@ -1,0 +1,860 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Barrier;
+use std::time::{Duration, Instant};
+
+const SECTOR_SIZE: usize = 512;
+const EMBERFS_MAGIC: &[u8; 8] = b"EMBERFS1";
+const EMBERFS_VERSION: u32 = 1;
+const MAX_INITFS_FILES: usize = 16;
+const DIR_ENTRY_SIZE: usize = 64;
+const DIR_NAME_LEN: usize = 48;
+const DATA_START_OFFSET: usize = 3 * SECTOR_SIZE;
+
+const DEFAULT_PORT: u16 = 8080;
+const DEFAULT_ASSETS: &str = "assets";
+const DEFAULT_DIST: &str = "dist";
+const DEFAULT_BENCH_REQUESTS: usize = 200;
+const DEFAULT_BENCH_CONCURRENCY: usize = 4;
+
+enum Subcommand {
+    Build {
+        release: bool,
+    },
+    Run {
+        release: bool,
+        port: u16,
+        assets: PathBuf,
+    },
+    Bench {
+        port: u16,
+        requests: usize,
+        concurrency: usize,
+        assets: PathBuf,
+    },
+    Package {
+        out: PathBuf,
+        assets: PathBuf,
+    },
+}
+
+fn qemu_binary() -> PathBuf {
+    if let Some(qemu) = std::env::var_os("QEMU") {
+        return PathBuf::from(qemu);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let homebrew_qemu = Path::new("/opt/homebrew/bin/qemu-system-x86_64");
+        if homebrew_qemu.is_file() {
+            return homebrew_qemu.to_path_buf();
+        }
+    }
+
+    PathBuf::from("qemu-system-x86_64")
+}
+
+fn repo_root() -> PathBuf {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("failed to locate repository root")
+        .to_path_buf()
+}
+
+fn resolve_path(root: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    }
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    (value + align - 1) & !(align - 1)
+}
+
+fn read_u16_le(bytes: &[u8]) -> u16 {
+    u16::from_le_bytes([bytes[0], bytes[1]])
+}
+
+fn read_u32_le(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+fn read_u64_le(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
+}
+
+fn verify_pvh_elf(elf_path: &Path) -> u64 {
+    let bytes = fs::read(elf_path)
+        .unwrap_or_else(|e| panic!("failed to read ELF {}: {e}", elf_path.display()));
+    assert!(bytes.len() >= 64, "ELF file too small");
+    assert_eq!(&bytes[0..4], b"\x7fELF", "invalid ELF magic");
+    assert_eq!(bytes[4], 2, "expected ELF64 binary");
+    assert_eq!(bytes[5], 1, "expected little-endian ELF");
+    assert_eq!(read_u16_le(&bytes[18..20]), 0x3E, "expected x86_64 ELF machine");
+
+    let e_phoff = read_u64_le(&bytes[32..40]) as usize;
+    let e_phentsize = read_u16_le(&bytes[54..56]) as usize;
+    let e_phnum = read_u16_le(&bytes[56..58]) as usize;
+    assert!(e_phentsize >= 56, "unexpected ELF64 program header size");
+
+    let mut has_xen_pvh_note = false;
+    for i in 0..e_phnum {
+        let ph_start = e_phoff + i * e_phentsize;
+        let ph = bytes
+            .get(ph_start..ph_start + e_phentsize)
+            .expect("truncated ELF program header");
+        let p_type = read_u32_le(&ph[0..4]);
+        if p_type == 4 {
+            let p_offset = read_u64_le(&ph[8..16]) as usize;
+            let p_filesz = read_u64_le(&ph[32..40]) as usize;
+            if let Some(note_bytes) = bytes.get(p_offset..p_offset + p_filesz) {
+                if note_bytes.windows(4).any(|w| w == b"Xen\0") {
+                    has_xen_pvh_note = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        has_xen_pvh_note,
+        "ELF missing PT_NOTE XEN_ELFNOTE_PHYS32_ENTRY header"
+    );
+
+    bytes.len() as u64
+}
+
+fn build_kernel(root: &Path, release: bool) -> (PathBuf, u64) {
+    let kernel_dir = root.join("kernel");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut build_cmd = Command::new(cargo);
+    build_cmd
+        .current_dir(&kernel_dir)
+        .arg("build")
+        .arg("--target")
+        .arg("x86_64-unknown-none");
+    if release {
+        build_cmd.arg("--release");
+    }
+
+    let status = build_cmd
+        .status()
+        .expect("failed to invoke cargo build for kernel");
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+
+    let profile = if release { "release" } else { "debug" };
+    let kernel_elf = kernel_dir
+        .join("target")
+        .join("x86_64-unknown-none")
+        .join(profile)
+        .join("ember");
+    let size_bytes = verify_pvh_elf(&kernel_elf);
+    println!(
+        "Kernel ELF ready (PVH): {} ({:.1} KiB, PT_NOTE verified)",
+        kernel_elf.display(),
+        size_bytes as f64 / 1024.0
+    );
+    (kernel_elf, size_bytes)
+}
+
+fn pack_initfs(assets_dir: &Path, out_img: &Path) -> Vec<(String, usize)> {
+    assert!(
+        assets_dir.is_dir(),
+        "assets directory not found: {}",
+        assets_dir.display()
+    );
+
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for entry in fs::read_dir(assets_dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", assets_dir.display()))
+    {
+        let entry = entry.expect("failed to read directory entry");
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry
+            .file_name()
+            .into_string()
+            .expect("non-UTF-8 asset filename");
+        if name.starts_with('.') {
+            continue;
+        }
+        assert!(
+            name.len() < DIR_NAME_LEN,
+            "asset filename '{}' exceeds {} bytes",
+            name,
+            DIR_NAME_LEN - 1
+        );
+        let data = fs::read(&path)
+            .unwrap_or_else(|e| panic!("failed to read asset {}: {e}", path.display()));
+        files.push((name, data));
+    }
+
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(
+        files.len() <= MAX_INITFS_FILES,
+        "too many assets ({}), max is {}",
+        files.len(),
+        MAX_INITFS_FILES
+    );
+
+    let mut image = vec![0u8; DATA_START_OFFSET];
+    let mut manifest = Vec::with_capacity(files.len());
+
+    for (idx, (name, data)) in files.iter().enumerate() {
+        let offset = image.len();
+        let size = data.len();
+        let padded_len = if size == 0 {
+            0
+        } else {
+            align_up(size, SECTOR_SIZE)
+        };
+        image.extend_from_slice(data);
+        image.resize(offset + padded_len, 0);
+
+        let entry_start = SECTOR_SIZE + idx * DIR_ENTRY_SIZE;
+        image[entry_start..entry_start + name.len()].copy_from_slice(name.as_bytes());
+        image[entry_start + 48..entry_start + 52]
+            .copy_from_slice(&(offset as u32).to_le_bytes());
+        image[entry_start + 52..entry_start + 56]
+            .copy_from_slice(&(size as u32).to_le_bytes());
+        // flags (offset 56..60) = 0 (read-only), reserved (60..64) = 0
+
+        manifest.push((name.clone(), size));
+    }
+
+    let total_bytes = image.len() as u32;
+    image[0..8].copy_from_slice(EMBERFS_MAGIC);
+    image[8..12].copy_from_slice(&EMBERFS_VERSION.to_le_bytes());
+    image[12..16].copy_from_slice(&(files.len() as u32).to_le_bytes());
+    image[16..20].copy_from_slice(&total_bytes.to_le_bytes());
+
+    if let Some(parent) = out_img.parent() {
+        fs::create_dir_all(parent).expect("failed to create output directory for initfs image");
+    }
+    fs::write(out_img, &image)
+        .unwrap_or_else(|e| panic!("failed to write {}: {e}", out_img.display()));
+
+    println!(
+        "InitFS image packed (EMBERFS1): {} ({} files, {} bytes)",
+        out_img.display(),
+        manifest.len(),
+        image.len()
+    );
+    manifest
+}
+
+fn spawn_qemu_args(kernel_elf: &Path, initfs_img: &Path, port: u16) -> Command {
+    let mut cmd = Command::new(qemu_binary());
+    cmd.arg("-M")
+        .arg("microvm,x-option-roms=off,pit=off,pic=off,rtc=off,acpi=off,isa-serial=on,auto-kernel-cmdline=on")
+        .arg("-m")
+        .arg("128M")
+        .arg("-kernel")
+        .arg(kernel_elf)
+        .arg("-append")
+        .arg("console=ttyS0")
+        .arg("-netdev")
+        .arg(format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:80"))
+        .arg("-device")
+        .arg("virtio-net-device,netdev=net0")
+        .arg("-drive")
+        .arg(format!(
+            "id=blk0,file={},format=raw,if=none",
+            initfs_img.display()
+        ))
+        .arg("-device")
+        .arg("virtio-blk-device,drive=blk0")
+        .arg("-serial")
+        .arg("stdio")
+        .arg("-display")
+        .arg("none")
+        .arg("-no-reboot")
+        .arg("-nodefaults");
+    cmd
+}
+
+fn open_bench_stream(port: u16) -> Result<TcpStream, String> {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .map_err(|e| format!("connect failed: {e}"))?;
+    stream
+        .set_nodelay(true)
+        .map_err(|e| format!("set_nodelay failed: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| format!("set_read_timeout failed: {e}"))?;
+    Ok(stream)
+}
+
+fn parse_content_length(headers: &str) -> Option<usize> {
+    headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            value.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    })
+}
+
+fn http_request_on_stream(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    port: u16,
+    path: &str,
+    close: bool,
+) -> Result<String, String> {
+    let conn = if close { "close" } else { "keep-alive" };
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: {conn}\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write failed: {e}"))?;
+
+    let mut chunk = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|e| format!("read failed: {e}"))?;
+        if n == 0 {
+            return Err("unexpected EOF while reading HTTP headers".to_string());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let total_len = match parse_content_length(&headers) {
+        Some(len) => {
+            let needed = header_end + len;
+            while buf.len() < needed {
+                let n = stream
+                    .read(&mut chunk)
+                    .map_err(|e| format!("read failed: {e}"))?;
+                if n == 0 {
+                    return Err("unexpected EOF while reading HTTP body".to_string());
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            needed
+        }
+        None => {
+            loop {
+                let n = stream
+                    .read(&mut chunk)
+                    .map_err(|e| format!("read failed: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            buf.len()
+        }
+    };
+
+    let resp = String::from_utf8_lossy(&buf[..total_len]).into_owned();
+    buf.drain(..total_len);
+    Ok(resp)
+}
+
+fn http_get(port: u16, path: &str) -> Result<String, String> {
+    let mut stream = open_bench_stream(port)?;
+    let mut buf = Vec::new();
+    http_request_on_stream(&mut stream, &mut buf, port, path, true)
+}
+
+fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
+    let pattern = format!("\"{key}\":");
+    let start = json.find(&pattern)? + pattern.len();
+    let rest = &json[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse::<u64>().ok()
+}
+
+fn split_response(resp: &str) -> (&str, &str) {
+    resp.split_once("\r\n\r\n")
+        .map(|(h, b)| (h, b.trim_end_matches('\0')))
+        .unwrap_or((resp, ""))
+}
+
+fn run_interactive(kernel_elf: &Path, initfs_img: &Path, port: u16) {
+    println!("[HOST] HTTP forwarded at http://127.0.0.1:{port}/ (Ctrl+C to stop)");
+    let status = spawn_qemu_args(kernel_elf, initfs_img, port)
+        .status()
+        .expect("failed to launch qemu-system-x86_64");
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+}
+
+fn run_benchmark(
+    kernel_elf: &Path,
+    initfs_img: &Path,
+    port: u16,
+    total_requests: usize,
+    concurrency: usize,
+) {
+    assert!(concurrency > 0 && total_requests >= concurrency);
+
+    let mut child = spawn_qemu_args(kernel_elf, initfs_img, port)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("failed to launch qemu-system-x86_64");
+
+    let stdout = child.stdout.take().expect("failed to capture QEMU stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_log = Vec::new();
+    let mut server_ready = false;
+
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+                let is_ready = trimmed.contains("[HTTP] Async HTTP/1.1 server listening");
+                let is_fatal = trimmed.contains("[KERNEL PANIC]")
+                    || trimmed.contains("EXCEPTION: DOUBLE FAULT")
+                    || trimmed.contains("EXCEPTION: PAGE FAULT")
+                    || trimmed.contains("EXCEPTION: GENERAL PROTECTION FAULT");
+                startup_log.push(trimmed);
+                if is_ready {
+                    server_ready = true;
+                    break;
+                }
+                if is_fatal {
+                    break;
+                }
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("error reading QEMU startup output: {err}");
+            }
+        }
+    }
+
+    if !server_ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        for l in &startup_log {
+            println!("{l}");
+        }
+        panic!("QEMU exited before HTTP server became ready");
+    }
+
+    let drain_handle = std::thread::spawn(move || {
+        let mut drained = String::new();
+        let _ = reader.read_to_string(&mut drained);
+        drained
+    });
+
+    println!("=== QEMU Startup Log ===");
+    for line in &startup_log {
+        println!("{line}");
+    }
+
+    // Open persistent keep-alive connections one at a time so macOS libslirp's
+    // hardcoded listen(1) backlog never drops initial SYNs, then run workers concurrently.
+    let mut streams = Vec::with_capacity(concurrency);
+    for _ in 0..concurrency {
+        let s = open_bench_stream(port).expect("failed to connect benchmark worker stream");
+        streams.push(s);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let base_reqs = total_requests / concurrency;
+    let extra = total_requests % concurrency;
+    let barrier = Barrier::new(concurrency);
+    let barrier_ref = &barrier;
+    let bench_start = Instant::now();
+
+    let mut latencies_us: Vec<u64> = Vec::with_capacity(total_requests);
+    let mut errors = 0usize;
+
+    std::thread::scope(|s| {
+        let handles: Vec<_> = streams
+            .into_iter()
+            .enumerate()
+            .map(|(tid, mut stream)| {
+                let count = base_reqs + usize::from(tid < extra);
+                s.spawn(move || {
+                    let mut local_lat = Vec::with_capacity(count);
+                    let mut local_err = 0usize;
+                    let mut read_buf = Vec::with_capacity(512);
+                    barrier_ref.wait();
+
+                    for i in 0..count {
+                        let is_last = i + 1 == count;
+                        let t0 = Instant::now();
+                        match http_request_on_stream(&mut stream, &mut read_buf, port, "/", is_last)
+                        {
+                            Ok(resp)
+                                if resp.starts_with("HTTP/1.1 200 OK")
+                                    && resp.contains("Hello from Ember async unikernel") =>
+                            {
+                                local_lat.push(t0.elapsed().as_micros() as u64);
+                            }
+                            Ok(resp) => {
+                                eprintln!("unexpected HTTP response: {resp:?}");
+                                local_err += 1;
+                            }
+                            Err(err) => {
+                                eprintln!("HTTP request error: {err}");
+                                local_err += 1;
+                            }
+                        }
+                    }
+                    (local_lat, local_err)
+                })
+            })
+            .collect();
+
+        for h in handles {
+            let (l, e) = h.join().expect("benchmark worker thread panicked");
+            latencies_us.extend(l);
+            errors += e;
+        }
+    });
+
+    let elapsed = bench_start.elapsed();
+
+    // Verify Phase 5 initfs static serving & observability routes cleanly after the benchmark.
+    let index_resp = http_get(port, "/static/index.html").expect("GET /static/index.html failed");
+    let config_resp = http_get(port, "/static/config.json").expect("GET /static/config.json failed");
+    let prom_resp =
+        http_get(port, "/metrics/prometheus").expect("GET /metrics/prometheus failed");
+    let metrics_resp = http_get(port, "/metrics").expect("GET /metrics failed");
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let drained_log = drain_handle.join().unwrap_or_default();
+
+    let (index_hdr, index_body) = split_response(&index_resp);
+    assert!(
+        index_hdr.starts_with("HTTP/1.1 200 OK")
+            && index_hdr.contains("Content-Type: text/html")
+            && index_hdr.contains("X-Request-Id:")
+            && index_body.contains("<title>Ember MicroVM Unikernel</title>"),
+        "unexpected /static/index.html response: {index_resp:?}"
+    );
+
+    let (config_hdr, config_body) = split_response(&config_resp);
+    assert!(
+        config_hdr.starts_with("HTTP/1.1 200 OK")
+            && config_hdr.contains("Content-Type: application/json")
+            && config_body.contains("\"service\":\"ember-unikernel\""),
+        "unexpected /static/config.json response: {config_resp:?}"
+    );
+
+    let (prom_hdr, prom_body) = split_response(&prom_resp);
+    assert!(
+        prom_hdr.starts_with("HTTP/1.1 200 OK")
+            && prom_hdr.contains("Content-Type: text/plain; version=0.0.4")
+            && prom_body.contains("ember_dma_bounce_copies_total 0")
+            && prom_body.contains("ember_initfs_files 3"),
+        "unexpected /metrics/prometheus response: {prom_resp:?}"
+    );
+
+    let (_, metrics_body) = split_response(&metrics_resp);
+    let metrics_body = metrics_body.trim();
+
+    latencies_us.sort_unstable();
+    let succeeded = latencies_us.len();
+    let p50_ms = if succeeded > 0 {
+        latencies_us[succeeded / 2] as f64 / 1000.0
+    } else {
+        0.0
+    };
+    let p99_ms = if succeeded > 0 {
+        latencies_us[(succeeded * 99) / 100] as f64 / 1000.0
+    } else {
+        0.0
+    };
+    let elapsed_secs = elapsed.as_secs_f64();
+    let rps = if elapsed_secs > 0.0 {
+        succeeded as f64 / elapsed_secs
+    } else {
+        0.0
+    };
+
+    let dma_zc = extract_json_u64(metrics_body, "dma_zero_copy_shares").unwrap_or(0);
+    let dma_bounce = extract_json_u64(metrics_body, "dma_bounce_copies").unwrap_or(u64::MAX);
+    let boot_ready_us = extract_json_u64(metrics_body, "boot_ready_us").unwrap_or(0);
+    let initfs_files = extract_json_u64(metrics_body, "initfs_files").unwrap_or(0);
+
+    println!("\n=== Phase 5 Benchmark Summary (QEMU microvm TCG) ===");
+    println!("Requests:    {succeeded}/{total_requests} succeeded ({errors} errors) across {concurrency} threads");
+    println!("Elapsed:     {:.2} ms", elapsed_secs * 1000.0);
+    println!("Throughput:  {:.1} req/s", rps);
+    println!("Latency:     p50={p50_ms:.2} ms, p99={p99_ms:.2} ms");
+    println!("Static OK:   /static/index.html ({}B), /static/config.json ({}B)", index_body.len(), config_body.len());
+    println!("Metrics:     {metrics_body}");
+    println!("\n=== /metrics/prometheus ===\n{}", prom_body.trim());
+
+    if errors > 0 || succeeded != total_requests {
+        let lines: Vec<_> = drained_log.lines().collect();
+        eprintln!("Drained QEMU lines: {}", lines.len());
+        for line in lines.iter().rev().take(25).rev() {
+            eprintln!("QEMU: {line}");
+        }
+        eprintln!("FAIL: benchmark had {errors} errors ({succeeded}/{total_requests})");
+        std::process::exit(1);
+    }
+    if dma_zc == 0 || dma_bounce != 0 || boot_ready_us == 0 || initfs_files < 3 {
+        eprintln!(
+            "FAIL: invalid telemetry (dma_zc={dma_zc}, dma_bounce={dma_bounce}, boot_ready_us={boot_ready_us}, initfs_files={initfs_files})"
+        );
+        std::process::exit(1);
+    }
+    println!(
+        "\nPASS: 100% zero-copy DMA verified (dma_zero_copy_shares={dma_zc}, dma_bounce_copies=0, initfs_files={initfs_files})"
+    );
+}
+
+fn package_bundle(root: &Path, out_dir: &Path, assets_dir: &Path) {
+    let (kernel_elf, elf_bytes) = build_kernel(root, true);
+    fs::create_dir_all(out_dir)
+        .unwrap_or_else(|e| panic!("failed to create {}: {e}", out_dir.display()));
+
+    let dist_elf = out_dir.join("ember.elf");
+    fs::copy(&kernel_elf, &dist_elf)
+        .unwrap_or_else(|e| panic!("failed to copy ELF to {}: {e}", dist_elf.display()));
+
+    let dist_initfs = out_dir.join("initfs.img");
+    let manifest = pack_initfs(assets_dir, &dist_initfs);
+    let initfs_bytes = fs::metadata(&dist_initfs)
+        .expect("failed to stat initfs.img")
+        .len();
+
+    let firecracker_json = r#"{
+  "boot-source": {
+    "kernel_image_path": "./ember.elf",
+    "boot_args": "console=ttyS0 reboot=k panic=1"
+  },
+  "drives": [
+    {
+      "drive_id": "initfs",
+      "path_on_host": "./initfs.img",
+      "is_root_device": false,
+      "is_read_only": true
+    }
+  ],
+  "network-interfaces": [
+    {
+      "iface_id": "eth0",
+      "guest_mac": "52:54:00:12:34:56",
+      "host_dev_name": "tap0"
+    }
+  ],
+  "machine-config": {
+    "vcpu_count": 1,
+    "mem_size_mib": 128,
+    "smt": false
+  }
+}
+"#;
+    fs::write(out_dir.join("firecracker.json"), firecracker_json)
+        .expect("failed to write firecracker.json");
+
+    let run_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+if ! ip link show tap0 >/dev/null 2>&1; then
+  sudo ip tuntap add dev tap0 mode tap
+  sudo ip addr add 10.0.2.2/24 dev tap0
+  sudo ip link set tap0 up
+fi
+
+exec firecracker --no-api --config-file firecracker.json
+"#;
+    let run_script_path = out_dir.join("run-firecracker.sh");
+    fs::write(&run_script_path, run_script).expect("failed to write run-firecracker.sh");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&run_script_path)
+            .expect("failed to read script metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&run_script_path, perms)
+            .expect("failed to chmod run-firecracker.sh");
+    }
+
+    let containerfile = r#"FROM scratch
+COPY ember.elf /ember.elf
+COPY initfs.img /initfs.img
+COPY firecracker.json /firecracker.json
+LABEL org.opencontainers.image.title="ember-unikernel"
+LABEL org.opencontainers.image.description="Ember Rust-native PVH x86_64 microVM unikernel bundle"
+"#;
+    fs::write(out_dir.join("Containerfile"), containerfile)
+        .expect("failed to write Containerfile");
+
+    let files_json: Vec<String> = manifest
+        .iter()
+        .map(|(name, size)| format!("{{\"name\":\"{name}\",\"bytes\":{size}}}"))
+        .collect();
+    let manifest_json = format!(
+        "{{\n  \"name\": \"ember\",\n  \"target\": \"x86_64-unknown-none\",\n  \"abi\": \"PVH\",\n  \"elf_file\": \"ember.elf\",\n  \"elf_bytes\": {elf_bytes},\n  \"initfs_file\": \"initfs.img\",\n  \"initfs_bytes\": {initfs_bytes},\n  \"initfs_format\": \"EMBERFS1\",\n  \"assets\": [{}]\n}}\n",
+        files_json.join(", ")
+    );
+    fs::write(out_dir.join("bundle-manifest.json"), manifest_json)
+        .expect("failed to write bundle-manifest.json");
+
+    println!(
+        "Packaged Firecracker/OCI bundle at {} (ember.elf={}B, initfs.img={}B)",
+        out_dir.display(),
+        elf_bytes,
+        initfs_bytes
+    );
+}
+
+fn next_arg_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .unwrap_or_else(|| panic!("missing value for {flag}"))
+}
+
+fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
+    if raw_args.first().map(String::as_str) == Some("unikernel") {
+        raw_args.remove(0);
+    }
+
+    if raw_args.iter().any(|a| a == "-h" || a == "--help" || a == "help") {
+        println!(
+            "cargo-unikernel — Ember microVM build, benchmark, and packaging CLI\n\n\
+             Subcommands:\n\
+               build   [--release]                                       Compile PVH ELF and verify PT_NOTE\n\
+               run     [--release] [--port 8080] [--assets assets]       Pack initfs and boot QEMU -M microvm\n\
+               bench   [--port 8080] [--requests 200] [--concurrency 4]  Run concurrent keep-alive benchmark & checks\n\
+               package [--release] [--out dist] [--assets assets]        Build release Firecracker & OCI bundle"
+        );
+        std::process::exit(0);
+    }
+
+    // Legacy flag fallback + default `run` when invoked with no subcommand.
+    let (cmd_name, rest): (&str, &[String]) = match raw_args.first().map(String::as_str) {
+        Some(cmd @ ("build" | "run" | "bench" | "package")) => (cmd, &raw_args[1..]),
+        Some("--elf-only") => ("build", &raw_args[1..]),
+        Some("--bench") => ("bench", &raw_args[1..]),
+        Some(_) => ("run", &raw_args[..]),
+        None => ("run", &[]),
+    };
+
+    let mut release = false;
+    let mut port = DEFAULT_PORT;
+    let mut assets = PathBuf::from(DEFAULT_ASSETS);
+    let mut out = PathBuf::from(DEFAULT_DIST);
+    let mut requests = DEFAULT_BENCH_REQUESTS;
+    let mut concurrency = DEFAULT_BENCH_CONCURRENCY;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--release" => release = true,
+            "--port" => {
+                port = next_arg_value(rest, &mut i, "--port")
+                    .parse()
+                    .expect("invalid --port");
+            }
+            "--assets" => {
+                assets = PathBuf::from(next_arg_value(rest, &mut i, "--assets"));
+            }
+            "--out" => {
+                out = PathBuf::from(next_arg_value(rest, &mut i, "--out"));
+            }
+            "--requests" => {
+                requests = next_arg_value(rest, &mut i, "--requests")
+                    .parse()
+                    .expect("invalid --requests");
+            }
+            "--concurrency" => {
+                concurrency = next_arg_value(rest, &mut i, "--concurrency")
+                    .parse()
+                    .expect("invalid --concurrency");
+            }
+            other => panic!("unknown flag '{other}' for '{cmd_name}'"),
+        }
+        i += 1;
+    }
+
+    match cmd_name {
+        "build" => Subcommand::Build { release },
+        "run" => Subcommand::Run {
+            release,
+            port,
+            assets,
+        },
+        "bench" => Subcommand::Bench {
+            port,
+            requests,
+            concurrency,
+            assets,
+        },
+        "package" => Subcommand::Package { out, assets },
+        _ => unreachable!(),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = parse_cli(args);
+    let root = repo_root();
+
+    match cmd {
+        Subcommand::Build { release } => {
+            let _ = build_kernel(&root, release);
+        }
+        Subcommand::Run {
+            release,
+            port,
+            assets,
+        } => {
+            let (kernel_elf, _) = build_kernel(&root, release);
+            let assets_dir = resolve_path(&root, &assets);
+            let initfs_img = root.join("target").join("initfs.img");
+            pack_initfs(&assets_dir, &initfs_img);
+            run_interactive(&kernel_elf, &initfs_img, port);
+        }
+        Subcommand::Bench {
+            port,
+            requests,
+            concurrency,
+            assets,
+        } => {
+            let (kernel_elf, _) = build_kernel(&root, true);
+            let assets_dir = resolve_path(&root, &assets);
+            let initfs_img = root.join("target").join("initfs.img");
+            pack_initfs(&assets_dir, &initfs_img);
+            run_benchmark(&kernel_elf, &initfs_img, port, requests, concurrency);
+        }
+        Subcommand::Package { out, assets } => {
+            let out_dir = resolve_path(&root, &out);
+            let assets_dir = resolve_path(&root, &assets);
+            package_bundle(&root, &out_dir, &assets_dir);
+        }
+    }
+}

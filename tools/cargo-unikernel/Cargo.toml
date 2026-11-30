@@ -1,0 +1,10 @@
+[package]
+name = "cargo-unikernel"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "cargo-unikernel"
+path = "src/main.rs"
+
+[dependencies]

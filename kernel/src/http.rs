@@ -1,19 +1,20 @@
 use alloc::borrow::Cow;
 use alloc::format;
-use alloc::string::String;
+use alloc::vec::Vec;
 use core::future::poll_fn;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
 
 use crate::executor::Executor;
 use crate::net::AsyncTcpSocket;
-use crate::{allocator, net, println, time, virtio};
+use crate::{allocator, initfs, net, println, time, virtio};
 
 pub const NUM_WORKERS: usize = 4;
 const HTTP_PORT: u16 = 80;
 const SOCKET_BUF_BYTES: usize = 4096;
 
 static REQUESTS_SERVED: AtomicU64 = AtomicU64::new(0);
+static BOOT_READY_US: AtomicU64 = AtomicU64::new(0);
 
 // Pre-formatted static HTTP responses: zero heap allocations on static hot paths.
 const RESP_ROOT_CLOSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 42\r\nConnection: close\r\n\r\nHello from Ember async unikernel (ring0)!\n";
@@ -36,6 +37,13 @@ pub fn spawn_server(executor: &mut Executor) {
     for (worker_id, (primary, backup)) in primaries.into_iter().zip(backups).enumerate() {
         executor.spawn(http_worker(worker_id, [primary, backup]));
     }
+    let ready_us = time::now_us();
+    BOOT_READY_US.store(ready_us, Ordering::Relaxed);
+    println!(
+        "[BOOT] Cold-start ready in {}.{:03}ms",
+        ready_us / 1000,
+        ready_us % 1000
+    );
     println!(
         "[HTTP] Async HTTP/1.1 server listening on 10.0.2.15:{} ({} concurrent workers)",
         HTTP_PORT, NUM_WORKERS
@@ -99,17 +107,47 @@ fn select_static(
     Cow::Borrowed(if close { on_close } else { on_keep })
 }
 
-fn build_metrics_response(close: bool) -> String {
-    let requests = REQUESTS_SERVED.load(Ordering::Relaxed);
+fn build_dynamic_response(content_type: &str, body: &[u8], req_id: u64, close: bool) -> Vec<u8> {
+    let conn = if close { "close" } else { "keep-alive" };
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Request-Id: {}\r\nConnection: {}\r\n\r\n",
+        content_type,
+        body.len(),
+        req_id,
+        conn
+    );
+    let mut out = Vec::with_capacity(header.len() + body.len());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn content_type_for_path(filename: &str) -> &'static str {
+    if filename.ends_with(".html") {
+        "text/html"
+    } else if filename.ends_with(".json") {
+        "application/json"
+    } else if filename.ends_with(".txt") {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn build_metrics_response(req_id: u64, close: bool) -> Vec<u8> {
     let net_stats = net::stats();
     let (dma_zero_copy_shares, dma_bounce_copies) = virtio::dma_stats();
     let alloc_stats = allocator::stats();
+    let boot_ready_us = BOOT_READY_US.load(Ordering::Relaxed);
+    let initfs_files = initfs::file_count();
 
     let body = format!(
-        "{{\"uptime_ms\":{},\"requests_served\":{},\"workers\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
+        "{{\"uptime_ms\":{},\"boot_ready_us\":{},\"requests_served\":{},\"workers\":{},\"initfs_files\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
         time::now_ms(),
-        requests,
+        boot_ready_us,
+        req_id,
         NUM_WORKERS,
+        initfs_files,
         net_stats.rx_packets,
         net_stats.tx_packets,
         net_stats.rx_bytes,
@@ -122,14 +160,37 @@ fn build_metrics_response(close: bool) -> String {
         alloc_stats.slab_allocs,
         alloc_stats.fallback_allocs
     );
-    let conn = if close { "close" } else { "keep-alive" };
+    build_dynamic_response("application/json", body.as_bytes(), req_id, close)
+}
 
-    format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{}",
-        body.len(),
-        conn,
-        body
-    )
+fn build_prometheus_response(req_id: u64, close: bool) -> Vec<u8> {
+    let net_stats = net::stats();
+    let (dma_zero_copy_shares, dma_bounce_copies) = virtio::dma_stats();
+    let alloc_stats = allocator::stats();
+    let boot_ready_us = BOOT_READY_US.load(Ordering::Relaxed);
+    let initfs_files = initfs::file_count();
+
+    let body = format!(
+        "# TYPE ember_uptime_ms gauge\nember_uptime_ms {}\n\
+         # TYPE ember_boot_ready_us gauge\nember_boot_ready_us {}\n\
+         # TYPE ember_http_requests_total counter\nember_http_requests_total {}\n\
+         # TYPE ember_net_rx_packets_total counter\nember_net_rx_packets_total {}\n\
+         # TYPE ember_net_tx_packets_total counter\nember_net_tx_packets_total {}\n\
+         # TYPE ember_dma_zero_copy_shares_total counter\nember_dma_zero_copy_shares_total {}\n\
+         # TYPE ember_dma_bounce_copies_total counter\nember_dma_bounce_copies_total {}\n\
+         # TYPE ember_slab_allocs_total counter\nember_slab_allocs_total {}\n\
+         # TYPE ember_initfs_files gauge\nember_initfs_files {}\n",
+        time::now_ms(),
+        boot_ready_us,
+        req_id,
+        net_stats.rx_packets,
+        net_stats.tx_packets,
+        dma_zero_copy_shares,
+        dma_bounce_copies,
+        alloc_stats.slab_allocs,
+        initfs_files
+    );
+    build_dynamic_response("text/plain; version=0.0.4", body.as_bytes(), req_id, close)
 }
 
 async fn accept_any(sockets: &[AsyncTcpSocket; 2]) -> usize {
@@ -174,6 +235,7 @@ async fn http_worker(worker_id: usize, sockets: [AsyncTcpSocket; 2]) {
             let req_len = end.unwrap_or(filled);
             let req_slice = &req_buf[..req_len];
             let wants_close = end.is_none() || request_wants_close(req_slice);
+            let req_id = REQUESTS_SERVED.fetch_add(1, Ordering::Relaxed) + 1;
 
             let (status, close, resp_bytes, log_method, log_path): (
                 &str,
@@ -211,10 +273,48 @@ async fn http_worker(worker_id: usize, sockets: [AsyncTcpSocket; 2]) {
                             ("GET", "/metrics") => (
                                 "200 OK",
                                 wants_close,
-                                Cow::Owned(build_metrics_response(wants_close).into_bytes()),
+                                Cow::Owned(build_metrics_response(req_id, wants_close)),
                                 method,
                                 raw_path,
                             ),
+                            ("GET", "/metrics/prometheus") => (
+                                "200 OK",
+                                wants_close,
+                                Cow::Owned(build_prometheus_response(req_id, wants_close)),
+                                method,
+                                raw_path,
+                            ),
+                            ("GET", p) if p.starts_with("/static/") => {
+                                let filename = &p["/static/".len()..];
+                                match (!filename.is_empty())
+                                    .then(|| initfs::get(filename))
+                                    .flatten()
+                                {
+                                    Some(payload) => (
+                                        "200 OK",
+                                        wants_close,
+                                        Cow::Owned(build_dynamic_response(
+                                            content_type_for_path(filename),
+                                            payload,
+                                            req_id,
+                                            wants_close,
+                                        )),
+                                        method,
+                                        raw_path,
+                                    ),
+                                    None => (
+                                        "404 Not Found",
+                                        wants_close,
+                                        select_static(
+                                            wants_close,
+                                            RESP_NOT_FOUND_CLOSE,
+                                            RESP_NOT_FOUND_KEEP,
+                                        ),
+                                        method,
+                                        raw_path,
+                                    ),
+                                }
+                            }
                             _ => (
                                 "404 Not Found",
                                 wants_close,
@@ -239,15 +339,14 @@ async fn http_worker(worker_id: usize, sockets: [AsyncTcpSocket; 2]) {
             };
 
             let write_ok = socket.write_all(resp_bytes.as_ref()).await.is_ok();
-            let total = REQUESTS_SERVED.fetch_add(1, Ordering::Relaxed) + 1;
             println!(
-                "[HTTP] worker={} {} {} -> {} ({}B, total={})",
+                "[HTTP] worker={} id={} {} {} -> {} ({}B)",
                 worker_id,
+                req_id,
                 log_method,
                 log_path,
                 status,
-                resp_bytes.len(),
-                total
+                resp_bytes.len()
             );
 
             let remaining = filled - req_len;
