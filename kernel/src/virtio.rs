@@ -35,7 +35,20 @@ impl Transport for StrictMmioTransport {
     }
 
     fn read_device_features(&mut self) -> u64 {
-        self.0.read_device_features()
+        let features = self.0.read_device_features();
+        if self.0.device_type() == DeviceType::Network {
+            // Keep only non-offload base features (MAC, STATUS, INDIRECT_DESC, VERSION_1)
+            // and mask CSUM/GUEST_CSUM/TSO/UFO/MRG_RXBUF/RING_EVENT_IDX so Firecracker tap0
+            // delivers complete frames with 12-byte Modern headers and unconditional IRQs.
+            const NET_SAFE_FEATURES: u64 =
+                (1 << 5)    // VIRTIO_NET_F_MAC
+                | (1 << 16) // VIRTIO_NET_F_STATUS
+                | (1 << 28) // VIRTIO_RING_F_INDIRECT_DESC
+                | (1 << 32); // VIRTIO_F_VERSION_1
+            features & NET_SAFE_FEATURES
+        } else {
+            features
+        }
     }
 
     fn write_driver_features(&mut self, driver_features: u64) {

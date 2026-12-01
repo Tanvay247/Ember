@@ -1,5 +1,6 @@
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use x86_64::instructions::port::Port;
 use x86_64::registers::model_specific::Msr;
 
 pub const VIRTIO_NET_VECTOR: u8 = 0x30;
@@ -79,6 +80,12 @@ unsafe fn ioapic_write(reg: u32, val: u32) {
 
 /// Initializes the xAPIC Local APIC in flat physical-destination mode.
 pub fn init() -> ApicInfo {
+    // Mask legacy 8259 PIC IMRs (KVM creates PIC+IOAPIC under KVM_CREATE_IRQCHIP).
+    unsafe {
+        Port::<u8>::new(0x21).write(0xFF);
+        Port::<u8>::new(0xA1).write(0xFF);
+    }
+
     let mut msr = Msr::new(IA32_APIC_BASE_MSR);
     let mut apic_msr = unsafe { msr.read() };
 
