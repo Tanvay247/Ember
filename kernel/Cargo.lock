@@ -75,6 +75,7 @@ dependencies = [
  "virtio-drivers",
  "wasmi",
  "x86_64",
+ "zerocopy",
 ]
 
 [[package]]

@@ -21,10 +21,10 @@ fn read_tsc() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
-fn detect_ticks_per_us() -> u64 {
+fn detect_ticks_per_us() -> (u64, &'static str) {
     use core::arch::x86_64::__cpuid;
 
-    // CPUID leaf 0x4000_0000 / 0x4000_0010: KVM paravirt timing (EAX = tsc_khz).
+    // CPUID leaf 0x4000_0000 / 0x4000_0010: KVM paravirt timing (EBX/ECX/EDX = "KVMKVMKVM\0\0\0", EAX = tsc_khz).
     let leaf1 = __cpuid(1);
     if (leaf1.ecx & (1 << 31)) != 0 {
         let hv_info = __cpuid(0x4000_0000);
@@ -36,7 +36,7 @@ fn detect_ticks_per_us() -> u64 {
             let kvm_timing = __cpuid(0x4000_0010);
             let tsc_khz = kvm_timing.eax as u64;
             if tsc_khz > 0 {
-                return ((tsc_khz + 500) / 1000).max(1);
+                return (((tsc_khz + 500) / 1000).max(1), "kvm-0x40000010");
             }
         }
     }
@@ -52,7 +52,7 @@ fn detect_ticks_per_us() -> u64 {
                 / (leaf15.eax as u64);
             let ticks_per_us = tsc_hz / 1_000_000;
             if ticks_per_us > 0 {
-                return ticks_per_us;
+                return (ticks_per_us, "cpuid-0x15");
             }
         }
     }
@@ -61,19 +61,22 @@ fn detect_ticks_per_us() -> u64 {
     if max_leaf >= 0x16 {
         let leaf16 = __cpuid(0x16);
         if leaf16.eax > 0 {
-            return leaf16.eax as u64;
+            return (leaf16.eax as u64, "cpuid-0x16");
         }
     }
 
-    DEFAULT_TICKS_PER_US
+    (DEFAULT_TICKS_PER_US, "fallback")
 }
 
 /// Captures the boot TSC baseline and initializes ticks-per-microsecond scaling.
 pub fn init() {
-    let ticks_per_us = detect_ticks_per_us();
+    let (ticks_per_us, source) = detect_ticks_per_us();
     TICKS_PER_US.store(ticks_per_us, Ordering::Relaxed);
     TSC_BASELINE.store(read_tsc(), Ordering::Relaxed);
-    println!("[TIME] Monotonic TSC clock initialized ({} ticks/us)", ticks_per_us);
+    println!(
+        "[TIME] Monotonic TSC clock initialized ({} ticks/us, source={})",
+        ticks_per_us, source
+    );
 }
 
 /// Returns monotonic elapsed microseconds since `time::init()`.

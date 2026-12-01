@@ -6,9 +6,10 @@ use virtio_drivers::device::blk::{SECTOR_SIZE, VirtIOBlk};
 use virtio_drivers::device::net::VirtIONetRaw;
 use virtio_drivers::device::rng::VirtIORng;
 use virtio_drivers::transport::mmio::{MmioTransport, VirtIOHeader};
-use virtio_drivers::transport::{DeviceType, Transport};
-use virtio_drivers::{BufferDirection, Hal, PAGE_SIZE, PhysAddr};
+use virtio_drivers::transport::{DeviceStatus, DeviceType, InterruptStatus, Transport};
+use virtio_drivers::{BufferDirection, Hal, PAGE_SIZE, PhysAddr, Result as VirtioResult};
 use x86_64::PhysAddr as X86PhysAddr;
+use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::memory;
 
@@ -18,9 +19,102 @@ pub const NET_QUEUE_SIZE: usize = 64;
 const VIRTIO_MMIO_INTERRUPT_STATUS_OFFSET: u64 = 0x60;
 const VIRTIO_MMIO_INTERRUPT_ACK_OFFSET: u64 = 0x64;
 
-pub type EmberVirtioNet = VirtIONetRaw<EmberHal, MmioTransport<'static>, NET_QUEUE_SIZE>;
-pub type EmberVirtioBlk = VirtIOBlk<EmberHal, MmioTransport<'static>>;
-pub type EmberVirtioRng = VirtIORng<EmberHal, MmioTransport<'static>>;
+/// Thin wrapper over `MmioTransport<'static>` enforcing strict VirtIO Spec §3.1.1 status
+/// transitions (`0x0 -> 0x1 (ACKNOWLEDGE) -> 0x3 (ACKNOWLEDGE | DRIVER)`) required by Firecracker.
+pub struct StrictMmioTransport(MmioTransport<'static>);
+
+impl StrictMmioTransport {
+    pub fn new(inner: MmioTransport<'static>) -> Self {
+        Self(inner)
+    }
+}
+
+impl Transport for StrictMmioTransport {
+    fn device_type(&self) -> DeviceType {
+        self.0.device_type()
+    }
+
+    fn read_device_features(&mut self) -> u64 {
+        self.0.read_device_features()
+    }
+
+    fn write_driver_features(&mut self, driver_features: u64) {
+        self.0.write_driver_features(driver_features);
+    }
+
+    fn max_queue_size(&mut self, queue: u16) -> u32 {
+        self.0.max_queue_size(queue)
+    }
+
+    fn notify(&mut self, queue: u16) {
+        self.0.notify(queue);
+    }
+
+    fn get_status(&self) -> DeviceStatus {
+        self.0.get_status()
+    }
+
+    fn set_status(&mut self, status: DeviceStatus) {
+        if status == (DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER)
+            && self.0.get_status().is_empty()
+        {
+            self.0.set_status(DeviceStatus::ACKNOWLEDGE);
+        }
+        self.0.set_status(status);
+    }
+
+    fn set_guest_page_size(&mut self, guest_page_size: u32) {
+        self.0.set_guest_page_size(guest_page_size);
+    }
+
+    fn requires_legacy_layout(&self) -> bool {
+        self.0.requires_legacy_layout()
+    }
+
+    fn queue_set(
+        &mut self,
+        queue: u16,
+        size: u32,
+        descriptors: PhysAddr,
+        driver_area: PhysAddr,
+        device_area: PhysAddr,
+    ) {
+        self.0
+            .queue_set(queue, size, descriptors, driver_area, device_area);
+    }
+
+    fn queue_unset(&mut self, queue: u16) {
+        self.0.queue_unset(queue);
+    }
+
+    fn queue_used(&mut self, queue: u16) -> bool {
+        self.0.queue_used(queue)
+    }
+
+    fn ack_interrupt(&mut self) -> InterruptStatus {
+        self.0.ack_interrupt()
+    }
+
+    fn read_config_generation(&self) -> u32 {
+        self.0.read_config_generation()
+    }
+
+    fn read_config_space<T: FromBytes + IntoBytes>(&self, offset: usize) -> VirtioResult<T> {
+        self.0.read_config_space(offset)
+    }
+
+    fn write_config_space<T: IntoBytes + Immutable>(
+        &mut self,
+        offset: usize,
+        value: T,
+    ) -> VirtioResult<()> {
+        self.0.write_config_space(offset, value)
+    }
+}
+
+pub type EmberVirtioNet = VirtIONetRaw<EmberHal, StrictMmioTransport, NET_QUEUE_SIZE>;
+pub type EmberVirtioBlk = VirtIOBlk<EmberHal, StrictMmioTransport>;
+pub type EmberVirtioRng = VirtIORng<EmberHal, StrictMmioTransport>;
 
 static DMA_ZERO_COPY_SHARES: AtomicU64 = AtomicU64::new(0);
 static DMA_BOUNCE_COPIES: AtomicU64 = AtomicU64::new(0);
@@ -228,6 +322,7 @@ pub fn probe_and_init_devices(cmdline: &str) -> VirtioDevices {
 
         let version = transport.version();
         let dev_type = transport.device_type();
+        let transport = StrictMmioTransport::new(transport);
         println!(
             "[VIRTIO] mmio@{:#x} size={} irq={} version={:?} type={:?}",
             dev.base, dev.size, dev.irq, version, dev_type
