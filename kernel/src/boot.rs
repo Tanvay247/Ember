@@ -87,6 +87,10 @@ global_asm!(
         shr ecx, 2
         rep stosd
 
+        // Initialize a valid 32-bit stack pointer at the top of BOOT_STACK before any push/retf.
+        // Firecracker strictly follows the PVH ABI and enters _pvh_start with ESP = 0.
+        mov esp, offset BOOT_STACK + {guard_size} + {stack_size}
+
         // PML4[0] -> BOOT_PDPT | PRESENT | WRITABLE (0x03)
         mov eax, offset BOOT_PDPT
         or eax, 0x03
@@ -130,9 +134,10 @@ global_asm!(
         or eax, 1 << 8
         wrmsr
 
-        // Enable Paging (CR0.PG = 1 << 31) and Protection (CR0.PE = 1 << 0)
+        // Enable Paging (CR0.PG = 1 << 31) and Protection (CR0.PE = 1 << 0), and clear CD/NW.
         mov eax, cr0
         or eax, (1 << 31) | (1 << 0)
+        and eax, 0x9FFFFFFF
         mov cr0, eax
 
         // Load minimal 64-bit GDT and far-jump into 64-bit code segment (0x08)
@@ -144,12 +149,13 @@ global_asm!(
 
     .code64
     _start64:
-        xor eax, eax
+        mov ax, 0x10
         mov ds, ax
         mov es, ax
+        mov ss, ax
+        xor eax, eax
         mov fs, ax
         mov gs, ax
-        mov ss, ax
 
         // Set 16-byte-aligned top of 512 KiB usable boot stack above the 4 KiB guard page.
         mov rsp, offset BOOT_STACK + {guard_size} + {stack_size}

@@ -24,6 +24,23 @@ fn read_tsc() -> u64 {
 fn detect_ticks_per_us() -> u64 {
     use core::arch::x86_64::__cpuid;
 
+    // CPUID leaf 0x4000_0000 / 0x4000_0010: KVM paravirt timing (EAX = tsc_khz).
+    let leaf1 = __cpuid(1);
+    if (leaf1.ecx & (1 << 31)) != 0 {
+        let hv_info = __cpuid(0x4000_0000);
+        if hv_info.ebx == u32::from_le_bytes(*b"KVMK")
+            && hv_info.ecx == u32::from_le_bytes(*b"VMKV")
+            && hv_info.edx == u32::from_le_bytes(*b"M\0\0\0")
+            && hv_info.eax >= 0x4000_0010
+        {
+            let kvm_timing = __cpuid(0x4000_0010);
+            let tsc_khz = kvm_timing.eax as u64;
+            if tsc_khz > 0 {
+                return ((tsc_khz + 500) / 1000).max(1);
+            }
+        }
+    }
+
     let max_leaf = __cpuid(0).eax;
 
     // CPUID leaf 0x15: TSC/Core Crystal Clock Information.

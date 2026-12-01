@@ -10,6 +10,9 @@ jobs:
   benchmark:
     runs-on: ubuntu-24.04
     steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
       - name: Check KVM Hardware Support
         run: |
           uname -m
@@ -18,6 +21,19 @@ jobs:
             exit 1
           fi
           ls -l /dev/kvm
+
+      - name: Install Pinned Rust Toolchain & Targets
+        run: |
+          rustup show active-toolchain || true
+          rustup target add x86_64-unknown-none wasm32-unknown-unknown
+          rustup component add llvm-tools-preview
+          rustc --version
+          cargo --version
+
+      - name: Package Ember Firecracker Bundle
+        run: |
+          cargo run -- package
+          ls -lh dist
 
       - name: Install Firecracker and wrk
         run: |
@@ -31,15 +47,6 @@ jobs:
           sudo chmod +x /usr/local/bin/firecracker
           firecracker --version
 
-      - name: Download Ember v0.8.0 Release Bundle
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          mkdir -p ember-dist
-          gh release download v0.8.0 -R "${{ github.repository }}" -p 'ember-v0.8.0-x86_64-firecracker.tar.gz'
-          tar -xzf ember-v0.8.0-x86_64-firecracker.tar.gz -C ember-dist
-          ls -lh ember-dist
-
       - name: Configure tap0 Network Interface
         run: |
           sudo ip tuntap add dev tap0 mode tap
@@ -48,7 +55,7 @@ jobs:
           ip addr show tap0
 
       - name: Boot Ember on Firecracker & Run Benchmarks
-        working-directory: ember-dist
+        working-directory: dist
         run: |
           set +e
           echo "=== 1. Starting Ember on AWS Firecracker ==="
