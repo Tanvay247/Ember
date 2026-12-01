@@ -92,6 +92,15 @@ impl Transport for StrictMmioTransport {
         driver_area: PhysAddr,
         device_area: PhysAddr,
     ) {
+        if self.0.device_type() == DeviceType::Network {
+            if queue == 0 {
+                NET_RX_DRIVER_PA.store(driver_area, Ordering::Release);
+                NET_RX_DEVICE_PA.store(device_area, Ordering::Release);
+            } else if queue == 1 {
+                NET_TX_DRIVER_PA.store(driver_area, Ordering::Release);
+                NET_TX_DEVICE_PA.store(device_area, Ordering::Release);
+            }
+        }
         self.0
             .queue_set(queue, size, descriptors, driver_area, device_area);
     }
@@ -132,6 +141,43 @@ pub type EmberVirtioRng = VirtIORng<EmberHal, StrictMmioTransport>;
 static DMA_ZERO_COPY_SHARES: AtomicU64 = AtomicU64::new(0);
 static DMA_BOUNCE_COPIES: AtomicU64 = AtomicU64::new(0);
 static NET_MMIO_BASE: AtomicU64 = AtomicU64::new(0);
+static NET_RX_DRIVER_PA: AtomicU64 = AtomicU64::new(0);
+static NET_RX_DEVICE_PA: AtomicU64 = AtomicU64::new(0);
+static NET_TX_DRIVER_PA: AtomicU64 = AtomicU64::new(0);
+static NET_TX_DEVICE_PA: AtomicU64 = AtomicU64::new(0);
+
+/// Reads raw `avail.idx` and `used.idx` for RX (`queue=0`) and TX (`queue=1`) directly
+/// from physical ring memory (`driver_area + 2`, `device_area + 2`) via volatile reads.
+pub fn net_ring_indices() -> (u16, u16, u16, u16) {
+    let rx_drv = NET_RX_DRIVER_PA.load(Ordering::Acquire);
+    let rx_dev = NET_RX_DEVICE_PA.load(Ordering::Acquire);
+    let tx_drv = NET_TX_DRIVER_PA.load(Ordering::Acquire);
+    let tx_dev = NET_TX_DEVICE_PA.load(Ordering::Acquire);
+    // SAFETY: Stored physical addresses originate from `EmberHal::dma_alloc` in the < 4 GiB identity map.
+    unsafe {
+        let rx_avail = if rx_drv != 0 {
+            core::ptr::read_volatile((rx_drv + 2) as *const u16)
+        } else {
+            0
+        };
+        let rx_used = if rx_dev != 0 {
+            core::ptr::read_volatile((rx_dev + 2) as *const u16)
+        } else {
+            0
+        };
+        let tx_avail = if tx_drv != 0 {
+            core::ptr::read_volatile((tx_drv + 2) as *const u16)
+        } else {
+            0
+        };
+        let tx_used = if tx_dev != 0 {
+            core::ptr::read_volatile((tx_dev + 2) as *const u16)
+        } else {
+            0
+        };
+        (rx_avail, rx_used, tx_avail, tx_used)
+    }
+}
 
 /// Returns `(dma_zero_copy_shares, dma_bounce_copies)` observed by `EmberHal::share`.
 pub fn dma_stats() -> (u64, u64) {

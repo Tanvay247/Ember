@@ -161,10 +161,13 @@ impl ZeroCopyNetState {
         TX_POOL_FREE.store(state.pool.tx_free_count() as u64, Ordering::Relaxed);
         RX_RING_DEPTH.store(state.rx_ring_depth as u64, Ordering::Relaxed);
         if DEBUG_NET.load(Ordering::Relaxed) {
+            let (rx_avail, rx_used, _, _) = crate::virtio::net_ring_indices();
             println!(
-                "[CHK-NET-INIT] rx_posted={} can_recv={}",
+                "[CHK-NET-INIT] rx_posted={} can_recv={} rx_avail={} rx_used={}",
                 state.rx_ring_depth,
-                state.raw.poll_receive().is_some()
+                state.raw.poll_receive().is_some(),
+                rx_avail,
+                rx_used
             );
         }
         state

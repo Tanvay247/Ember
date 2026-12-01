@@ -248,15 +248,20 @@ impl Executor {
                     let net_dbg = net::debug_stats();
                     let mmio_isr = virtio::read_net_interrupt_status_raw();
                     let can_recv = net::can_recv();
+                    let (rx_avail, rx_used, tx_avail, tx_used) = virtio::net_ring_indices();
                     let halts = IDLE_HALTS.load(Ordering::Relaxed);
                     println!(
-                        "[CHK-HB] net_irqs={} isr_mask={:#x} isr_zero={} timer_irqs={} mmio_isr={:#x} can_recv={} polls={} recv_calls={} recv_attempts={} rx={} rx_errs={} tx={} halts={}",
+                        "[CHK-HB] net_irqs={} isr_mask={:#x} isr_zero={} timer_irqs={} mmio_isr={:#x} can_recv={} rx_ring=(avail={},used={}) tx_ring=(avail={},used={}) polls={} recv_calls={} recv_attempts={} rx={} rx_errs={} tx={} halts={}",
                         irq.virtio_net_irqs,
                         irq.isr_status_mask,
                         irq.isr_zero_count,
                         irq.lapic_timer_irqs,
                         mmio_isr,
                         can_recv,
+                        rx_avail,
+                        rx_used,
+                        tx_avail,
+                        tx_used,
                         net_dbg.polls,
                         net_dbg.recv_calls,
                         net_dbg.recv_attempts,
