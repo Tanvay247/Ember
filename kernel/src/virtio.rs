@@ -168,6 +168,16 @@ pub fn ack_net_interrupt_from_isr() -> u32 {
     }
 }
 
+/// Non-destructively reads the raw `virtio-net` MMIO `InterruptStatus` register (`+0x60`).
+#[inline]
+pub fn read_net_interrupt_status_raw() -> u32 {
+    let base = NET_MMIO_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return 0;
+    }
+    unsafe { core::ptr::read_volatile((base + VIRTIO_MMIO_INTERRUPT_STATUS_OFFSET) as *const u32) }
+}
+
 /// Initialized VirtIO devices discovered from the PVH command line.
 pub struct VirtioDevices {
     pub net: Option<EmberVirtioNet>,

@@ -11,7 +11,7 @@ use core::task::Poll;
 use core::task::{Context, RawWaker, RawWakerVTable, Waker};
 use spin::Mutex;
 
-use crate::{apic, interrupts, net, time};
+use crate::{apic, interrupts, net, println, time, virtio};
 
 static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 static IDLE_HALTS: AtomicU64 = AtomicU64::new(0);
@@ -233,9 +233,36 @@ impl Executor {
     pub fn run_forever_with<F: FnMut() -> bool>(&mut self, mut poll_io: F) -> ! {
         const ADAPTIVE_SPIN_ITERS: u32 = 64;
         const MIN_ONESHOT_TIMER_US: u64 = 500;
+        const DEBUG_HEARTBEAT_US: u64 = 1_000_000;
+        let debug_net = net::debug_enabled();
+        let mut hb_logged: u8 = 0;
+        let mut next_hb_us = time::now_us().saturating_add(DEBUG_HEARTBEAT_US);
         let mut idle_spins: u32 = 0;
 
         loop {
+            if debug_net && hb_logged < 4 {
+                let now = time::now_us();
+                if now >= next_hb_us {
+                    let irq = interrupts::irq_stats();
+                    let net_s = net::stats();
+                    let mmio_isr = virtio::read_net_interrupt_status_raw();
+                    let can_recv = net::can_recv();
+                    let halts = IDLE_HALTS.load(Ordering::Relaxed);
+                    println!(
+                        "[CHK-HB] net_irqs={} timer_irqs={} mmio_isr={:#x} can_recv={} rx={} tx={} halts={}",
+                        irq.virtio_net_irqs,
+                        irq.lapic_timer_irqs,
+                        mmio_isr,
+                        can_recv,
+                        net_s.rx_packets,
+                        net_s.tx_packets,
+                        halts
+                    );
+                    hb_logged += 1;
+                    next_hb_us = now.saturating_add(DEBUG_HEARTBEAT_US);
+                }
+            }
+
             let io_did_work = poll_io();
             let woken_timers = time::poll_timers();
             let polled_tasks = self.poll_ready_batch();
@@ -251,12 +278,19 @@ impl Executor {
                 continue;
             }
 
-            let next_delay_us = match (time::next_timer_delay_us(), net::poll_delay_us()) {
+            let mut next_delay_us = match (time::next_timer_delay_us(), net::poll_delay_us()) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (Some(a), None) => Some(a),
                 (None, Some(b)) => Some(b),
                 (None, None) => None,
             };
+            if debug_net && hb_logged < 4 {
+                let hb_rem = next_hb_us.saturating_sub(time::now_us());
+                next_delay_us = Some(match next_delay_us {
+                    Some(d) => d.min(hb_rem),
+                    None => hb_rem,
+                });
+            }
             if next_delay_us == Some(0) {
                 idle_spins = 0;
                 continue;

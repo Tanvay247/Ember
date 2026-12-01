@@ -28,6 +28,7 @@ pub struct RuntimeConfig {
     pub reboot_on_reset: bool,
     pub panic_reboot: bool,
     pub allow_shutdown: bool,
+    pub debug_net: bool,
     pub source: ConfigSource,
 }
 
@@ -41,6 +42,7 @@ impl RuntimeConfig {
             reboot_on_reset: true,
             panic_reboot: false,
             allow_shutdown: false,
+            debug_net: false,
             source: ConfigSource::Default,
         }
     }
@@ -205,6 +207,20 @@ pub fn parse_from_cmdline(cmdline: &str) -> RuntimeConfig {
                 }
                 _ => {
                     println!("[CFG] WARN: ignoring invalid ember.shutdown='{}'", val);
+                }
+            }
+        } else if let Some(val) = token.strip_prefix("ember.debug_net=") {
+            match val {
+                "1" | "true" => {
+                    cfg.debug_net = true;
+                    overridden = true;
+                }
+                "0" | "false" => {
+                    cfg.debug_net = false;
+                    overridden = true;
+                }
+                _ => {
+                    println!("[CFG] WARN: ignoring invalid ember.debug_net='{}'", val);
                 }
             }
         }

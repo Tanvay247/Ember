@@ -2,7 +2,7 @@ use alloc::vec;
 use core::cell::RefCell;
 use core::future::poll_fn;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::Poll;
 use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
 #[cfg(feature = "selftest")]
@@ -32,6 +32,67 @@ static RX_BYTES: AtomicU64 = AtomicU64::new(0);
 static TX_BYTES: AtomicU64 = AtomicU64::new(0);
 static TX_POOL_FREE: AtomicU64 = AtomicU64::new(TX_SLOTS as u64);
 static RX_RING_DEPTH: AtomicU64 = AtomicU64::new(0);
+static DEBUG_NET: AtomicBool = AtomicBool::new(false);
+static DBG_RX_COUNT: AtomicU64 = AtomicU64::new(0);
+static DBG_TX_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Returns whether runtime networking diagnostics (`ember.debug_net=1`) are enabled.
+pub fn debug_enabled() -> bool {
+    DEBUG_NET.load(Ordering::Relaxed)
+}
+
+/// Returns `true` if the `virtio-net` RX used ring has a completed packet waiting.
+pub fn can_recv() -> bool {
+    let guard = NET_STACK.lock();
+    let Some(stack) = guard.as_ref() else {
+        return false;
+    };
+    let ready = stack.device.state.borrow().raw.poll_receive().is_some();
+    ready
+}
+
+/// Completes a Linux `TUN_F_CSUM` partial checksum in-place when `VIRTIO_NET_HDR_F_NEEDS_CSUM` is set.
+fn complete_virtio_partial_checksum(hdr: &[u8], payload: &mut [u8]) -> bool {
+    const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 0x01;
+    if hdr.len() < 10 || (hdr[0] & VIRTIO_NET_HDR_F_NEEDS_CSUM) == 0 {
+        return false;
+    }
+
+    let csum_start = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
+    let csum_offset = u16::from_le_bytes([hdr[8], hdr[9]]) as usize;
+    let Some(csum_pos) = csum_start.checked_add(csum_offset) else {
+        return false;
+    };
+    let Some(csum_end) = csum_pos.checked_add(2) else {
+        return false;
+    };
+    if csum_end > payload.len() {
+        return false;
+    }
+
+    let mut sum: u32 = 0;
+    let data = &payload[csum_start..];
+    let mut i = 0usize;
+    while i + 1 < data.len() {
+        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < data.len() {
+        sum += (data[i] as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    let mut folded = !(sum as u16);
+    // UDP checksum 0x0000 must be encoded as 0xFFFF per RFC 768.
+    let is_ipv4_udp =
+        payload.len() > 23 && payload[12] == 0x08 && payload[13] == 0x00 && payload[23] == 17;
+    if folded == 0 && is_ipv4_udp {
+        folded = 0xFFFF;
+    }
+    payload[csum_pos..csum_end].copy_from_slice(&folded.to_be_bytes());
+    true
+}
 
 /// Live zero-copy networking telemetry counters.
 pub struct NetStats {
@@ -210,9 +271,50 @@ impl TxToken for ZeroCopyTxToken<'_> {
                     state.reclaim_tx();
                     core::hint::spin_loop();
                 }
-                Err(err) => panic!("virtio-net transmit_begin failed: {:?}", err),
+                Err(err) => {
+                    if DEBUG_NET.load(Ordering::Relaxed) {
+                        let ethertype = if len >= 14 {
+                            let frame = unsafe {
+                                core::slice::from_raw_parts(buf_ptr.add(hdr_len), len)
+                            };
+                            u16::from_be_bytes([frame[12], frame[13]])
+                        } else {
+                            0
+                        };
+                        let n = DBG_TX_COUNT.fetch_add(1, Ordering::Relaxed);
+                        if n < 8 {
+                            println!(
+                                "[CHK-TX] #{} hdr_len={} pkt_len={} ethertype={:#06x} ok=false",
+                                n + 1,
+                                hdr_len,
+                                len,
+                                ethertype
+                            );
+                        }
+                    }
+                    panic!("virtio-net transmit_begin failed: {:?}", err);
+                }
             }
         };
+
+        if DEBUG_NET.load(Ordering::Relaxed) {
+            let n = DBG_TX_COUNT.fetch_add(1, Ordering::Relaxed);
+            if n < 8 {
+                let ethertype = if len >= 14 {
+                    let frame = unsafe { core::slice::from_raw_parts(buf_ptr.add(hdr_len), len) };
+                    u16::from_be_bytes([frame[12], frame[13]])
+                } else {
+                    0
+                };
+                println!(
+                    "[CHK-TX] #{} hdr_len={} pkt_len={} ethertype={:#06x} ok=true",
+                    n + 1,
+                    hdr_len,
+                    len,
+                    ethertype
+                );
+            }
+        }
 
         assert!(state.tx_inflight[token as usize].is_none());
         state.tx_inflight[token as usize] = Some((slot, tx_len));
@@ -247,11 +349,46 @@ impl Device for ZeroCopyNetDriver {
         state.rx_ring_depth -= 1;
         RX_RING_DEPTH.store(state.rx_ring_depth as u64, Ordering::Relaxed);
 
-        let (hdr_len, pkt_len) = {
+        let (hdr_len, pkt_len, csum_fixed, dbg_hdr_flags, dbg_csum, dbg_ethertype) = {
             let buf = unsafe { state.pool.slot_slice_mut(slot) };
-            unsafe { state.raw.receive_complete(token, buf) }
-                .expect("virtio-net receive_complete failed")
+            let (hdr_len, pkt_len) = unsafe { state.raw.receive_complete(token, buf) }
+                .expect("virtio-net receive_complete failed");
+            let (hdr, rest) = buf.split_at_mut(hdr_len);
+            let payload = &mut rest[..pkt_len];
+            let csum_fixed = complete_virtio_partial_checksum(hdr, payload);
+            let flags = hdr.first().copied().unwrap_or(0);
+            let csum = if hdr.len() >= 10 {
+                (
+                    u16::from_le_bytes([hdr[6], hdr[7]]),
+                    u16::from_le_bytes([hdr[8], hdr[9]]),
+                )
+            } else {
+                (0, 0)
+            };
+            let ethertype = if payload.len() >= 14 {
+                u16::from_be_bytes([payload[12], payload[13]])
+            } else {
+                0
+            };
+            (hdr_len, pkt_len, csum_fixed, flags, csum, ethertype)
         };
+
+        if DEBUG_NET.load(Ordering::Relaxed) {
+            let n = DBG_RX_COUNT.fetch_add(1, Ordering::Relaxed);
+            if n < 8 {
+                println!(
+                    "[CHK-RX] #{} hdr_len={} pkt_len={} hdr_flags={:#x} csum=({},{}) ethertype={:#06x} csum_fixed={}",
+                    n + 1,
+                    hdr_len,
+                    pkt_len,
+                    dbg_hdr_flags,
+                    dbg_csum.0,
+                    dbg_csum.1,
+                    dbg_ethertype,
+                    csum_fixed
+                );
+            }
+        }
 
         let pkt_ptr = unsafe { NonNull::new_unchecked(state.pool.slot_ptr(slot).add(hdr_len)) };
 
@@ -325,6 +462,10 @@ fn create_interface(device: &mut ZeroCopyNetDriver, mac: [u8; 6], cfg: &RuntimeC
 /// Initializes `ZeroCopyNetDriver` and promotes the live network stack into `NET_STACK`,
 /// preserving the already-posted 32 DMA RX ring descriptors with zero re-allocation.
 pub fn init_stack(virtio_net: EmberVirtioNet, cfg: &RuntimeConfig) {
+    DEBUG_NET.store(cfg.debug_net, Ordering::Release);
+    DBG_RX_COUNT.store(0, Ordering::Relaxed);
+    DBG_TX_COUNT.store(0, Ordering::Relaxed);
+
     let mac = virtio_net.mac_address();
     let mut device = ZeroCopyNetDriver::new(virtio_net);
     let iface = create_interface(&mut device, mac, cfg);
