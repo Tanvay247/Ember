@@ -35,10 +35,33 @@ static RX_RING_DEPTH: AtomicU64 = AtomicU64::new(0);
 static DEBUG_NET: AtomicBool = AtomicBool::new(false);
 static DBG_RX_COUNT: AtomicU64 = AtomicU64::new(0);
 static DBG_TX_COUNT: AtomicU64 = AtomicU64::new(0);
+static DBG_RX_ERR_COUNT: AtomicU64 = AtomicU64::new(0);
+static NET_POLLS: AtomicU64 = AtomicU64::new(0);
+static RECV_CALLS: AtomicU64 = AtomicU64::new(0);
+static RECV_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+static RX_ERRS: AtomicU64 = AtomicU64::new(0);
 
 /// Returns whether runtime networking diagnostics (`ember.debug_net=1`) are enabled.
 pub fn debug_enabled() -> bool {
     DEBUG_NET.load(Ordering::Relaxed)
+}
+
+/// Snapshot of RX/poll trace counters used by `[CHK-HB]` diagnostics.
+pub struct NetDebugStats {
+    pub polls: u64,
+    pub recv_calls: u64,
+    pub recv_attempts: u64,
+    pub rx_errs: u64,
+}
+
+/// Returns a snapshot of `net::poll` / `Device::receive` trace counters.
+pub fn debug_stats() -> NetDebugStats {
+    NetDebugStats {
+        polls: NET_POLLS.load(Ordering::Relaxed),
+        recv_calls: RECV_CALLS.load(Ordering::Relaxed),
+        recv_attempts: RECV_ATTEMPTS.load(Ordering::Relaxed),
+        rx_errs: RX_ERRS.load(Ordering::Relaxed),
+    }
 }
 
 /// Returns `true` if the `virtio-net` RX used ring has a completed packet waiting.
@@ -137,6 +160,13 @@ impl ZeroCopyNetState {
         state.prepost_rx();
         TX_POOL_FREE.store(state.pool.tx_free_count() as u64, Ordering::Relaxed);
         RX_RING_DEPTH.store(state.rx_ring_depth as u64, Ordering::Relaxed);
+        if DEBUG_NET.load(Ordering::Relaxed) {
+            println!(
+                "[CHK-NET-INIT] rx_posted={} can_recv={}",
+                state.rx_ring_depth,
+                state.raw.poll_receive().is_some()
+            );
+        }
         state
     }
 
@@ -338,42 +368,70 @@ impl Device for ZeroCopyNetDriver {
         Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let debug = DEBUG_NET.load(Ordering::Relaxed);
+        if debug {
+            RECV_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
         let mut state_guard = self.state.borrow_mut();
         let state = &mut *state_guard;
         state.reclaim_tx();
 
         let token = state.raw.poll_receive()?;
+        if debug {
+            RECV_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        }
         let slot = state.rx_inflight[token as usize]
             .take()
             .expect("completed RX token missing from rx_inflight");
+
+        let recv_res = {
+            let buf = unsafe { state.pool.slot_slice_mut(slot) };
+            match unsafe { state.raw.receive_complete(token, buf) } {
+                Ok((hdr_len, pkt_len)) => {
+                    let (hdr, rest) = buf.split_at_mut(hdr_len);
+                    let payload = &mut rest[..pkt_len];
+                    let csum_fixed = complete_virtio_partial_checksum(hdr, payload);
+                    let flags = hdr.first().copied().unwrap_or(0);
+                    let csum = if hdr.len() >= 10 {
+                        (
+                            u16::from_le_bytes([hdr[6], hdr[7]]),
+                            u16::from_le_bytes([hdr[8], hdr[9]]),
+                        )
+                    } else {
+                        (0, 0)
+                    };
+                    let ethertype = if payload.len() >= 14 {
+                        u16::from_be_bytes([payload[12], payload[13]])
+                    } else {
+                        0
+                    };
+                    Ok((hdr_len, pkt_len, csum_fixed, flags, csum, ethertype))
+                }
+                Err(err) => Err(err),
+            }
+        };
+
+        let (hdr_len, pkt_len, csum_fixed, dbg_hdr_flags, dbg_csum, dbg_ethertype) = match recv_res
+        {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                if debug {
+                    RX_ERRS.fetch_add(1, Ordering::Relaxed);
+                    let err_n = DBG_RX_ERR_COUNT.fetch_add(1, Ordering::Relaxed);
+                    if err_n < 8 {
+                        println!("[CHK-RX-ERR] token={} err={:?}", token, err);
+                    }
+                    state.rx_inflight[token as usize] = Some(slot);
+                    return None;
+                }
+                panic!("virtio-net receive_complete failed: {:?}", err);
+            }
+        };
+
         state.rx_ring_depth -= 1;
         RX_RING_DEPTH.store(state.rx_ring_depth as u64, Ordering::Relaxed);
 
-        let (hdr_len, pkt_len, csum_fixed, dbg_hdr_flags, dbg_csum, dbg_ethertype) = {
-            let buf = unsafe { state.pool.slot_slice_mut(slot) };
-            let (hdr_len, pkt_len) = unsafe { state.raw.receive_complete(token, buf) }
-                .expect("virtio-net receive_complete failed");
-            let (hdr, rest) = buf.split_at_mut(hdr_len);
-            let payload = &mut rest[..pkt_len];
-            let csum_fixed = complete_virtio_partial_checksum(hdr, payload);
-            let flags = hdr.first().copied().unwrap_or(0);
-            let csum = if hdr.len() >= 10 {
-                (
-                    u16::from_le_bytes([hdr[6], hdr[7]]),
-                    u16::from_le_bytes([hdr[8], hdr[9]]),
-                )
-            } else {
-                (0, 0)
-            };
-            let ethertype = if payload.len() >= 14 {
-                u16::from_be_bytes([payload[12], payload[13]])
-            } else {
-                0
-            };
-            (hdr_len, pkt_len, csum_fixed, flags, csum, ethertype)
-        };
-
-        if DEBUG_NET.load(Ordering::Relaxed) {
+        if debug {
             let n = DBG_RX_COUNT.fetch_add(1, Ordering::Relaxed);
             if n < 8 {
                 println!(
@@ -465,6 +523,11 @@ pub fn init_stack(virtio_net: EmberVirtioNet, cfg: &RuntimeConfig) {
     DEBUG_NET.store(cfg.debug_net, Ordering::Release);
     DBG_RX_COUNT.store(0, Ordering::Relaxed);
     DBG_TX_COUNT.store(0, Ordering::Relaxed);
+    DBG_RX_ERR_COUNT.store(0, Ordering::Relaxed);
+    NET_POLLS.store(0, Ordering::Relaxed);
+    RECV_CALLS.store(0, Ordering::Relaxed);
+    RECV_ATTEMPTS.store(0, Ordering::Relaxed);
+    RX_ERRS.store(0, Ordering::Relaxed);
 
     let mac = virtio_net.mac_address();
     let mut device = ZeroCopyNetDriver::new(virtio_net);
@@ -589,6 +652,9 @@ pub fn run_ping_test(cfg: &RuntimeConfig) {
 
 /// Polls the `smoltcp` interface once, returning `true` if network activity occurred.
 pub fn poll() -> bool {
+    if DEBUG_NET.load(Ordering::Relaxed) {
+        NET_POLLS.fetch_add(1, Ordering::Relaxed);
+    }
     let had_irq = crate::interrupts::take_net_irq_pending();
     let mut guard = NET_STACK.lock();
     let Some(stack) = guard.as_mut() else {

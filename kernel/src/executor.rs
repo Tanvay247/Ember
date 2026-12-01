@@ -245,16 +245,23 @@ impl Executor {
                 if now >= next_hb_us {
                     let irq = interrupts::irq_stats();
                     let net_s = net::stats();
+                    let net_dbg = net::debug_stats();
                     let mmio_isr = virtio::read_net_interrupt_status_raw();
                     let can_recv = net::can_recv();
                     let halts = IDLE_HALTS.load(Ordering::Relaxed);
                     println!(
-                        "[CHK-HB] net_irqs={} timer_irqs={} mmio_isr={:#x} can_recv={} rx={} tx={} halts={}",
+                        "[CHK-HB] net_irqs={} isr_mask={:#x} isr_zero={} timer_irqs={} mmio_isr={:#x} can_recv={} polls={} recv_calls={} recv_attempts={} rx={} rx_errs={} tx={} halts={}",
                         irq.virtio_net_irqs,
+                        irq.isr_status_mask,
+                        irq.isr_zero_count,
                         irq.lapic_timer_irqs,
                         mmio_isr,
                         can_recv,
+                        net_dbg.polls,
+                        net_dbg.recv_calls,
+                        net_dbg.recv_attempts,
                         net_s.rx_packets,
+                        net_dbg.rx_errs,
                         net_s.tx_packets,
                         halts
                     );
