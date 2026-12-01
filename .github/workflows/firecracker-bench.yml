@@ -59,13 +59,16 @@ jobs:
         working-directory: dist
         run: |
           set +e
+          DIAG_DIR="$PWD/fc-diag"
+          mkdir -p "$DIAG_DIR"
           echo "=== Commit: $(git rev-parse --short HEAD) ==="
           echo "=== 1. Starting Ember on AWS Firecracker (Diagnostic/Smoke Boot) ==="
-          jq '.["boot-source"]["boot_args"] += " ember.debug_net=1"' firecracker.json > /tmp/firecracker-debug.json
-          : > /tmp/fc-vmm.log
-          sudo timeout 12 tcpdump -nn -e -l -c 16 -i tap0 > /tmp/tap0-dump.log 2>&1 &
+          jq '.["boot-source"]["boot_args"] += " ember.debug_net=1"' firecracker.json > "$DIAG_DIR/firecracker-debug.json"
+          sudo rm -f "$DIAG_DIR/fc-vmm.log"
+          sudo install -m 644 /dev/null "$DIAG_DIR/fc-vmm.log"
+          sudo timeout 12 tcpdump -nn -e -l -c 16 -i tap0 > "$DIAG_DIR/tap0-dump.log" 2>&1 &
           TCPDUMP_PID=$!
-          sudo firecracker --no-api --config-file /tmp/firecracker-debug.json --log-path /tmp/fc-vmm.log --level Debug > /tmp/ember-fc.log 2>&1 &
+          sudo firecracker --no-api --config-file "$DIAG_DIR/firecracker-debug.json" --log-path "$DIAG_DIR/fc-vmm.log" --level Debug > "$DIAG_DIR/ember-fc.log" 2>&1 &
           FC_PID=$!
 
           READY=0
@@ -88,11 +91,11 @@ jobs:
             sudo kill "$TCPDUMP_PID" 2>/dev/null || true
             wait "$TCPDUMP_PID" 2>/dev/null || true
             echo "=== Firecracker Serial Log (First Boot) ==="
-            cat /tmp/ember-fc.log || true
+            cat "$DIAG_DIR/ember-fc.log" || true
             echo "=== Host tap0 tcpdump ==="
-            cat /tmp/tap0-dump.log || true
+            cat "$DIAG_DIR/tap0-dump.log" || true
             echo "=== Firecracker VMM Debug Log (tail) ==="
-            grep -iE 'net|tap|rx|tx|queue|err|warn|virtio' /tmp/fc-vmm.log | tail -n 80 || tail -n 80 /tmp/fc-vmm.log || true
+            { sudo grep -iE 'net|tap|rx|tx|queue|err|warn|virtio' "$DIAG_DIR/fc-vmm.log" || sudo cat "$DIAG_DIR/fc-vmm.log"; } | tail -n 80 || true
             echo "ERROR: Ember did not answer on http://172.16.0.2/health within ~10 seconds."
             exit 1
           fi
@@ -101,9 +104,9 @@ jobs:
           wait "$TCPDUMP_PID" 2>/dev/null || true
 
           echo "=== Firecracker Serial Log (First Boot) ==="
-          cat /tmp/ember-fc.log || true
+          cat "$DIAG_DIR/ember-fc.log" || true
           echo "=== Host tap0 tcpdump ==="
-          cat /tmp/tap0-dump.log || true
+          cat "$DIAG_DIR/tap0-dump.log" || true
 
           echo "=== 2. Endpoint Smoke Tests ==="
           echo "-- /health --"
@@ -124,7 +127,7 @@ jobs:
           sleep 0.2
 
           echo "=== Starting Production Firecracker Instance for wrk ==="
-          sudo firecracker --no-api --config-file firecracker.json > /tmp/ember-fc-prod.log 2>&1 &
+          sudo firecracker --no-api --config-file firecracker.json > "$DIAG_DIR/ember-fc-prod.log" 2>&1 &
           FC_PID=$!
           for i in $(seq 1 20); do
             if curl -sf --noproxy '*' --max-time 1 http://172.16.0.2/health >/dev/null 2>&1; then
@@ -149,7 +152,7 @@ jobs:
           echo "=== 6. True Wall-Clock Cold-Start (5 Runs) ==="
           for r in $(seq 1 5); do
             START_NS=$(date +%s%N)
-            sudo firecracker --no-api --config-file firecracker.json > /tmp/ember-cold.log 2>&1 &
+            sudo firecracker --no-api --config-file firecracker.json > "$DIAG_DIR/ember-cold.log" 2>&1 &
             PID=$!
             OK=0
             for t in $(seq 1 2000); do
