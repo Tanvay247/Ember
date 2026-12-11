@@ -8,6 +8,66 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 
 ---
 
+## Try It Yourself (For New Users)
+
+You do not need any low-level OS background to try Ember. Pick whichever setup matches your machine:
+
+### 1. Run on Your Own Laptop (macOS or Linux — QEMU)
+
+This works on Apple Silicon Macs, Intel Macs, and standard Linux laptops using QEMU.
+
+**What you need installed:**
+* **Rust (`rustup`):** Install from [rustup.rs](https://rustup.rs). Ember's [`rust-toolchain.toml`](file:///Users/tanvayturankar/Desktop/Ember/rust-toolchain.toml) automatically sets up the right toolchain and compiler targets the first time you run `cargo`.
+* **QEMU (`qemu-system-x86_64`):**
+  * macOS: `brew install qemu`
+  * Ubuntu / Debian: `sudo apt update && sudo apt install -y qemu-system-x86`
+
+**Try it with copy-paste commands from the repository root:**
+
+* **Run a single isolated microVM for one request (auto-boots, runs, prints JSON, and shuts itself down):**
+  ```sh
+  cargo run -- invoke hash --data 'Hello from Ember!' --no-build
+  ```
+  *(If you haven't built Ember yet, it builds automatically on the first run; on later runs `--no-build` reuses the compiled kernel and skips rebuilding.)*
+
+* **Start the local HTTP gateway (each incoming HTTP request runs inside its own fresh microVM):**
+  ```sh
+  cargo run -- serve-ephemeral --no-build
+  ```
+  Then in a second terminal:
+  ```sh
+  curl -s http://127.0.0.1:8080/gateway/health
+  curl -i -X POST -d 'Hello from Ember!' http://127.0.0.1:8080/fn/hash
+  curl -s http://127.0.0.1:8080/gateway/metrics
+  ```
+
+* **Run the built-in automated checks:**
+  ```sh
+  cargo run -- test-invoke
+  cargo run -- test-gateway
+  ```
+
+### 2. Run on Linux + AWS Firecracker (Hardware Virtualization)
+
+For native cloud microVM speed (without software emulation), you can boot Ember on **AWS Firecracker**.
+
+**Requirements:**
+* An **`x86_64` Linux** machine (or cloud VM with nested virtualization) with **`/dev/kvm`** enabled.
+* The **`firecracker`** binary installed on your `PATH`.
+
+**Two easy ways to run it:**
+* **Option A — Use the `v1.0.0` release bundle (or generate one locally):**
+  Download the `v1.0.0` release bundle (`ember.elf`, `initfs.img`, `firecracker.json`, `run-firecracker.sh`) — or generate those exact files locally into `dist/` with `cargo run -- package` — then start Firecracker on your Linux KVM host and test it:
+  ```sh
+  ./run-firecracker.sh
+  # In another terminal:
+  curl -i http://172.16.0.2/health
+  ```
+* **Option B — Run it in the cloud via GitHub Actions:**
+  If you do not have a Linux `/dev/kvm` box handy, open the **Actions** tab on GitHub and manually trigger the **Firecracker KVM Benchmark** workflow ([`.github/workflows/firecracker-bench.yml`](file:///Users/tanvayturankar/Desktop/Ember/.github/workflows/firecracker-bench.yml)) to boot Ember on real AWS Firecracker `v1.18.0` and view the live logs and benchmarks.
+
+---
+
 ## Why Rust for a MicroVM Unikernel?
 
 * **Memory safety in ring 0:** Everything runs in one privileged address space (**ring 0** — full CPU hardware privilege), so Rust's compile-time borrow checker is our primary safety boundary.
