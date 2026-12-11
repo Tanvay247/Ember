@@ -1,7 +1,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use virtio_drivers::device::blk::{SECTOR_SIZE, VirtIOBlk};
 use virtio_drivers::device::net::VirtIONetRaw;
 use virtio_drivers::device::rng::VirtIORng;
@@ -16,11 +16,8 @@ use crate::memory;
 const IDENTITY_MAP_LIMIT: u64 = 0x1_0000_0000;
 const BLK_TEST_SIGNATURE: &[u8] = b"EMBERFS1";
 pub const NET_QUEUE_SIZE: usize = 64;
-const VIRTIO_MMIO_QUEUE_SEL_OFFSET: u64 = 0x30;
-const VIRTIO_MMIO_QUEUE_READY_OFFSET: u64 = 0x44;
 const VIRTIO_MMIO_INTERRUPT_STATUS_OFFSET: u64 = 0x60;
 const VIRTIO_MMIO_INTERRUPT_ACK_OFFSET: u64 = 0x64;
-const VIRTIO_MMIO_STATUS_OFFSET: u64 = 0x70;
 
 /// Thin wrapper over `MmioTransport<'static>` enforcing strict VirtIO Spec §3.1.1 status
 /// transitions (`0x0 -> 0x1 (ACKNOWLEDGE) -> 0x3 (ACKNOWLEDGE | DRIVER)`) required by Firecracker.
@@ -48,19 +45,13 @@ impl Transport for StrictMmioTransport {
                 | (1 << 16) // VIRTIO_NET_F_STATUS
                 | (1 << 28) // VIRTIO_RING_F_INDIRECT_DESC
                 | (1 << 32); // VIRTIO_F_VERSION_1
-            let masked = features & NET_SAFE_FEATURES;
-            NET_OFFERED_FEATURES.store(features, Ordering::Release);
-            NET_MASKED_FEATURES.store(masked, Ordering::Release);
-            masked
+            features & NET_SAFE_FEATURES
         } else {
             features
         }
     }
 
     fn write_driver_features(&mut self, driver_features: u64) {
-        if self.0.device_type() == DeviceType::Network {
-            NET_WRITTEN_FEATURES.store(driver_features, Ordering::Release);
-        }
         self.0.write_driver_features(driver_features);
     }
 
@@ -101,19 +92,6 @@ impl Transport for StrictMmioTransport {
         driver_area: PhysAddr,
         device_area: PhysAddr,
     ) {
-        if self.0.device_type() == DeviceType::Network {
-            if queue == 0 {
-                NET_RX_DESC_PA.store(descriptors, Ordering::Release);
-                NET_RX_DRIVER_PA.store(driver_area, Ordering::Release);
-                NET_RX_DEVICE_PA.store(device_area, Ordering::Release);
-                NET_RX_QUEUE_NUM.store(size, Ordering::Release);
-            } else if queue == 1 {
-                NET_TX_DESC_PA.store(descriptors, Ordering::Release);
-                NET_TX_DRIVER_PA.store(driver_area, Ordering::Release);
-                NET_TX_DEVICE_PA.store(device_area, Ordering::Release);
-                NET_TX_QUEUE_NUM.store(size, Ordering::Release);
-            }
-        }
         self.0
             .queue_set(queue, size, descriptors, driver_area, device_area);
     }
@@ -154,110 +132,6 @@ pub type EmberVirtioRng = VirtIORng<EmberHal, StrictMmioTransport>;
 static DMA_ZERO_COPY_SHARES: AtomicU64 = AtomicU64::new(0);
 static DMA_BOUNCE_COPIES: AtomicU64 = AtomicU64::new(0);
 static NET_MMIO_BASE: AtomicU64 = AtomicU64::new(0);
-static NET_OFFERED_FEATURES: AtomicU64 = AtomicU64::new(0);
-static NET_MASKED_FEATURES: AtomicU64 = AtomicU64::new(0);
-static NET_WRITTEN_FEATURES: AtomicU64 = AtomicU64::new(0);
-static NET_RX_DESC_PA: AtomicU64 = AtomicU64::new(0);
-static NET_RX_DRIVER_PA: AtomicU64 = AtomicU64::new(0);
-static NET_RX_DEVICE_PA: AtomicU64 = AtomicU64::new(0);
-static NET_RX_QUEUE_NUM: AtomicU32 = AtomicU32::new(0);
-static NET_TX_DESC_PA: AtomicU64 = AtomicU64::new(0);
-static NET_TX_DRIVER_PA: AtomicU64 = AtomicU64::new(0);
-static NET_TX_DEVICE_PA: AtomicU64 = AtomicU64::new(0);
-static NET_TX_QUEUE_NUM: AtomicU32 = AtomicU32::new(0);
-
-/// Reads raw `avail.idx` and `used.idx` for RX (`queue=0`) and TX (`queue=1`) directly
-/// from physical ring memory (`driver_area + 2`, `device_area + 2`) via volatile reads.
-pub fn net_ring_indices() -> (u16, u16, u16, u16) {
-    let rx_drv = NET_RX_DRIVER_PA.load(Ordering::Acquire);
-    let rx_dev = NET_RX_DEVICE_PA.load(Ordering::Acquire);
-    let tx_drv = NET_TX_DRIVER_PA.load(Ordering::Acquire);
-    let tx_dev = NET_TX_DEVICE_PA.load(Ordering::Acquire);
-    // SAFETY: Stored physical addresses originate from `EmberHal::dma_alloc` in the < 4 GiB identity map.
-    unsafe {
-        let rx_avail = if rx_drv != 0 {
-            core::ptr::read_volatile((rx_drv + 2) as *const u16)
-        } else {
-            0
-        };
-        let rx_used = if rx_dev != 0 {
-            core::ptr::read_volatile((rx_dev + 2) as *const u16)
-        } else {
-            0
-        };
-        let tx_avail = if tx_drv != 0 {
-            core::ptr::read_volatile((tx_drv + 2) as *const u16)
-        } else {
-            0
-        };
-        let tx_used = if tx_dev != 0 {
-            core::ptr::read_volatile((tx_dev + 2) as *const u16)
-        } else {
-            0
-        };
-        (rx_avail, rx_used, tx_avail, tx_used)
-    }
-}
-
-/// Logs `ember.debug_net=1` feature negotiation, MMIO QueueReady/Status readback, and raw RX ring headers.
-pub fn print_net_debug_init() {
-    let base = NET_MMIO_BASE.load(Ordering::Acquire);
-    let offered = NET_OFFERED_FEATURES.load(Ordering::Acquire);
-    let masked = NET_MASKED_FEATURES.load(Ordering::Acquire);
-    let written = NET_WRITTEN_FEATURES.load(Ordering::Acquire);
-    println!(
-        "[CHK-NET-FEAT] offered={:#x} masked={:#x} written={:#x}",
-        offered, masked, written
-    );
-
-    let rx_desc = NET_RX_DESC_PA.load(Ordering::Acquire);
-    let rx_drv = NET_RX_DRIVER_PA.load(Ordering::Acquire);
-    let rx_dev = NET_RX_DEVICE_PA.load(Ordering::Acquire);
-    let rx_num = NET_RX_QUEUE_NUM.load(Ordering::Acquire);
-    let tx_desc = NET_TX_DESC_PA.load(Ordering::Acquire);
-    let tx_drv = NET_TX_DRIVER_PA.load(Ordering::Acquire);
-    let tx_dev = NET_TX_DEVICE_PA.load(Ordering::Acquire);
-    let tx_num = NET_TX_QUEUE_NUM.load(Ordering::Acquire);
-
-    let (status, rx_ready, tx_ready) = if base != 0 {
-        unsafe {
-            let st = core::ptr::read_volatile((base + VIRTIO_MMIO_STATUS_OFFSET) as *const u32);
-            core::ptr::write_volatile((base + VIRTIO_MMIO_QUEUE_SEL_OFFSET) as *mut u32, 0);
-            let rx_r =
-                core::ptr::read_volatile((base + VIRTIO_MMIO_QUEUE_READY_OFFSET) as *const u32);
-            core::ptr::write_volatile((base + VIRTIO_MMIO_QUEUE_SEL_OFFSET) as *mut u32, 1);
-            let tx_r =
-                core::ptr::read_volatile((base + VIRTIO_MMIO_QUEUE_READY_OFFSET) as *const u32);
-            (st, rx_r, tx_r)
-        }
-    } else {
-        (0, 0, 0)
-    };
-    println!(
-        "[CHK-NET-MMIO] status={:#x} rx(num={},ready={},desc={:#x},avail={:#x},used={:#x}) tx(num={},ready={},desc={:#x},avail={:#x},used={:#x})",
-        status, rx_num, rx_ready, rx_desc, rx_drv, rx_dev, tx_num, tx_ready, tx_desc, tx_drv, tx_dev
-    );
-
-    if rx_desc != 0 && rx_drv != 0 && rx_dev != 0 {
-        // SAFETY: Ring memory originates from `EmberHal::dma_alloc` in the < 4 GiB identity map.
-        unsafe {
-            let d0_addr = core::ptr::read_volatile(rx_desc as *const u64);
-            let d0_len = core::ptr::read_volatile((rx_desc + 8) as *const u32);
-            let d0_flags = core::ptr::read_volatile((rx_desc + 12) as *const u16);
-            let d0_next = core::ptr::read_volatile((rx_desc + 14) as *const u16);
-            let a_flags = core::ptr::read_volatile(rx_drv as *const u16);
-            let a_idx = core::ptr::read_volatile((rx_drv + 2) as *const u16);
-            let a_r0 = core::ptr::read_volatile((rx_drv + 4) as *const u16);
-            let a_r1 = core::ptr::read_volatile((rx_drv + 6) as *const u16);
-            let u_flags = core::ptr::read_volatile(rx_dev as *const u16);
-            let u_idx = core::ptr::read_volatile((rx_dev + 2) as *const u16);
-            println!(
-                "[CHK-NET-RING] desc0=(addr={:#x},len={},flags={:#x},next={}) avail=(flags={:#x},idx={},r0={},r1={}) used=(flags={:#x},idx={})",
-                d0_addr, d0_len, d0_flags, d0_next, a_flags, a_idx, a_r0, a_r1, u_flags, u_idx
-            );
-        }
-    }
-}
 
 /// Returns `(dma_zero_copy_shares, dma_bounce_copies)` observed by `EmberHal::share`.
 pub fn dma_stats() -> (u64, u64) {
@@ -277,10 +151,10 @@ pub fn reset_dma_stats() {
 ///
 /// Safe to invoke both from the IDT interrupt handler (`IF=0`) and during pre-enable cleanup.
 #[inline]
-pub fn ack_net_interrupt_from_isr() -> u32 {
+pub fn ack_net_interrupt_from_isr() {
     let base = NET_MMIO_BASE.load(Ordering::Acquire);
     if base == 0 {
-        return 0;
+        return;
     }
 
     // SAFETY: `NET_MMIO_BASE` is verified to lie inside the 4 GiB identity map before being stored.
@@ -290,18 +164,7 @@ pub fn ack_net_interrupt_from_isr() -> u32 {
         if status != 0 {
             core::ptr::write_volatile((base + VIRTIO_MMIO_INTERRUPT_ACK_OFFSET) as *mut u32, status);
         }
-        status
     }
-}
-
-/// Non-destructively reads the raw `virtio-net` MMIO `InterruptStatus` register (`+0x60`).
-#[inline]
-pub fn read_net_interrupt_status_raw() -> u32 {
-    let base = NET_MMIO_BASE.load(Ordering::Acquire);
-    if base == 0 {
-        return 0;
-    }
-    unsafe { core::ptr::read_volatile((base + VIRTIO_MMIO_INTERRUPT_STATUS_OFFSET) as *const u32) }
 }
 
 /// Initialized VirtIO devices discovered from the PVH command line.

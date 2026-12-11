@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use lazy_static::lazy_static;
 use x86_64::structures::idt::{
     InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode,
@@ -8,8 +8,6 @@ use crate::{apic, gdt, println, virtio};
 
 static NET_IRQ_PENDING: AtomicBool = AtomicBool::new(false);
 static VIRTIO_NET_IRQS: AtomicU64 = AtomicU64::new(0);
-static NET_ISR_STATUS_MASK: AtomicU32 = AtomicU32::new(0);
-static NET_ISR_ZERO_COUNT: AtomicU64 = AtomicU64::new(0);
 static LAPIC_TIMER_IRQS: AtomicU64 = AtomicU64::new(0);
 static APIC_SPURIOUS_IRQS: AtomicU64 = AtomicU64::new(0);
 
@@ -17,8 +15,6 @@ static APIC_SPURIOUS_IRQS: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, Copy)]
 pub struct IrqStats {
     pub virtio_net_irqs: u64,
-    pub isr_status_mask: u32,
-    pub isr_zero_count: u64,
     pub lapic_timer_irqs: u64,
     #[allow(dead_code)]
     pub spurious_irqs: u64,
@@ -28,8 +24,6 @@ pub struct IrqStats {
 pub fn irq_stats() -> IrqStats {
     IrqStats {
         virtio_net_irqs: VIRTIO_NET_IRQS.load(Ordering::Relaxed),
-        isr_status_mask: NET_ISR_STATUS_MASK.load(Ordering::Relaxed),
-        isr_zero_count: NET_ISR_ZERO_COUNT.load(Ordering::Relaxed),
         lapic_timer_irqs: LAPIC_TIMER_IRQS.load(Ordering::Relaxed),
         spurious_irqs: APIC_SPURIOUS_IRQS.load(Ordering::Relaxed),
     }
@@ -148,11 +142,7 @@ extern "x86-interrupt" fn double_fault_handler(
 
 // Lock-free, allocation-free hardware IRQ handlers (no mutexes or serial prints).
 extern "x86-interrupt" fn virtio_net_irq_handler(_stack_frame: InterruptStackFrame) {
-    let status = virtio::ack_net_interrupt_from_isr();
-    NET_ISR_STATUS_MASK.fetch_or(status, Ordering::Relaxed);
-    if status == 0 {
-        NET_ISR_ZERO_COUNT.fetch_add(1, Ordering::Relaxed);
-    }
+    virtio::ack_net_interrupt_from_isr();
     NET_IRQ_PENDING.store(true, Ordering::Release);
     VIRTIO_NET_IRQS.fetch_add(1, Ordering::Relaxed);
     apic::eoi();
