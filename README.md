@@ -210,10 +210,11 @@ Run from the repository root:
 Run via GitHub Actions [`Firecracker KVM Benchmark`](file:///Users/tanvayturankar/Desktop/Ember/.github/workflows/firecracker-bench.yml) (`workflow_dispatch`) on `ubuntu-24.04` `x86_64` `/dev/kvm`:
 
 * **Environment:** AWS Firecracker v1.18.0 (`1 vCPU`, `128 MiB` RAM, VirtIO-MMIO Modern v2, host `tap0` `172.16.0.1/24` -> guest `172.16.0.2/24`).
+* **End-to-End Boot (`v1.0.0`):** **`68.9 ms`** host wall-clock boot-to-HTTP-ready.
 * **All 6 Endpoints Verified:** `GET /health` (`200`), `GET /random` (`200`), `GET /fn` (`200`), `GET /wasm?a=19&b=23` (`200`), `POST /fn/hash` (`200`), and `GET /wasm/trap` (`429` out-of-fuel protection).
-* **Static HTTP Throughput (`GET /`, `wrk -t4 -c4 -d5s --latency`):** **1,178.23 req/s** (`5,895` requests, `0` errors, `p50 = 3.39 ms`, `p99 = 3.61 ms`).
-* **Sandboxed Rust-WASM Throughput (`GET /wasm?a=19&b=23`, `wrk -t4 -c4 -d5s --latency`):** **555.24 req/s** (`2,778` requests, `0` errors, `p50 = 7.18 ms`, `p99 = 7.71 ms`, lazy first-invoke compile `1.25 ms` / `wasm_compile_us = 1250`).
-* **Zero-Copy DMA & Ring Integrity (`/metrics` after load):** **`17,475` zero-copy DMA shares, `0` bounce copies** (`dma_bounce_copies = 0`), `tx_pool_free = 32/32`, `rx_ring_depth = 32`, `virtio_net_irqs = 15,084`.
+* **Static HTTP Throughput (`GET /`, `wrk -t4 -c4 -d5s --latency`):** **`1,203 req/s`** (`0` errors).
+* **Sandboxed Rust-WASM Throughput (`GET /wasm?a=19&b=23`, `wrk -t4 -c4 -d5s --latency`):** **`568 req/s`** (`0` errors).
+* **Zero-Copy DMA & Pool Integrity (`/metrics` after load):** **`0` DMA bounce copies** (`dma_bounce_copies = 0`).
 
 ### Real AWS Firecracker Compatibility Engineering
 
@@ -293,7 +294,7 @@ PASS: Tickless sti;hlt idle sleep verified (99.3% guest halted, host CPU 0.7%, i
 
 ---
 
-## Cloud Unikernel Roadmap (v1.0.0 Ready)
+## Cloud Unikernel Roadmap (v1.0.0 Released)
 
 - [x] **Phase 1 — Ring-0 Core:** GDT/TSS/IST, IDT exception handlers, COM1 serial, frame allocator, `OffsetPageTable`, kernel heap
 - [x] **Phase 2A — PVH Direct Boot:** Linker script with `PT_NOTE` (`XEN_ELFNOTE_PHYS32_ENTRY`), 32→64-bit trampoline, `hvm_start_info` parser, QEMU `-M microvm` runner
@@ -314,7 +315,7 @@ PASS: Tickless sti;hlt idle sleep verified (99.3% guest halted, host CPU 0.7%, i
 - [x] **Phase 10B — Graceful MicroVM Shutdown & `panic=1` / `reboot=k` Reset:** [`kernel/src/power.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/power.rs) (`serial::flush()` + `i8042` `0x64 <- 0xFE` + triple-fault reset), opt-in `POST /shutdown` (`ember.shutdown=1`, `403` by default), `panic=1` crash auto-exit, and `cargo run -- test-shutdown` self-exit verification
 - [x] **Phase 11 — Hardware Entropy (`virtio-rng` + `RDRAND`) & WASM Host Entropy:** `VirtIORng` over a pinned identity-mapped 4 KiB DMA scratch page (`dma_bounce_copies == 0`) with `RDRAND` fallback, `GET /random`, `ember_random_bytes` WASM host import (`nonce` in `POST /wasm`), `"entropy": {}` in Firecracker bundle, and Prometheus RNG telemetry
 - [x] **Phase 12 — Multi-Function WASM Platform (`/fn/<name>`):** [`kernel/src/wasm.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/wasm.rs) dynamic `EMBERFS1` `*.wasm` registry sharing one `wasmi::Engine` + host `Linker` (lazy compile-once per module), [`guests/hash-wasm/`](file:///Users/tanvayturankar/Desktop/Ember/guests/hash-wasm) (`assets/hash.wasm` 64-bit FNV-1a, word count, 8-byte `ember_random_bytes` token), `GET /fn`, `GET /fn/<name>`, `POST /fn/<name>`, `404` unknown function handling, backward-compatible `/wasm` routes, and `wasm_functions` / `ember_wasm_functions` telemetry (`999.7 KiB` ELF, `9.161 ms` cold-start)
-- [x] **Real AWS Firecracker Linux/KVM Verification:** Live `Firecracker v1.18.0` `/dev/kvm` execution automated via [`Firecracker KVM Benchmark`](file:///Users/tanvayturankar/Desktop/Ember/.github/workflows/firecracker-bench.yml) (`workflow_dispatch`) verifying all 6 endpoints, `1,178.23 req/s` static HTTP, `555.24 req/s` WASM, and `17,475` zero-copy DMA shares (`0` bounce copies)
+- [x] **Real AWS Firecracker Linux/KVM Verification:** Live `Firecracker v1.18.0` `/dev/kvm` execution automated via [`Firecracker KVM Benchmark`](file:///Users/tanvayturankar/Desktop/Ember/.github/workflows/firecracker-bench.yml) (`workflow_dispatch`) verifying `68.9 ms` end-to-end boot, all 6 endpoints, `1,203 req/s` static HTTP (`GET /`), `568 req/s` Rust-WASM (`GET /wasm`), and `0` DMA bounce copies
 
 ## Next Milestones
 
