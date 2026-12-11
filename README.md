@@ -153,6 +153,21 @@ Run from the repository root:
   cargo run -- run --allow-shutdown
   curl -i -X POST http://127.0.0.1:8080/shutdown
   ```
+* **Invoke a sandboxed WASM function inside a one-shot ephemeral microVM (auto-boots, executes, and shuts down cleanly without leaving background VMs):**
+  ```sh
+  # List all functions packed inside initfs.img
+  cargo run -- invoke --list
+
+  # Run hash.wasm on POST input without rebuilding already-compiled artifacts
+  cargo run -- invoke hash --data "Ember v1.1 ephemeral sandbox" --no-build
+
+  # Run handler.wasm with query parameters and verify full lifecycle timing
+  cargo run -- invoke handler --query "a=19&b=23"
+  ```
+  Raw function output goes to `stdout` (ready to pipe into `jq`), while lifecycle timing (`boot`, `exec`, `shutdown`, `total`, `vm_exit`) prints to `stderr`. Run the 4-case automated ephemeral lifecycle suite:
+  ```sh
+  cargo run -- test-invoke
+  ```
 * **Package a production Firecracker + OCI deployment bundle into `dist/`:**
   ```sh
   cargo run -- package
@@ -316,6 +331,10 @@ PASS: Tickless sti;hlt idle sleep verified (99.3% guest halted, host CPU 0.7%, i
 - [x] **Phase 11 — Hardware Entropy (`virtio-rng` + `RDRAND`) & WASM Host Entropy:** `VirtIORng` over a pinned identity-mapped 4 KiB DMA scratch page (`dma_bounce_copies == 0`) with `RDRAND` fallback, `GET /random`, `ember_random_bytes` WASM host import (`nonce` in `POST /wasm`), `"entropy": {}` in Firecracker bundle, and Prometheus RNG telemetry
 - [x] **Phase 12 — Multi-Function WASM Platform (`/fn/<name>`):** [`kernel/src/wasm.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/wasm.rs) dynamic `EMBERFS1` `*.wasm` registry sharing one `wasmi::Engine` + host `Linker` (lazy compile-once per module), [`guests/hash-wasm/`](file:///Users/tanvayturankar/Desktop/Ember/guests/hash-wasm) (`assets/hash.wasm` 64-bit FNV-1a, word count, 8-byte `ember_random_bytes` token), `GET /fn`, `GET /fn/<name>`, `POST /fn/<name>`, `404` unknown function handling, backward-compatible `/wasm` routes, and `wasm_functions` / `ember_wasm_functions` telemetry (`999.7 KiB` ELF, `9.161 ms` cold-start)
 - [x] **Real AWS Firecracker Linux/KVM Verification:** Live `Firecracker v1.18.0` `/dev/kvm` execution automated via [`Firecracker KVM Benchmark`](file:///Users/tanvayturankar/Desktop/Ember/.github/workflows/firecracker-bench.yml) (`workflow_dispatch`) verifying `68.9 ms` end-to-end boot, all 6 endpoints, `1,203 req/s` static HTTP (`GET /`), `568 req/s` Rust-WASM (`GET /wasm`), and `0` DMA bounce copies
+
+## v1.1.0 (In Progress)
+
+- [x] **Phase 13A — Ephemeral One-Shot MicroVM Runner (`cargo run -- invoke`):** Auto-assigns an ephemeral host port, boots a fresh QEMU `-M microvm` instance with `reboot=k panic=1 ember.shutdown=1`, executes `GET /fn`, `GET /fn/<name>[?<query>]`, or `POST /fn/<name>`, tears down gracefully via `POST /shutdown` even on HTTP `404`/`500` errors (with `test-invoke` proving 4/4 runs self-exit with code `0` and zero `child.kill()` calls), writes raw function output to `stdout`, and logs lifecycle telemetry to `stderr`.
 
 ## Next Milestones
 

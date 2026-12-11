@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Barrier;
@@ -69,6 +69,18 @@ enum Subcommand {
     },
     TestShutdown {
         port: u16,
+        assets: PathBuf,
+    },
+    Invoke {
+        fn_name: Option<String>,
+        list: bool,
+        data: Option<String>,
+        query: Option<String>,
+        no_build: bool,
+        verbose: bool,
+        assets: PathBuf,
+    },
+    TestInvoke {
         assets: PathBuf,
     },
 }
@@ -285,6 +297,15 @@ fn verify_pvh_elf(elf_path: &Path) -> u64 {
 }
 
 fn build_kernel(root: &Path, release: bool, features: &[&str]) -> (PathBuf, u64) {
+    build_kernel_inner(root, release, features, false)
+}
+
+fn build_kernel_inner(
+    root: &Path,
+    release: bool,
+    features: &[&str],
+    log_to_stderr: bool,
+) -> (PathBuf, u64) {
     let kernel_dir = root.join("kernel");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut build_cmd = Command::new(cargo);
@@ -319,12 +340,21 @@ fn build_kernel(root: &Path, release: bool, features: &[&str]) -> (PathBuf, u64)
         .join(profile)
         .join("ember");
     let size_bytes = verify_pvh_elf(&kernel_elf);
-    println!(
-        "Kernel ELF ready (PVH): {} ({:.1} KiB, mode={}, PT_NOTE verified)",
-        kernel_elf.display(),
-        size_bytes as f64 / 1024.0,
-        mode
-    );
+    if log_to_stderr {
+        eprintln!(
+            "Kernel ELF ready (PVH): {} ({:.1} KiB, mode={}, PT_NOTE verified)",
+            kernel_elf.display(),
+            size_bytes as f64 / 1024.0,
+            mode
+        );
+    } else {
+        println!(
+            "Kernel ELF ready (PVH): {} ({:.1} KiB, mode={}, PT_NOTE verified)",
+            kernel_elf.display(),
+            size_bytes as f64 / 1024.0,
+            mode
+        );
+    }
     (kernel_elf, size_bytes)
 }
 
@@ -333,6 +363,7 @@ fn build_single_wasm_guest(
     crate_dir: &str,
     artifact_stem: &str,
     asset_name: &str,
+    log_to_stderr: bool,
 ) -> PathBuf {
     let guest_dir = root.join("guests").join(crate_dir);
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
@@ -364,21 +395,42 @@ fn build_single_wasm_guest(
     let size = fs::metadata(&dst_wasm)
         .unwrap_or_else(|e| panic!("failed to stat assets/{asset_name}: {e}"))
         .len();
-    println!(
-        "WASM guest ready (wasm32-unknown-unknown): {} ({} bytes)",
-        dst_wasm.display(),
-        size
-    );
+    if log_to_stderr {
+        eprintln!(
+            "WASM guest ready (wasm32-unknown-unknown): {} ({} bytes)",
+            dst_wasm.display(),
+            size
+        );
+    } else {
+        println!(
+            "WASM guest ready (wasm32-unknown-unknown): {} ({} bytes)",
+            dst_wasm.display(),
+            size
+        );
+    }
     dst_wasm
 }
 
 fn build_wasm_guest(root: &Path) -> PathBuf {
-    let handler = build_single_wasm_guest(root, "hello-wasm", "hello_wasm", "handler.wasm");
-    let _hash = build_single_wasm_guest(root, "hash-wasm", "hash_wasm", "hash.wasm");
+    build_wasm_guest_inner(root, false)
+}
+
+fn build_wasm_guest_inner(root: &Path, log_to_stderr: bool) -> PathBuf {
+    let handler =
+        build_single_wasm_guest(root, "hello-wasm", "hello_wasm", "handler.wasm", log_to_stderr);
+    let _hash = build_single_wasm_guest(root, "hash-wasm", "hash_wasm", "hash.wasm", log_to_stderr);
     handler
 }
 
 fn pack_initfs(assets_dir: &Path, out_img: &Path) -> Vec<(String, usize)> {
+    pack_initfs_inner(assets_dir, out_img, false)
+}
+
+fn pack_initfs_inner(
+    assets_dir: &Path,
+    out_img: &Path,
+    log_to_stderr: bool,
+) -> Vec<(String, usize)> {
     assert!(
         assets_dir.is_dir(),
         "assets directory not found: {}",
@@ -457,12 +509,21 @@ fn pack_initfs(assets_dir: &Path, out_img: &Path) -> Vec<(String, usize)> {
     fs::write(out_img, &image)
         .unwrap_or_else(|e| panic!("failed to write {}: {e}", out_img.display()));
 
-    println!(
-        "InitFS image packed (EMBERFS1): {} ({} files, {} bytes)",
-        out_img.display(),
-        manifest.len(),
-        image.len()
-    );
+    if log_to_stderr {
+        eprintln!(
+            "InitFS image packed (EMBERFS1): {} ({} files, {} bytes)",
+            out_img.display(),
+            manifest.len(),
+            image.len()
+        );
+    } else {
+        println!(
+            "InitFS image packed (EMBERFS1): {} ({} files, {} bytes)",
+            out_img.display(),
+            manifest.len(),
+            image.len()
+        );
+    }
     manifest
 }
 
@@ -719,12 +780,30 @@ fn spawn_and_wait_http_ready_with_append(
     Vec<String>,
     std::thread::JoinHandle<String>,
 ) {
-    let mut child = spawn_qemu_args_with_net(kernel_elf, initfs_img, port, append, net)
-        .stdin(Stdio::null())
+    spawn_and_wait_http_ready_inner(kernel_elf, initfs_img, port, append, net, true)
+}
+
+fn spawn_and_wait_http_ready_inner(
+    kernel_elf: &Path,
+    initfs_img: &Path,
+    port: u16,
+    append: &str,
+    net: Option<&NetworkSpec>,
+    inherit_stderr: bool,
+) -> (
+    std::process::Child,
+    Vec<String>,
+    std::thread::JoinHandle<String>,
+) {
+    let mut cmd = spawn_qemu_args_with_net(kernel_elf, initfs_img, port, append, net);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("failed to launch qemu-system-x86_64");
+        .stderr(if inherit_stderr {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        });
+    let mut child = cmd.spawn().expect("failed to launch qemu-system-x86_64");
 
     let stdout = child.stdout.take().expect("failed to capture QEMU stdout");
     let mut reader = BufReader::new(stdout);
@@ -1816,6 +1895,349 @@ fn run_shutdown_test(
     );
 }
 
+fn alloc_ephemeral_port() -> u16 {
+    let listener =
+        TcpListener::bind("127.0.0.1:0").expect("failed to bind ephemeral localhost port");
+    listener
+        .local_addr()
+        .expect("failed to query ephemeral port")
+        .port()
+}
+
+fn ensure_ephemeral_artifacts(
+    root: &Path,
+    assets_dir: &Path,
+    no_build: bool,
+    log_to_stderr: bool,
+) -> (PathBuf, PathBuf) {
+    let kernel_elf = root
+        .join("kernel")
+        .join("target")
+        .join("x86_64-unknown-none")
+        .join("release")
+        .join("ember");
+    let initfs_img = root.join("target").join("initfs.img");
+    if no_build && kernel_elf.is_file() && initfs_img.is_file() {
+        let _ = verify_pvh_elf(&kernel_elf);
+        return (kernel_elf, initfs_img);
+    }
+
+    let _ = build_wasm_guest_inner(root, log_to_stderr);
+    let (built_elf, _) = build_kernel_inner(root, true, &[], log_to_stderr);
+    pack_initfs_inner(assets_dir, &initfs_img, log_to_stderr);
+    (built_elf, initfs_img)
+}
+
+fn parse_http_status_code(headers: &str) -> u16 {
+    headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0)
+}
+
+struct EphemeralInvokeResult {
+    route: String,
+    status_code: u16,
+    body: String,
+    boot_ms: f64,
+    exec_ms: f64,
+    shutdown_ms: f64,
+    total_ms: f64,
+    vm_exit_code: Option<i32>,
+    used_fallback_kill: bool,
+    serial_log: Vec<String>,
+}
+
+fn invoke_ephemeral_vm(
+    kernel_elf: &Path,
+    initfs_img: &Path,
+    route: &str,
+    post_body: Option<&[u8]>,
+    verbose: bool,
+) -> Result<EphemeralInvokeResult, String> {
+    let total_start = Instant::now();
+    let port = alloc_ephemeral_port();
+
+    let boot_start = Instant::now();
+    let (mut child, startup_log, drain_handle) = spawn_and_wait_http_ready_inner(
+        kernel_elf,
+        initfs_img,
+        port,
+        "console=ttyS0 reboot=k panic=1 ember.shutdown=1",
+        None,
+        verbose,
+    );
+    let boot_ms = boot_start.elapsed().as_secs_f64() * 1000.0;
+
+    let exec_start = Instant::now();
+    let exec_resp = match post_body {
+        Some(body) => http_post(port, route, body),
+        None => http_get(port, route),
+    };
+    let exec_ms = exec_start.elapsed().as_secs_f64() * 1000.0;
+
+    // Always tear down the microVM cleanly, even if the guest invocation returned 404/500 or erred.
+    let shutdown_start = Instant::now();
+    let shutdown_resp = http_post(port, "/shutdown", &[]);
+    let deadline = Duration::from_millis(3000);
+    let mut used_fallback_kill = false;
+    let vm_exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) => {
+                if shutdown_start.elapsed() >= deadline {
+                    used_fallback_kill = true;
+                    let _ = child.kill();
+                    break child.wait().ok().and_then(|s| s.code());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed polling QEMU self-exit: {err}"));
+            }
+        }
+    };
+    let shutdown_ms = shutdown_start.elapsed().as_secs_f64() * 1000.0;
+
+    let drained = drain_handle.join().unwrap_or_default();
+    let mut serial_log = startup_log;
+    serial_log.extend(drained.lines().map(ToString::to_string));
+
+    let shutdown_raw = shutdown_resp.map_err(|e| format!("POST /shutdown failed: {e}"))?;
+    let (shutdown_hdr, shutdown_body) = split_response(&shutdown_raw);
+    if !shutdown_hdr.starts_with("HTTP/1.1 200 OK")
+        || !shutdown_body.contains("\"status\":\"shutting_down\"")
+    {
+        return Err(format!("unexpected POST /shutdown response: {shutdown_raw:?}"));
+    }
+
+    let raw_exec = exec_resp?;
+    let (hdr, body) = split_response(&raw_exec);
+    let status_code = parse_http_status_code(hdr);
+    let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+
+    Ok(EphemeralInvokeResult {
+        route: route.to_string(),
+        status_code,
+        body: body.to_string(),
+        boot_ms,
+        exec_ms,
+        shutdown_ms,
+        total_ms,
+        vm_exit_code,
+        used_fallback_kill,
+        serial_log,
+    })
+}
+
+fn build_invoke_route(fn_name: Option<&str>, list: bool, query: Option<&str>) -> String {
+    if list {
+        if fn_name.is_some() {
+            panic!("--list cannot be combined with a function name");
+        }
+        return "/fn".to_string();
+    }
+    let name = fn_name.unwrap_or_else(|| {
+        panic!("invoke requires <fn_name> or --list (run with --help for usage)")
+    });
+    let base = format!("/fn/{name}");
+    match query {
+        Some(q) if !q.is_empty() => format!("{base}?{}", q.trim_start_matches('?')),
+        _ => base,
+    }
+}
+
+fn run_invoke(
+    root: &Path,
+    assets_dir: &Path,
+    fn_name: Option<String>,
+    list: bool,
+    data: Option<String>,
+    query: Option<String>,
+    no_build: bool,
+    verbose: bool,
+) {
+    if list && data.is_some() {
+        panic!("--data cannot be combined with --list");
+    }
+    let route = build_invoke_route(fn_name.as_deref(), list, query.as_deref());
+    let (kernel_elf, initfs_img) =
+        ensure_ephemeral_artifacts(root, assets_dir, no_build, true);
+
+    match invoke_ephemeral_vm(
+        &kernel_elf,
+        &initfs_img,
+        &route,
+        data.as_deref().map(str::as_bytes),
+        verbose,
+    ) {
+        Ok(res) => {
+            if res.body.ends_with('\n') {
+                print!("{}", res.body);
+            } else {
+                println!("{}", res.body);
+            }
+
+            let vm_exit = res
+                .vm_exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_string());
+            eprintln!(
+                "[ember-invoke] target={} status={} boot={:.1}ms exec={:.1}ms shutdown={:.1}ms total={:.1}ms vm_exit={vm_exit}",
+                res.route,
+                res.status_code,
+                res.boot_ms,
+                res.exec_ms,
+                res.shutdown_ms,
+                res.total_ms,
+            );
+            if res.used_fallback_kill {
+                eprintln!(
+                    "[ember-invoke] WARNING: fallback child.kill() required (VM did not self-exit within 3000 ms)"
+                );
+            }
+            if verbose {
+                eprintln!("=== QEMU Serial Output ({} lines) ===", res.serial_log.len());
+                for line in &res.serial_log {
+                    eprintln!("{line}");
+                }
+            }
+            if !(200..300).contains(&res.status_code)
+                || res.used_fallback_kill
+                || res.vm_exit_code != Some(0)
+            {
+                std::process::exit(1);
+            }
+        }
+        Err(err) => {
+            eprintln!("[ember-invoke] error for {route}: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_invoke_test(root: &Path, assets_dir: &Path) {
+    let (kernel_elf, initfs_img) = ensure_ephemeral_artifacts(root, assets_dir, false, false);
+
+    struct Case<'a> {
+        label: &'a str,
+        route: &'a str,
+        body: Option<&'a [u8]>,
+        expected_status: u16,
+    }
+
+    let cases = [
+        Case {
+            label: "GET /fn (--list)",
+            route: "/fn",
+            body: None,
+            expected_status: 200,
+        },
+        Case {
+            label: "POST /fn/hash",
+            route: "/fn/hash",
+            body: Some(b"hello ephemeral ember"),
+            expected_status: 200,
+        },
+        Case {
+            label: "GET /fn/handler?a=19&b=23",
+            route: "/fn/handler?a=19&b=23",
+            body: None,
+            expected_status: 200,
+        },
+        Case {
+            label: "GET /fn/does-not-exist",
+            route: "/fn/does-not-exist",
+            body: None,
+            expected_status: 404,
+        },
+    ];
+
+    let mut results = Vec::with_capacity(cases.len());
+    for (idx, case) in cases.iter().enumerate() {
+        let res = invoke_ephemeral_vm(&kernel_elf, &initfs_img, case.route, case.body, false)
+            .unwrap_or_else(|e| panic!("test-invoke case {} ({}) failed: {e}", idx + 1, case.label));
+
+        assert!(
+            !res.used_fallback_kill && res.vm_exit_code == Some(0),
+            "case {} ({}) required fallback kill or failed self-exit (fallback_kill={}, exit={:?})",
+            idx + 1,
+            case.label,
+            res.used_fallback_kill,
+            res.vm_exit_code
+        );
+        assert_eq!(
+            res.status_code, case.expected_status,
+            "case {} ({}) unexpected HTTP status: body={:?}",
+            idx + 1,
+            case.label,
+            res.body
+        );
+
+        match idx {
+            0 => assert!(
+                res.body.contains("\"handler\"") && res.body.contains("\"hash\""),
+                "case 1 body missing handler/hash: {:?}",
+                res.body
+            ),
+            1 => {
+                assert!(
+                    res.body.contains("\"guest\":\"hash-wasm\""),
+                    "case 2 body missing guest=hash-wasm: {:?}",
+                    res.body
+                );
+                assert_eq!(
+                    extract_json_u64(&res.body, "words"),
+                    Some(3),
+                    "case 2 expected words=3: {:?}",
+                    res.body
+                );
+                let token = extract_json_str(&res.body, "token")
+                    .unwrap_or_else(|| panic!("case 2 missing token field: {:?}", res.body));
+                assert!(
+                    is_lower_hex_len(token, 16),
+                    "case 2 expected 16-char hex token, got {token:?} in {:?}",
+                    res.body
+                );
+            }
+            2 => assert!(
+                res.body.contains("42"),
+                "case 3 expected sum/result 42: {:?}",
+                res.body
+            ),
+            3 => {}
+            _ => unreachable!(),
+        }
+
+        results.push((case.label, res));
+    }
+
+    println!("\n=== Phase 13A Ephemeral MicroVM Invoke Summary (QEMU microvm TCG) ===");
+    println!(
+        "{:<28} {:<8} {:>9} {:>9} {:>11} {:>9}  {}",
+        "Case", "Status", "Boot(ms)", "Exec(ms)", "Shutdn(ms)", "Total(ms)", "VM Exit"
+    );
+    for (label, res) in &results {
+        println!(
+            "{:<28} {:<8} {:>9.1} {:>9.1} {:>11.1} {:>9.1}  code={} (0 kills)",
+            label,
+            res.status_code,
+            res.boot_ms,
+            res.exec_ms,
+            res.shutdown_ms,
+            res.total_ms,
+            res.vm_exit_code.unwrap_or(-1)
+        );
+    }
+    println!(
+        "\nPASS: Ephemeral microVM invoke lifecycle verified (4/4 runs self-exited cleanly with 0 zombie VMs)!"
+    );
+}
+
 fn next_arg_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
     *i += 1;
     args.get(*i)
@@ -1841,7 +2263,9 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
                test-wx         [--assets dir]                                                   Verify hardware W^X (RO + NX)\n\
                test-idle       [--port 8080] [--assets dir]                                     Verify tickless sti;hlt idle sleep\n\
                test-config     [--assets dir]                                                   Verify dynamic PVH cmdline IP/GW/port\n\
-               test-shutdown   [--port 8080] [--assets dir]                                     Verify 403 default, POST /shutdown, and panic=1 exit"
+               test-shutdown   [--port 8080] [--assets dir]                                     Verify 403 default, POST /shutdown, and panic=1 exit\n\
+               invoke          [<fn_name> | --list] [-d|--data <text>] [-q|--query <k=v>] [--no-build] [-v|--verbose]  Run one-shot ephemeral microVM\n\
+               test-invoke     [--assets dir]                                                   Verify 4-case ephemeral microVM invoke lifecycle"
         );
         std::process::exit(0);
     }
@@ -1850,7 +2274,8 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
     let (cmd_name, rest): (&str, &[String]) = match raw_args.first().map(String::as_str) {
         Some(
             cmd @ ("build" | "build-guest" | "run" | "bench" | "package" | "test-guard-page"
-            | "test-wx" | "test-idle" | "test-config" | "test-shutdown"),
+            | "test-wx" | "test-idle" | "test-config" | "test-shutdown" | "invoke"
+            | "test-invoke"),
         ) => (cmd, &raw_args[1..]),
         Some("--elf-only") => ("build", &raw_args[1..]),
         Some("--bench") => ("bench", &raw_args[1..]),
@@ -1861,7 +2286,13 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
     let mut release = false;
     let mut selftest = false;
     let mut no_guest_build = false;
+    let mut no_build = false;
     let mut allow_shutdown = false;
+    let mut list = false;
+    let mut verbose = false;
+    let mut fn_name: Option<String> = None;
+    let mut data: Option<String> = None;
+    let mut query: Option<String> = None;
     let mut port = DEFAULT_PORT;
     let mut guest_ip: Option<String> = None;
     let mut guest_gw: Option<String> = None;
@@ -1877,7 +2308,16 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
             "--release" => release = true,
             "--selftest" => selftest = true,
             "--no-guest-build" => no_guest_build = true,
+            "--no-build" => no_build = true,
             "--allow-shutdown" => allow_shutdown = true,
+            "--list" => list = true,
+            "-v" | "--verbose" => verbose = true,
+            "-d" | "--data" => {
+                data = Some(next_arg_value(rest, &mut i, "--data").to_string());
+            }
+            "-q" | "--query" => {
+                query = Some(next_arg_value(rest, &mut i, "--query").to_string());
+            }
             "--port" => {
                 port = next_arg_value(rest, &mut i, "--port")
                     .parse()
@@ -1911,6 +2351,9 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
                 concurrency = next_arg_value(rest, &mut i, "--concurrency")
                     .parse()
                     .expect("invalid --concurrency");
+            }
+            other if cmd_name == "invoke" && !other.starts_with('-') && fn_name.is_none() => {
+                fn_name = Some(other.to_string());
             }
             other => panic!("unknown flag '{other}' for '{cmd_name}'"),
         }
@@ -1953,6 +2396,16 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
         "test-idle" => Subcommand::TestIdle { port, assets },
         "test-config" => Subcommand::TestConfig { assets },
         "test-shutdown" => Subcommand::TestShutdown { port, assets },
+        "invoke" => Subcommand::Invoke {
+            fn_name,
+            list,
+            data,
+            query,
+            no_build,
+            verbose,
+            assets,
+        },
+        "test-invoke" => Subcommand::TestInvoke { assets },
         _ => unreachable!(),
     }
 }
@@ -2085,6 +2538,31 @@ fn main() {
             let initfs_img = root.join("target").join("initfs.img");
             pack_initfs(&assets_dir, &initfs_img);
             run_shutdown_test(&root, &kernel_elf, elf_bytes, &initfs_img, port);
+        }
+        Subcommand::Invoke {
+            fn_name,
+            list,
+            data,
+            query,
+            no_build,
+            verbose,
+            assets,
+        } => {
+            let assets_dir = resolve_path(&root, &assets);
+            run_invoke(
+                &root,
+                &assets_dir,
+                fn_name,
+                list,
+                data,
+                query,
+                no_build,
+                verbose,
+            );
+        }
+        Subcommand::TestInvoke { assets } => {
+            let assets_dir = resolve_path(&root, &assets);
+            run_invoke_test(&root, &assets_dir);
         }
     }
 }
