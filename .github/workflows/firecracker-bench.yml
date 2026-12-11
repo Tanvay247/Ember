@@ -64,12 +64,12 @@ jobs:
           echo "=== Commit: $(git rev-parse --short HEAD) ==="
           echo "=== 1. Starting Ember on AWS Firecracker (Diagnostic/Smoke Boot) ==="
           jq '.["boot-source"]["boot_args"] += " ember.debug_net=1"' firecracker.json > "$DIAG_DIR/firecracker-debug.json"
-          sudo rm -f "$DIAG_DIR/fc-vmm.log" "$DIAG_DIR/fc-metrics.json"
+          sudo rm -f "$DIAG_DIR/fc-vmm.log" "$DIAG_DIR/fc-metrics.json" "$DIAG_DIR/fc.sock"
           sudo install -m 644 /dev/null "$DIAG_DIR/fc-vmm.log"
           sudo install -m 644 /dev/null "$DIAG_DIR/fc-metrics.json"
           sudo timeout 12 tcpdump -nn -e -l -c 16 -i tap0 > "$DIAG_DIR/tap0-dump.log" 2>&1 &
           TCPDUMP_PID=$!
-          sudo firecracker --no-api --config-file "$DIAG_DIR/firecracker-debug.json" --log-path "$DIAG_DIR/fc-vmm.log" --level Debug --metrics-path "$DIAG_DIR/fc-metrics.json" > "$DIAG_DIR/ember-fc.log" 2>&1 &
+          sudo firecracker --api-sock "$DIAG_DIR/fc.sock" --config-file "$DIAG_DIR/firecracker-debug.json" --log-path "$DIAG_DIR/fc-vmm.log" --level Debug --metrics-path "$DIAG_DIR/fc-metrics.json" > "$DIAG_DIR/ember-fc.log" 2>&1 &
           FC_PID=$!
 
           READY=0
@@ -87,6 +87,10 @@ jobs:
             ip neigh show dev tap0 || true
             ip route get 172.16.0.2 || true
             sudo ping -c 2 -W 1 172.16.0.2 || true
+            sudo curl --unix-socket "$DIAG_DIR/fc.sock" -s -X PUT http://localhost/actions \
+              -H 'Content-Type: application/json' \
+              -d '{"action_type":"FlushMetrics"}' || true
+            sleep 0.1
             sudo kill "$FC_PID" 2>/dev/null || true
             wait "$FC_PID" 2>/dev/null || true
             sudo kill "$TCPDUMP_PID" 2>/dev/null || true
@@ -96,7 +100,7 @@ jobs:
             echo "=== Host tap0 tcpdump ==="
             cat "$DIAG_DIR/tap0-dump.log" || true
             echo "=== Firecracker Internal Net Metrics ==="
-            sudo jq -c '{net: .net, net_agg: .net_agg, signals: .signals}' "$DIAG_DIR/fc-metrics.json" | tail -n 5 || sudo cat "$DIAG_DIR/fc-metrics.json" | tail -n 20 || true
+            sudo jq -c '{net: .net}' "$DIAG_DIR/fc-metrics.json" | tail -n 5 || sudo cat "$DIAG_DIR/fc-metrics.json" | tail -n 20 || true
             echo "=== Firecracker VMM Debug Log (last 80 lines, unfiltered) ==="
             sudo tail -n 80 "$DIAG_DIR/fc-vmm.log" || true
             echo "ERROR: Ember did not answer on http://172.16.0.2/health within ~10 seconds."
