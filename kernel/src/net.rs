@@ -18,7 +18,7 @@ use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Add
 use spin::Mutex;
 
 use crate::config::RuntimeConfig;
-use crate::packet_pool::{PacketPool, SLOT_SIZE, SlotId, TX_SLOTS};
+use crate::packet_pool::{PacketPool, SlotId, TX_SLOT_SIZE, TX_SLOTS};
 #[cfg(feature = "selftest")]
 use crate::virtio;
 use crate::virtio::{EmberVirtioNet, NET_QUEUE_SIZE};
@@ -281,11 +281,11 @@ impl TxToken for ZeroCopyTxToken<'_> {
                 .fill_buffer_header(buf)
                 .expect("TX DMA slot too small for virtio net header");
             assert!(
-                hdr_len + len <= SLOT_SIZE,
+                hdr_len + len <= TX_SLOT_SIZE,
                 "TX packet ({} + {}B) exceeds DMA slot size {}",
                 hdr_len,
                 len,
-                SLOT_SIZE
+                TX_SLOT_SIZE
             );
             hdr_len
         };

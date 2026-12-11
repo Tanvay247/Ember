@@ -1,12 +1,18 @@
 use crate::memory;
 
-pub const SLOT_SIZE: usize = 2048;
+/// VirtIO spec §5.1.6.3.1 / Firecracker `MAX_BUFFER_SIZE` (65,562 bytes) rounded up to
+/// 17 x 4 KiB pages (68 KiB) so every single-descriptor RX slot accommodates maximum TAP
+/// frames without `VIRTIO_NET_F_MRG_RXBUF` or DMA bounce copies.
+pub const RX_SLOT_SIZE: usize = 17 * 4096;
+pub const TX_SLOT_SIZE: usize = 2048;
 pub const RX_SLOTS: usize = 32;
 pub const TX_SLOTS: usize = 32;
 pub const TOTAL_SLOTS: usize = RX_SLOTS + TX_SLOTS;
 
 const PAGE_SIZE: usize = 4096;
-const POOL_BYTES: usize = TOTAL_SLOTS * SLOT_SIZE;
+const RX_POOL_BYTES: usize = RX_SLOTS * RX_SLOT_SIZE;
+const TX_POOL_BYTES: usize = TX_SLOTS * TX_SLOT_SIZE;
+const POOL_BYTES: usize = RX_POOL_BYTES + TX_POOL_BYTES;
 const POOL_PAGES: usize = POOL_BYTES / PAGE_SIZE;
 
 /// Owned index handle into the fixed DMA-resident `PacketPool`.
@@ -34,7 +40,7 @@ pub struct PacketPool {
 }
 
 impl PacketPool {
-    /// Allocates and zeroes the 128 KiB contiguous DMA slab from identity-mapped physical RAM.
+    /// Allocates and zeroes the contiguous RX (68 KiB/slot) + TX (2 KiB/slot) DMA slab.
     pub fn new() -> Self {
         let paddr = memory::alloc_contiguous_pages(POOL_PAGES)
             .expect("failed to allocate contiguous DMA pages for PacketPool");
@@ -122,12 +128,27 @@ impl PacketPool {
         self.tx_free_len += 1;
     }
 
+    /// Returns the byte capacity of `slot` (`RX_SLOT_SIZE` for RX, `TX_SLOT_SIZE` for TX).
+    #[inline]
+    pub const fn slot_len(&self, slot: SlotId) -> usize {
+        if (slot.0 as usize) < RX_SLOTS {
+            RX_SLOT_SIZE
+        } else {
+            TX_SLOT_SIZE
+        }
+    }
+
     /// Returns the pinned virtual/physical base address of `slot`.
     #[inline]
     pub fn slot_ptr(&self, slot: SlotId) -> *mut u8 {
         let idx = slot.index();
         debug_assert!(idx < TOTAL_SLOTS);
-        (self.base_paddr + (idx * SLOT_SIZE) as u64) as *mut u8
+        let offset = if idx < RX_SLOTS {
+            idx * RX_SLOT_SIZE
+        } else {
+            RX_POOL_BYTES + (idx - RX_SLOTS) * TX_SLOT_SIZE
+        };
+        (self.base_paddr + offset as u64) as *mut u8
     }
 
     /// Returns an immutable slice for `slot`.
@@ -136,7 +157,7 @@ impl PacketPool {
     /// Caller must ensure `slot` is not concurrently mutated by hardware or another reference.
     #[inline]
     pub unsafe fn slot_slice(&self, slot: SlotId) -> &[u8] {
-        core::slice::from_raw_parts(self.slot_ptr(slot), SLOT_SIZE)
+        core::slice::from_raw_parts(self.slot_ptr(slot), self.slot_len(slot))
     }
 
     /// Returns a mutable slice for `slot`.
@@ -145,6 +166,6 @@ impl PacketPool {
     /// Caller must ensure `slot` is exclusively owned and not concurrently accessed by hardware.
     #[inline]
     pub unsafe fn slot_slice_mut(&mut self, slot: SlotId) -> &mut [u8] {
-        core::slice::from_raw_parts_mut(self.slot_ptr(slot), SLOT_SIZE)
+        core::slice::from_raw_parts_mut(self.slot_ptr(slot), self.slot_len(slot))
     }
 }
