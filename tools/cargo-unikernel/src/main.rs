@@ -3,7 +3,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Barrier;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 const SECTOR_SIZE: usize = 512;
@@ -81,6 +82,15 @@ enum Subcommand {
         assets: PathBuf,
     },
     TestInvoke {
+        assets: PathBuf,
+    },
+    ServeEphemeral {
+        port: u16,
+        no_build: bool,
+        verbose: bool,
+        assets: PathBuf,
+    },
+    TestGateway {
         assets: PathBuf,
     },
 }
@@ -603,17 +613,21 @@ fn open_bench_stream(port: u16) -> Result<TcpStream, String> {
 }
 
 fn parse_content_length(headers: &str) -> Option<usize> {
+    parse_header_value(headers, "content-length").and_then(|v| v.parse::<usize>().ok())
+}
+
+fn parse_header_value<'a>(headers: &'a str, target_name: &str) -> Option<&'a str> {
     headers.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
-        if name.trim().eq_ignore_ascii_case("content-length") {
-            value.trim().parse::<usize>().ok()
+        if name.trim().eq_ignore_ascii_case(target_name) {
+            Some(value.trim())
         } else {
             None
         }
     })
 }
 
-fn http_send_on_stream(
+fn http_send_on_stream_raw(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
     port: u16,
@@ -621,7 +635,7 @@ fn http_send_on_stream(
     path: &str,
     body: &[u8],
     close: bool,
-) -> Result<String, String> {
+) -> Result<(String, Vec<u8>), String> {
     let conn = if close { "close" } else { "keep-alive" };
     let req_headers = if body.is_empty() && method == "GET" {
         format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: {conn}\r\n\r\n")
@@ -683,9 +697,39 @@ fn http_send_on_stream(
         }
     };
 
-    let resp = String::from_utf8_lossy(&buf[..total_len]).into_owned();
+    let mut body_bytes = buf[header_end..total_len].to_vec();
+    while body_bytes.last() == Some(&0) {
+        body_bytes.pop();
+    }
     buf.drain(..total_len);
-    Ok(resp)
+    Ok((headers, body_bytes))
+}
+
+fn http_send_on_stream(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    close: bool,
+) -> Result<String, String> {
+    let (headers, body_bytes) =
+        http_send_on_stream_raw(stream, buf, port, method, path, body, close)?;
+    let mut combined = headers;
+    combined.push_str(&String::from_utf8_lossy(&body_bytes));
+    Ok(combined)
+}
+
+fn http_raw_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<(String, Vec<u8>), String> {
+    let mut stream = open_bench_stream(port)?;
+    let mut buf = Vec::new();
+    http_send_on_stream_raw(&mut stream, &mut buf, port, method, path, body, true)
 }
 
 fn http_request_on_stream(
@@ -1940,21 +1984,23 @@ fn parse_http_status_code(headers: &str) -> u16 {
 struct EphemeralInvokeResult {
     route: String,
     status_code: u16,
-    body: String,
+    content_type: String,
+    body: Vec<u8>,
     boot_ms: f64,
     exec_ms: f64,
     shutdown_ms: f64,
     total_ms: f64,
     vm_exit_code: Option<i32>,
     used_fallback_kill: bool,
-    serial_log: Vec<String>,
+    serial_log: String,
 }
 
 fn invoke_ephemeral_vm(
     kernel_elf: &Path,
     initfs_img: &Path,
+    method: &str,
     route: &str,
-    post_body: Option<&[u8]>,
+    req_body: &[u8],
     verbose: bool,
 ) -> Result<EphemeralInvokeResult, String> {
     let total_start = Instant::now();
@@ -1972,10 +2018,7 @@ fn invoke_ephemeral_vm(
     let boot_ms = boot_start.elapsed().as_secs_f64() * 1000.0;
 
     let exec_start = Instant::now();
-    let exec_resp = match post_body {
-        Some(body) => http_post(port, route, body),
-        None => http_get(port, route),
-    };
+    let exec_resp = http_raw_request(port, method, route, req_body);
     let exec_ms = exec_start.elapsed().as_secs_f64() * 1000.0;
 
     // Always tear down the microVM cleanly, even if the guest invocation returned 404/500 or erred.
@@ -2004,8 +2047,13 @@ fn invoke_ephemeral_vm(
     let shutdown_ms = shutdown_start.elapsed().as_secs_f64() * 1000.0;
 
     let drained = drain_handle.join().unwrap_or_default();
-    let mut serial_log = startup_log;
-    serial_log.extend(drained.lines().map(ToString::to_string));
+    let mut serial_log = startup_log.join("\n");
+    if !drained.is_empty() {
+        if !serial_log.is_empty() && !serial_log.ends_with('\n') {
+            serial_log.push('\n');
+        }
+        serial_log.push_str(&drained);
+    }
 
     let shutdown_raw = shutdown_resp.map_err(|e| format!("POST /shutdown failed: {e}"))?;
     let (shutdown_hdr, shutdown_body) = split_response(&shutdown_raw);
@@ -2015,15 +2063,18 @@ fn invoke_ephemeral_vm(
         return Err(format!("unexpected POST /shutdown response: {shutdown_raw:?}"));
     }
 
-    let raw_exec = exec_resp?;
-    let (hdr, body) = split_response(&raw_exec);
-    let status_code = parse_http_status_code(hdr);
+    let (hdr, body) = exec_resp?;
+    let status_code = parse_http_status_code(&hdr);
+    let content_type = parse_header_value(&hdr, "content-type")
+        .unwrap_or("application/json")
+        .to_string();
     let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
 
     Ok(EphemeralInvokeResult {
         route: route.to_string(),
         status_code,
-        body: body.to_string(),
+        content_type,
+        body,
         boot_ms,
         exec_ms,
         shutdown_ms,
@@ -2068,18 +2119,21 @@ fn run_invoke(
     let (kernel_elf, initfs_img) =
         ensure_ephemeral_artifacts(root, assets_dir, no_build, true);
 
+    let method = if data.is_some() { "POST" } else { "GET" };
     match invoke_ephemeral_vm(
         &kernel_elf,
         &initfs_img,
+        method,
         &route,
-        data.as_deref().map(str::as_bytes),
+        data.as_deref().map(str::as_bytes).unwrap_or(&[]),
         verbose,
     ) {
         Ok(res) => {
-            if res.body.ends_with('\n') {
-                print!("{}", res.body);
+            let body_text = String::from_utf8_lossy(&res.body);
+            if body_text.ends_with('\n') {
+                print!("{body_text}");
             } else {
-                println!("{}", res.body);
+                println!("{body_text}");
             }
 
             let vm_exit = res
@@ -2101,8 +2155,11 @@ fn run_invoke(
                 );
             }
             if verbose {
-                eprintln!("=== QEMU Serial Output ({} lines) ===", res.serial_log.len());
-                for line in &res.serial_log {
+                eprintln!(
+                    "=== QEMU Serial Output ({} lines) ===",
+                    res.serial_log.lines().count()
+                );
+                for line in res.serial_log.lines() {
                     eprintln!("{line}");
                 }
             }
@@ -2125,43 +2182,56 @@ fn run_invoke_test(root: &Path, assets_dir: &Path) {
 
     struct Case<'a> {
         label: &'a str,
+        method: &'a str,
         route: &'a str,
-        body: Option<&'a [u8]>,
+        body: &'a [u8],
         expected_status: u16,
     }
 
     let cases = [
         Case {
             label: "GET /fn (--list)",
+            method: "GET",
             route: "/fn",
-            body: None,
+            body: &[],
             expected_status: 200,
         },
         Case {
             label: "POST /fn/hash",
+            method: "POST",
             route: "/fn/hash",
-            body: Some(b"hello ephemeral ember"),
+            body: b"hello ephemeral ember",
             expected_status: 200,
         },
         Case {
             label: "GET /fn/handler?a=19&b=23",
+            method: "GET",
             route: "/fn/handler?a=19&b=23",
-            body: None,
+            body: &[],
             expected_status: 200,
         },
         Case {
             label: "GET /fn/does-not-exist",
+            method: "GET",
             route: "/fn/does-not-exist",
-            body: None,
+            body: &[],
             expected_status: 404,
         },
     ];
 
     let mut results = Vec::with_capacity(cases.len());
     for (idx, case) in cases.iter().enumerate() {
-        let res = invoke_ephemeral_vm(&kernel_elf, &initfs_img, case.route, case.body, false)
-            .unwrap_or_else(|e| panic!("test-invoke case {} ({}) failed: {e}", idx + 1, case.label));
+        let res = invoke_ephemeral_vm(
+            &kernel_elf,
+            &initfs_img,
+            case.method,
+            case.route,
+            case.body,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("test-invoke case {} ({}) failed: {e}", idx + 1, case.label));
 
+        let body_text = String::from_utf8_lossy(&res.body);
         assert!(
             !res.used_fallback_kill && res.vm_exit_code == Some(0),
             "case {} ({}) required fallback kill or failed self-exit (fallback_kill={}, exit={:?})",
@@ -2172,42 +2242,36 @@ fn run_invoke_test(root: &Path, assets_dir: &Path) {
         );
         assert_eq!(
             res.status_code, case.expected_status,
-            "case {} ({}) unexpected HTTP status: body={:?}",
+            "case {} ({}) unexpected HTTP status: body={body_text:?}",
             idx + 1,
-            case.label,
-            res.body
+            case.label
         );
 
         match idx {
             0 => assert!(
-                res.body.contains("\"handler\"") && res.body.contains("\"hash\""),
-                "case 1 body missing handler/hash: {:?}",
-                res.body
+                body_text.contains("\"handler\"") && body_text.contains("\"hash\""),
+                "case 1 body missing handler/hash: {body_text:?}"
             ),
             1 => {
                 assert!(
-                    res.body.contains("\"guest\":\"hash-wasm\""),
-                    "case 2 body missing guest=hash-wasm: {:?}",
-                    res.body
+                    body_text.contains("\"guest\":\"hash-wasm\""),
+                    "case 2 body missing guest=hash-wasm: {body_text:?}"
                 );
                 assert_eq!(
-                    extract_json_u64(&res.body, "words"),
+                    extract_json_u64(&body_text, "words"),
                     Some(3),
-                    "case 2 expected words=3: {:?}",
-                    res.body
+                    "case 2 expected words=3: {body_text:?}"
                 );
-                let token = extract_json_str(&res.body, "token")
-                    .unwrap_or_else(|| panic!("case 2 missing token field: {:?}", res.body));
+                let token = extract_json_str(&body_text, "token")
+                    .unwrap_or_else(|| panic!("case 2 missing token field: {body_text:?}"));
                 assert!(
                     is_lower_hex_len(token, 16),
-                    "case 2 expected 16-char hex token, got {token:?} in {:?}",
-                    res.body
+                    "case 2 expected 16-char hex token, got {token:?} in {body_text:?}"
                 );
             }
             2 => assert!(
-                res.body.contains("42"),
-                "case 3 expected sum/result 42: {:?}",
-                res.body
+                body_text.contains("42"),
+                "case 3 expected sum/result 42: {body_text:?}"
             ),
             3 => {}
             _ => unreachable!(),
@@ -2238,6 +2302,637 @@ fn run_invoke_test(root: &Path, assets_dir: &Path) {
     );
 }
 
+struct GatewayMetrics {
+    requests_total: AtomicU64,
+    vm_boots_total: AtomicU64,
+    vm_clean_exits_total: AtomicU64,
+    vm_fallback_kills_total: AtomicU64,
+    total_boot_us: AtomicU64,
+    total_exec_total_us: AtomicU64,
+}
+
+impl GatewayMetrics {
+    fn new() -> Self {
+        Self {
+            requests_total: AtomicU64::new(0),
+            vm_boots_total: AtomicU64::new(0),
+            vm_clean_exits_total: AtomicU64::new(0),
+            vm_fallback_kills_total: AtomicU64::new(0),
+            total_boot_us: AtomicU64::new(0),
+            total_exec_total_us: AtomicU64::new(0),
+        }
+    }
+
+    fn record_vm_run(&self, boot_ms: f64, total_ms: f64, clean_exit: bool, fallback_kill: bool) {
+        self.vm_boots_total.fetch_add(1, Ordering::Relaxed);
+        if clean_exit {
+            self.vm_clean_exits_total.fetch_add(1, Ordering::Relaxed);
+        }
+        if fallback_kill {
+            self.vm_fallback_kills_total.fetch_add(1, Ordering::Relaxed);
+        }
+        self.total_boot_us
+            .fetch_add((boot_ms * 1000.0).round() as u64, Ordering::Relaxed);
+        self.total_exec_total_us
+            .fetch_add((total_ms * 1000.0).round() as u64, Ordering::Relaxed);
+    }
+
+    fn to_json(&self) -> String {
+        let requests_total = self.requests_total.load(Ordering::Relaxed);
+        let vm_boots_total = self.vm_boots_total.load(Ordering::Relaxed);
+        let vm_clean_exits_total = self.vm_clean_exits_total.load(Ordering::Relaxed);
+        let vm_fallback_kills_total = self.vm_fallback_kills_total.load(Ordering::Relaxed);
+        let total_boot_us = self.total_boot_us.load(Ordering::Relaxed);
+        let total_exec_total_us = self.total_exec_total_us.load(Ordering::Relaxed);
+
+        let (avg_boot_ms, avg_total_ms) = if vm_boots_total > 0 {
+            (
+                total_boot_us as f64 / 1000.0 / vm_boots_total as f64,
+                total_exec_total_us as f64 / 1000.0 / vm_boots_total as f64,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        format!(
+            "{{\"requests_total\":{requests_total},\"vm_boots_total\":{vm_boots_total},\"vm_clean_exits_total\":{vm_clean_exits_total},\"vm_fallback_kills_total\":{vm_fallback_kills_total},\"avg_boot_ms\":{avg_boot_ms:.2},\"avg_total_ms\":{avg_total_ms:.2}}}\n"
+        )
+    }
+}
+
+struct ParsedHttpRequest {
+    method: String,
+    target: String,
+    path: String,
+    body: Vec<u8>,
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, (u16, String)> {
+    stream
+        .set_nonblocking(false)
+        .map_err(|e| (500, format!("socket mode error: {e}")))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| (500, format!("socket timeout error: {e}")))?;
+
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 16 * 1024 {
+            return Err((400, "HTTP headers exceed 16 KiB limit".to_string()));
+        }
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|e| (400, format!("failed reading HTTP request: {e}")))?;
+        if n == 0 {
+            return Err((400, "empty HTTP request".to_string()));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let headers_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let request_line = headers_str
+        .lines()
+        .next()
+        .ok_or_else(|| (400, "missing HTTP request line".to_string()))?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| (400, "missing HTTP method".to_string()))?
+        .to_ascii_uppercase();
+    let target = parts
+        .next()
+        .ok_or_else(|| (400, "missing HTTP request target".to_string()))?
+        .to_string();
+    let _version = parts
+        .next()
+        .ok_or_else(|| (400, "missing HTTP version".to_string()))?;
+
+    let content_len = parse_content_length(&headers_str).unwrap_or(0);
+    if content_len > 1024 * 1024 {
+        return Err((400, "request body too large".to_string()));
+    }
+    let needed = header_end + content_len;
+    while buf.len() < needed {
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|e| (400, format!("failed reading HTTP body: {e}")))?;
+        if n == 0 {
+            return Err((400, "truncated HTTP body".to_string()));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+
+    let path = target
+        .split_once('?')
+        .map(|(p, _)| p)
+        .unwrap_or(&target)
+        .to_string();
+    let body = buf[header_end..needed].to_vec();
+
+    Ok(ParsedHttpRequest {
+        method,
+        target,
+        path,
+        body,
+    })
+}
+
+fn http_reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        _ if (200..300).contains(&status) => "OK",
+        _ => "Error",
+    }
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    extra_headers: &[(&str, String)],
+    body: &[u8],
+) {
+    let reason = http_reason_phrase(status);
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (name, val) in extra_headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(val);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    if !body.is_empty() {
+        let _ = stream.write_all(body);
+    }
+    let _ = stream.flush();
+}
+
+fn classify_workload_route(method: &str, path: &str) -> Result<(), u16> {
+    let is_get_only = matches!(path, "/fn" | "/wasm/trap" | "/random" | "/health")
+        || path.strip_prefix("/static/").is_some_and(|rest| !rest.is_empty());
+    if is_get_only {
+        return if method == "GET" { Ok(()) } else { Err(405) };
+    }
+
+    let is_get_or_post = path == "/wasm"
+        || path
+            .strip_prefix("/fn/")
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'));
+    if is_get_or_post {
+        return if matches!(method, "GET" | "POST") {
+            Ok(())
+        } else {
+            Err(405)
+        };
+    }
+
+    Err(404)
+}
+
+fn handle_gateway_connection(
+    mut stream: TcpStream,
+    kernel_elf: &Path,
+    initfs_img: &Path,
+    verbose: bool,
+    metrics: &GatewayMetrics,
+) {
+    let req = match read_http_request(&mut stream) {
+        Ok(req) => req,
+        Err((status, msg)) => {
+            let body = format!("{{\"error\":\"bad_request\",\"reason\":\"{msg}\"}}\n");
+            write_http_response(&mut stream, status, "application/json", &[], body.as_bytes());
+            return;
+        }
+    };
+
+    metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+
+    match req.path.as_str() {
+        "/gateway/health" => {
+            if req.method != "GET" {
+                let body = format!(
+                    "{{\"error\":\"method_not_allowed\",\"method\":\"{}\",\"path\":\"{}\"}}\n",
+                    req.method, req.path
+                );
+                write_http_response(&mut stream, 405, "application/json", &[], body.as_bytes());
+                return;
+            }
+            let body = b"{\"status\":\"ok\",\"mode\":\"ephemeral-gateway\",\"vm_isolation\":\"per-request\"}\n";
+            write_http_response(&mut stream, 200, "application/json", &[], body);
+            return;
+        }
+        "/gateway/metrics" => {
+            if req.method != "GET" {
+                let body = format!(
+                    "{{\"error\":\"method_not_allowed\",\"method\":\"{}\",\"path\":\"{}\"}}\n",
+                    req.method, req.path
+                );
+                write_http_response(&mut stream, 405, "application/json", &[], body.as_bytes());
+                return;
+            }
+            let json = metrics.to_json();
+            write_http_response(&mut stream, 200, "application/json", &[], json.as_bytes());
+            return;
+        }
+        "/shutdown" => {
+            if req.method != "POST" {
+                let body = format!(
+                    "{{\"error\":\"method_not_allowed\",\"method\":\"{}\",\"path\":\"{}\"}}\n",
+                    req.method, req.path
+                );
+                write_http_response(&mut stream, 405, "application/json", &[], body.as_bytes());
+                return;
+            }
+            let body = b"{\"error\":\"forbidden\",\"reason\":\"shutdown is managed by ember gateway\"}\n";
+            write_http_response(&mut stream, 403, "application/json", &[], body);
+            return;
+        }
+        _ => {}
+    }
+
+    if let Err(err_status) = classify_workload_route(&req.method, &req.path) {
+        let body = if err_status == 405 {
+            format!(
+                "{{\"error\":\"method_not_allowed\",\"method\":\"{}\",\"path\":\"{}\"}}\n",
+                req.method, req.path
+            )
+        } else {
+            format!("{{\"error\":\"not_found\",\"path\":\"{}\"}}\n", req.path)
+        };
+        write_http_response(
+            &mut stream,
+            err_status,
+            "application/json",
+            &[],
+            body.as_bytes(),
+        );
+        return;
+    }
+
+    match invoke_ephemeral_vm(
+        kernel_elf,
+        initfs_img,
+        &req.method,
+        &req.target,
+        &req.body,
+        verbose,
+    ) {
+        Ok(res) => {
+            let clean_exit = res.vm_exit_code == Some(0) && !res.used_fallback_kill;
+            metrics.record_vm_run(res.boot_ms, res.total_ms, clean_exit, res.used_fallback_kill);
+
+            let vm_exit = res
+                .vm_exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_string());
+            eprintln!(
+                "[ember-gateway] {} {} -> {} (boot={:.1}ms exec={:.1}ms shutdown={:.1}ms total={:.1}ms vm_exit={vm_exit})",
+                req.method,
+                req.target,
+                res.status_code,
+                res.boot_ms,
+                res.exec_ms,
+                res.shutdown_ms,
+                res.total_ms
+            );
+            if res.used_fallback_kill {
+                eprintln!(
+                    "[ember-gateway] WARNING: fallback child.kill() required for {} {}",
+                    req.method, req.target
+                );
+            }
+
+            let headers = [
+                ("X-Ember-Isolated", "true".to_string()),
+                ("X-Ember-Boot-Ms", format!("{:.2}", res.boot_ms)),
+                ("X-Ember-Exec-Ms", format!("{:.2}", res.exec_ms)),
+                ("X-Ember-Shutdown-Ms", format!("{:.2}", res.shutdown_ms)),
+                ("X-Ember-Total-Ms", format!("{:.2}", res.total_ms)),
+                ("X-Ember-Vm-Exit", vm_exit),
+            ];
+            write_http_response(&mut stream, res.status_code, &res.content_type, &headers, &res.body);
+        }
+        Err(err) => {
+            metrics.record_vm_run(0.0, 0.0, false, true);
+            eprintln!(
+                "[ember-gateway] {} {} -> 502 error: {err}",
+                req.method, req.target
+            );
+            let body = format!("{{\"error\":\"vm_gateway_error\",\"detail\":\"{err}\"}}\n");
+            write_http_response(&mut stream, 502, "application/json", &[], body.as_bytes());
+        }
+    }
+}
+
+fn serve_gateway_loop(
+    listener: TcpListener,
+    kernel_elf: PathBuf,
+    initfs_img: PathBuf,
+    verbose: bool,
+    metrics: Arc<GatewayMetrics>,
+    stop_flag: Option<Arc<AtomicBool>>,
+) {
+    if stop_flag.is_some() {
+        listener
+            .set_nonblocking(true)
+            .expect("failed to set non-blocking gateway listener");
+    }
+
+    let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    loop {
+        if stop_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            break;
+        }
+
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                workers.retain(|h| !h.is_finished());
+                let elf = kernel_elf.clone();
+                let img = initfs_img.clone();
+                let metrics_ref = Arc::clone(&metrics);
+                workers.push(std::thread::spawn(move || {
+                    handle_gateway_connection(stream, &elf, &img, verbose, &metrics_ref);
+                }));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                eprintln!("[ember-gateway] accept error: {err}");
+                break;
+            }
+        }
+    }
+
+    for worker in workers {
+        let _ = worker.join();
+    }
+}
+
+fn run_serve_ephemeral(
+    root: &Path,
+    assets_dir: &Path,
+    port: u16,
+    no_build: bool,
+    verbose: bool,
+) {
+    let (kernel_elf, initfs_img) =
+        ensure_ephemeral_artifacts(root, assets_dir, no_build, false);
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .unwrap_or_else(|e| panic!("failed to bind gateway on 127.0.0.1:{port}: {e}"));
+
+    println!(
+        "\n[ember-gateway] Listening on http://127.0.0.1:{port} (per-request isolated microVMs, Ctrl+C to stop)\n\
+         Try:\n\
+           curl -s http://127.0.0.1:{port}/gateway/health\n\
+           curl -s http://127.0.0.1:{port}/gateway/metrics\n\
+           curl -s http://127.0.0.1:{port}/fn\n\
+           curl -i -X POST -d \"hello gateway sandbox\" http://127.0.0.1:{port}/fn/hash"
+    );
+
+    let metrics = Arc::new(GatewayMetrics::new());
+    serve_gateway_loop(listener, kernel_elf, initfs_img, verbose, metrics, None);
+}
+
+fn run_gateway_test(root: &Path, assets_dir: &Path) {
+    let (kernel_elf, initfs_img) = ensure_ephemeral_artifacts(root, assets_dir, false, false);
+    let listener =
+        TcpListener::bind("127.0.0.1:0").expect("failed to bind ephemeral gateway test port");
+    let gw_port = listener
+        .local_addr()
+        .expect("failed to query gateway test port")
+        .port();
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let metrics = Arc::new(GatewayMetrics::new());
+    let server_handle = {
+        let elf = kernel_elf.clone();
+        let img = initfs_img.clone();
+        let stop = Arc::clone(&stop_flag);
+        let m = Arc::clone(&metrics);
+        std::thread::spawn(move || {
+            serve_gateway_loop(listener, elf, img, false, m, Some(stop));
+        })
+    };
+
+    struct GwCase<'a> {
+        label: &'a str,
+        method: &'a str,
+        path: &'a str,
+        body: &'a [u8],
+        expected_status: u16,
+        isolated: bool,
+    }
+
+    let cases = [
+        GwCase {
+            label: "GET /gateway/health",
+            method: "GET",
+            path: "/gateway/health",
+            body: &[],
+            expected_status: 200,
+            isolated: false,
+        },
+        GwCase {
+            label: "GET /fn",
+            method: "GET",
+            path: "/fn",
+            body: &[],
+            expected_status: 200,
+            isolated: true,
+        },
+        GwCase {
+            label: "POST /fn/hash",
+            method: "POST",
+            path: "/fn/hash",
+            body: b"hello gateway sandbox",
+            expected_status: 200,
+            isolated: true,
+        },
+        GwCase {
+            label: "GET /fn/does-not-exist",
+            method: "GET",
+            path: "/fn/does-not-exist",
+            body: &[],
+            expected_status: 404,
+            isolated: true,
+        },
+        GwCase {
+            label: "POST /shutdown",
+            method: "POST",
+            path: "/shutdown",
+            body: &[],
+            expected_status: 403,
+            isolated: false,
+        },
+        GwCase {
+            label: "GET /gateway/metrics",
+            method: "GET",
+            path: "/gateway/metrics",
+            body: &[],
+            expected_status: 200,
+            isolated: false,
+        },
+    ];
+
+    struct GwRecord<'a> {
+        label: &'a str,
+        status: u16,
+        isolated_hdr: String,
+        boot_ms: String,
+        total_ms: String,
+        vm_exit: String,
+    }
+
+    let mut records = Vec::with_capacity(cases.len());
+    for (idx, case) in cases.iter().enumerate() {
+        let (hdr, body_bytes) = http_raw_request(gw_port, case.method, case.path, case.body)
+            .unwrap_or_else(|e| panic!("test-gateway case {} ({}) failed: {e}", idx + 1, case.label));
+        let status = parse_http_status_code(&hdr);
+        let body = String::from_utf8_lossy(&body_bytes);
+
+        assert_eq!(
+            status, case.expected_status,
+            "case {} ({}) unexpected status: hdr={hdr:?} body={body:?}",
+            idx + 1,
+            case.label
+        );
+
+        let isolated_hdr = parse_header_value(&hdr, "x-ember-isolated")
+            .unwrap_or("-")
+            .to_string();
+        let boot_ms = parse_header_value(&hdr, "x-ember-boot-ms")
+            .unwrap_or("-")
+            .to_string();
+        let total_ms = parse_header_value(&hdr, "x-ember-total-ms")
+            .unwrap_or("-")
+            .to_string();
+        let vm_exit = parse_header_value(&hdr, "x-ember-vm-exit")
+            .unwrap_or("-")
+            .to_string();
+
+        if case.isolated {
+            assert_eq!(
+                isolated_hdr, "true",
+                "case {} ({}) expected X-Ember-Isolated: true, got {isolated_hdr:?}",
+                idx + 1,
+                case.label
+            );
+            assert_eq!(
+                vm_exit, "0",
+                "case {} ({}) expected X-Ember-Vm-Exit: 0, got {vm_exit:?}",
+                idx + 1,
+                case.label
+            );
+        } else {
+            assert_eq!(
+                isolated_hdr, "-",
+                "case {} ({}) host-handled route must not boot VM (got X-Ember-Isolated={isolated_hdr:?})",
+                idx + 1,
+                case.label
+            );
+        }
+
+        match idx {
+            0 => assert!(
+                body.contains("\"ephemeral-gateway\""),
+                "case 1 expected ephemeral-gateway: {body:?}"
+            ),
+            1 => assert!(
+                body.contains("\"handler\"") && body.contains("\"hash\""),
+                "case 2 expected handler and hash: {body:?}"
+            ),
+            2 => {
+                assert!(
+                    body.contains("\"guest\":\"hash-wasm\""),
+                    "case 3 expected guest=hash-wasm: {body:?}"
+                );
+                assert_eq!(
+                    extract_json_u64(&body, "words"),
+                    Some(3),
+                    "case 3 expected words=3: {body:?}"
+                );
+                let token = extract_json_str(&body, "token")
+                    .unwrap_or_else(|| panic!("case 3 missing token: {body:?}"));
+                assert!(
+                    is_lower_hex_len(token, 16),
+                    "case 3 expected 16-char hex token, got {token:?} in {body:?}"
+                );
+            }
+            3 => {}
+            4 => assert!(
+                body.contains("\"error\":\"forbidden\""),
+                "case 5 expected forbidden error: {body:?}"
+            ),
+            5 => {
+                assert_eq!(
+                    extract_json_u64(&body, "vm_boots_total"),
+                    Some(3),
+                    "case 6 expected vm_boots_total=3: {body:?}"
+                );
+                assert_eq!(
+                    extract_json_u64(&body, "vm_clean_exits_total"),
+                    Some(3),
+                    "case 6 expected vm_clean_exits_total=3: {body:?}"
+                );
+                assert_eq!(
+                    extract_json_u64(&body, "vm_fallback_kills_total"),
+                    Some(0),
+                    "case 6 expected vm_fallback_kills_total=0: {body:?}"
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        records.push(GwRecord {
+            label: case.label,
+            status,
+            isolated_hdr,
+            boot_ms,
+            total_ms,
+            vm_exit,
+        });
+    }
+
+    stop_flag.store(true, Ordering::Release);
+    server_handle
+        .join()
+        .expect("gateway background thread panicked");
+
+    println!("\n=== Phase 13B Ephemeral MicroVM Gateway Summary (QEMU microvm TCG) ===");
+    println!(
+        "{:<25} {:<8} {:<10} {:>9} {:>9}  {}",
+        "Request", "Status", "Isolated", "Boot(ms)", "Total(ms)", "VM Exit"
+    );
+    for rec in &records {
+        println!(
+            "{:<25} {:<8} {:<10} {:>9} {:>9}  {}",
+            rec.label, rec.status, rec.isolated_hdr, rec.boot_ms, rec.total_ms, rec.vm_exit
+        );
+    }
+    println!(
+        "\nPASS: Ephemeral microVM gateway verified (3/3 isolated VMs self-exited cleanly with 0 fallback kills)!"
+    );
+}
+
 fn next_arg_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
     *i += 1;
     args.get(*i)
@@ -2265,7 +2960,9 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
                test-config     [--assets dir]                                                   Verify dynamic PVH cmdline IP/GW/port\n\
                test-shutdown   [--port 8080] [--assets dir]                                     Verify 403 default, POST /shutdown, and panic=1 exit\n\
                invoke          [<fn_name> | --list] [-d|--data <text>] [-q|--query <k=v>] [--no-build] [-v|--verbose]  Run one-shot ephemeral microVM\n\
-               test-invoke     [--assets dir]                                                   Verify 4-case ephemeral microVM invoke lifecycle"
+               test-invoke     [--assets dir]                                                   Verify 4-case ephemeral microVM invoke lifecycle\n\
+               serve-ephemeral [--port 8080] [--no-build] [--assets dir] [--verbose]            Start per-request isolated microVM HTTP gateway\n\
+               test-gateway    [--assets dir]                                                   Verify 6-case ephemeral gateway & VM metrics"
         );
         std::process::exit(0);
     }
@@ -2275,7 +2972,7 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
         Some(
             cmd @ ("build" | "build-guest" | "run" | "bench" | "package" | "test-guard-page"
             | "test-wx" | "test-idle" | "test-config" | "test-shutdown" | "invoke"
-            | "test-invoke"),
+            | "test-invoke" | "serve-ephemeral" | "test-gateway"),
         ) => (cmd, &raw_args[1..]),
         Some("--elf-only") => ("build", &raw_args[1..]),
         Some("--bench") => ("bench", &raw_args[1..]),
@@ -2406,6 +3103,13 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
             assets,
         },
         "test-invoke" => Subcommand::TestInvoke { assets },
+        "serve-ephemeral" => Subcommand::ServeEphemeral {
+            port,
+            no_build,
+            verbose,
+            assets,
+        },
+        "test-gateway" => Subcommand::TestGateway { assets },
         _ => unreachable!(),
     }
 }
@@ -2563,6 +3267,19 @@ fn main() {
         Subcommand::TestInvoke { assets } => {
             let assets_dir = resolve_path(&root, &assets);
             run_invoke_test(&root, &assets_dir);
+        }
+        Subcommand::ServeEphemeral {
+            port,
+            no_build,
+            verbose,
+            assets,
+        } => {
+            let assets_dir = resolve_path(&root, &assets);
+            run_serve_ephemeral(&root, &assets_dir, port, no_build, verbose);
+        }
+        Subcommand::TestGateway { assets } => {
+            let assets_dir = resolve_path(&root, &assets);
+            run_gateway_test(&root, &assets_dir);
         }
     }
 }

@@ -168,6 +168,20 @@ Run from the repository root:
   ```sh
   cargo run -- test-invoke
   ```
+* **Start the Ephemeral MicroVM HTTP Gateway (`serve-ephemeral` — boots a fresh isolated VM per request and shuts it down cleanly after answering):**
+  ```sh
+  cargo run -- serve-ephemeral --port 8080 --no-build
+  ```
+  From another terminal:
+  ```sh
+  curl -s http://127.0.0.1:8080/gateway/health
+  curl -i -X POST -d "hello gateway sandbox" http://127.0.0.1:8080/fn/hash
+  curl -s http://127.0.0.1:8080/gateway/metrics
+  ```
+  Run the automated 6-request gateway verification suite:
+  ```sh
+  cargo run -- test-gateway
+  ```
 * **Package a production Firecracker + OCI deployment bundle into `dist/`:**
   ```sh
   cargo run -- package
@@ -335,6 +349,7 @@ PASS: Tickless sti;hlt idle sleep verified (99.3% guest halted, host CPU 0.7%, i
 ## v1.1.0 (In Progress)
 
 - [x] **Phase 13A — Ephemeral One-Shot MicroVM Runner (`cargo run -- invoke`):** Auto-assigns an ephemeral host port, boots a fresh QEMU `-M microvm` instance with `reboot=k panic=1 ember.shutdown=1`, executes `GET /fn`, `GET /fn/<name>[?<query>]`, or `POST /fn/<name>`, tears down gracefully via `POST /shutdown` even on HTTP `404`/`500` errors (with `test-invoke` proving 4/4 runs self-exit with code `0` and zero `child.kill()` calls), writes raw function output to `stdout`, and logs lifecycle telemetry to `stderr`.
+- [x] **Phase 13B — Ephemeral MicroVM Sandbox Gateway (`cargo run -- serve-ephemeral`):** Concurrent host HTTP/1.1 gateway that handles `/gateway/health` and `/gateway/metrics` locally, blocks external `POST /shutdown` (`403 Forbidden`), boots an isolated per-request microVM on a distinct ephemeral port for workload routes (`/fn/*`, `/wasm*`, `/random`, `/health`, `/static/*`), attaches `X-Ember-Isolated`/`X-Ember-*-Ms`/`X-Ember-Vm-Exit` headers, guarantees clean self-exit (`0` fallback kills), and passes the 6-case `cargo run -- test-gateway` suite.
 
 ## Next Milestones
 
