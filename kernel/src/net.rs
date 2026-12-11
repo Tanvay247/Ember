@@ -169,6 +169,7 @@ impl ZeroCopyNetState {
                 rx_avail,
                 rx_used
             );
+            crate::virtio::print_net_debug_init();
         }
         state
     }
