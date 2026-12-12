@@ -56,14 +56,20 @@ For native cloud microVM speed (without software emulation), you can boot Ember 
 * The **`firecracker`** binary installed on your `PATH`.
 
 **Two easy ways to run it:**
-* **Option A — Use the `v1.0.0` release bundle (or generate one locally):**
+* **Option A — Run the `v1.1.0` ephemeral CLI & gateway directly on Firecracker KVM:**
+  Once `tap0` is configured (`172.16.0.1/24`), pass `--vmm firecracker` to `invoke` or `serve-ephemeral`:
+  ```sh
+  cargo run -- invoke hash --vmm firecracker --data 'Hello Firecracker!'
+  cargo run -- serve-ephemeral --vmm firecracker --no-build
+  ```
+* **Option B — Use the `v1.0.0` release bundle (or generate one locally):**
   Download the `v1.0.0` release bundle (`ember.elf`, `initfs.img`, `firecracker.json`, `run-firecracker.sh`) — or generate those exact files locally into `dist/` with `cargo run -- package` — then start Firecracker on your Linux KVM host and test it:
   ```sh
   ./run-firecracker.sh
   # In another terminal:
   curl -i http://172.16.0.2/health
   ```
-* **Option B — Run it in the cloud via GitHub Actions:**
+* **Option C — Run it in the cloud via GitHub Actions:**
   If you do not have a Linux `/dev/kvm` box handy, open the **Actions** tab on GitHub and manually trigger the **Firecracker KVM Benchmark** workflow ([`.github/workflows/firecracker-bench.yml`](file:///Users/tanvayturankar/Desktop/Ember/.github/workflows/firecracker-bench.yml)) to boot Ember on real AWS Firecracker `v1.18.0` and view the live logs and benchmarks.
 
 ---
@@ -242,6 +248,7 @@ Run from the repository root:
   ```sh
   cargo run -- test-gateway
   ```
+  *(On an `x86_64` Linux host with `/dev/kvm`, `firecracker`, and `tap0`, pass `--vmm firecracker` to `invoke`, `serve-ephemeral`, `test-invoke`, or `test-gateway`—optionally with `--tap`, `--guest-ip`, `--guest-gw`, or `--firecracker-bin`—to boot real AWS Firecracker microVMs instead of QEMU.)*
 * **Package a production Firecracker + OCI deployment bundle into `dist/`:**
   ```sh
   cargo run -- package
@@ -410,6 +417,7 @@ PASS: Tickless sti;hlt idle sleep verified (99.3% guest halted, host CPU 0.7%, i
 
 - [x] **Phase 13A — Ephemeral One-Shot MicroVM Runner (`cargo run -- invoke`):** Auto-assigns an ephemeral host port, boots a fresh QEMU `-M microvm` instance with `reboot=k panic=1 ember.shutdown=1`, executes `GET /fn`, `GET /fn/<name>[?<query>]`, or `POST /fn/<name>`, tears down gracefully via `POST /shutdown` even on HTTP `404`/`500` errors (with `test-invoke` proving 4/4 runs self-exit with code `0` and zero `child.kill()` calls), writes raw function output to `stdout`, and logs lifecycle telemetry to `stderr`.
 - [x] **Phase 13B — Ephemeral MicroVM Sandbox Gateway (`cargo run -- serve-ephemeral`):** Concurrent host HTTP/1.1 gateway that handles `/gateway/health` and `/gateway/metrics` locally, blocks external `POST /shutdown` (`403 Forbidden`), boots an isolated per-request microVM on a distinct ephemeral port for workload routes (`/fn/*`, `/wasm*`, `/random`, `/health`, `/static/*`), attaches `X-Ember-Isolated`/`X-Ember-*-Ms`/`X-Ember-Vm-Exit` headers, guarantees clean self-exit (`0` fallback kills), and passes the 6-case `cargo run -- test-gateway` suite.
+- [x] **Phase 13C — AWS Firecracker Backend (`--vmm qemu|firecracker`):** Extends `invoke`, `serve-ephemeral`, `test-invoke`, and `test-gateway` with `--vmm firecracker` (plus `--tap`, `--guest-ip`, `--guest-gw`, `--firecracker-bin`), friendly host preflight checks for OS/`/dev/kvm`/`firecracker`/`tap`, temporary Firecracker JSON generation with RAII cleanup, HTTP readiness + `POST /shutdown` self-exit against `<guest_ip>:80`, single-TAP concurrency locking in `serve-ephemeral`, `X-Ember-Vmm` telemetry, and live KVM CI verification in [`.github/workflows/firecracker-bench.yml`](file:///Users/tanvayturankar/Desktop/Ember/.github/workflows/firecracker-bench.yml).
 
 ## Next Milestones
 

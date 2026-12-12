@@ -4,7 +4,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 const SECTOR_SIZE: usize = 512;
@@ -80,19 +80,114 @@ enum Subcommand {
         no_build: bool,
         verbose: bool,
         assets: PathBuf,
+        vmm: VmmBackend,
+        tap: String,
+        guest_ip: Option<String>,
+        guest_gw: Option<String>,
+        firecracker_bin: Option<PathBuf>,
     },
     TestInvoke {
+        no_build: bool,
         assets: PathBuf,
+        vmm: VmmBackend,
+        tap: String,
+        guest_ip: Option<String>,
+        guest_gw: Option<String>,
+        firecracker_bin: Option<PathBuf>,
     },
     ServeEphemeral {
         port: u16,
         no_build: bool,
         verbose: bool,
         assets: PathBuf,
+        vmm: VmmBackend,
+        tap: String,
+        guest_ip: Option<String>,
+        guest_gw: Option<String>,
+        firecracker_bin: Option<PathBuf>,
     },
     TestGateway {
+        no_build: bool,
         assets: PathBuf,
+        vmm: VmmBackend,
+        tap: String,
+        guest_ip: Option<String>,
+        guest_gw: Option<String>,
+        firecracker_bin: Option<PathBuf>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VmmBackend {
+    Qemu,
+    Firecracker,
+}
+
+impl VmmBackend {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Qemu => "qemu",
+            Self::Firecracker => "firecracker",
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Qemu => "QEMU microvm TCG",
+            Self::Firecracker => "AWS Firecracker KVM",
+        }
+    }
+
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "qemu" => Self::Qemu,
+            "firecracker" => Self::Firecracker,
+            other => {
+                eprintln!(
+                    "[ember] invalid --vmm backend '{other}' (expected 'qemu' or 'firecracker')"
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct EphemeralVmmConfig {
+    vmm: VmmBackend,
+    tap: String,
+    guest_ip: String,
+    netmask: String,
+    guest_gw: String,
+    firecracker_bin: Option<PathBuf>,
+}
+
+impl EphemeralVmmConfig {
+    fn from_cli(
+        vmm: VmmBackend,
+        tap: String,
+        guest_ip: Option<String>,
+        guest_gw: Option<String>,
+        firecracker_bin: Option<PathBuf>,
+    ) -> Self {
+        let mut net = NetworkSpec::firecracker_default();
+        net.apply_overrides(guest_ip.as_deref(), guest_gw.as_deref(), Some(80));
+        Self {
+            vmm,
+            tap,
+            guest_ip: net.ip_str(),
+            netmask: net.netmask_str(),
+            guest_gw: net.gateway_str(),
+            firecracker_bin,
+        }
+    }
+
+    fn firecracker_boot_args(&self) -> String {
+        format!(
+            "console=ttyS0 reboot=k panic=1 ember.shutdown=1 ip={}::{}:{}::eth0:off ember.port=80",
+            self.guest_ip, self.guest_gw, self.netmask
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -600,16 +695,33 @@ fn spawn_qemu_args_with_append(
     spawn_qemu_args_with_net(kernel_elf, initfs_img, port, append, None)
 }
 
-fn open_bench_stream(port: u16) -> Result<TcpStream, String> {
-    let stream = TcpStream::connect(("127.0.0.1", port))
-        .map_err(|e| format!("connect failed: {e}"))?;
+fn open_tcp_stream(
+    host: &str,
+    port: u16,
+    connect_timeout: Option<Duration>,
+    read_timeout: Duration,
+) -> Result<TcpStream, String> {
+    let stream = match connect_timeout {
+        Some(timeout) => {
+            let addr: std::net::SocketAddr = format!("{host}:{port}")
+                .parse()
+                .map_err(|e| format!("invalid socket address {host}:{port}: {e}"))?;
+            TcpStream::connect_timeout(&addr, timeout)
+                .map_err(|e| format!("connect failed: {e}"))?
+        }
+        None => TcpStream::connect((host, port)).map_err(|e| format!("connect failed: {e}"))?,
+    };
     stream
         .set_nodelay(true)
         .map_err(|e| format!("set_nodelay failed: {e}"))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(read_timeout))
         .map_err(|e| format!("set_read_timeout failed: {e}"))?;
     Ok(stream)
+}
+
+fn open_bench_stream(port: u16) -> Result<TcpStream, String> {
+    open_tcp_stream("127.0.0.1", port, None, Duration::from_secs(5))
 }
 
 fn parse_content_length(headers: &str) -> Option<usize> {
@@ -627,9 +739,10 @@ fn parse_header_value<'a>(headers: &'a str, target_name: &str) -> Option<&'a str
     })
 }
 
-fn http_send_on_stream_raw(
+fn http_send_on_stream_raw_host(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
+    host: &str,
     port: u16,
     method: &str,
     path: &str,
@@ -637,11 +750,16 @@ fn http_send_on_stream_raw(
     close: bool,
 ) -> Result<(String, Vec<u8>), String> {
     let conn = if close { "close" } else { "keep-alive" };
+    let host_header = if port == 80 {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    };
     let req_headers = if body.is_empty() && method == "GET" {
-        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: {conn}\r\n\r\n")
+        format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: {conn}\r\n\r\n")
     } else {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
             body.len()
         )
     };
@@ -715,10 +833,24 @@ fn http_send_on_stream(
     close: bool,
 ) -> Result<String, String> {
     let (headers, body_bytes) =
-        http_send_on_stream_raw(stream, buf, port, method, path, body, close)?;
+        http_send_on_stream_raw_host(stream, buf, "127.0.0.1", port, method, path, body, close)?;
     let mut combined = headers;
     combined.push_str(&String::from_utf8_lossy(&body_bytes));
     Ok(combined)
+}
+
+fn http_raw_request_addr(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    connect_timeout: Option<Duration>,
+    read_timeout: Duration,
+) -> Result<(String, Vec<u8>), String> {
+    let mut stream = open_tcp_stream(host, port, connect_timeout, read_timeout)?;
+    let mut buf = Vec::new();
+    http_send_on_stream_raw_host(&mut stream, &mut buf, host, port, method, path, body, true)
 }
 
 fn http_raw_request(
@@ -727,9 +859,15 @@ fn http_raw_request(
     path: &str,
     body: &[u8],
 ) -> Result<(String, Vec<u8>), String> {
-    let mut stream = open_bench_stream(port)?;
-    let mut buf = Vec::new();
-    http_send_on_stream_raw(&mut stream, &mut buf, port, method, path, body, true)
+    http_raw_request_addr(
+        "127.0.0.1",
+        port,
+        method,
+        path,
+        body,
+        None,
+        Duration::from_secs(5),
+    )
 }
 
 fn http_request_on_stream(
@@ -1939,6 +2077,168 @@ fn run_shutdown_test(
     );
 }
 
+fn find_binary_in_path(bin: &Path) -> Option<PathBuf> {
+    let is_exec_file = |p: &Path| -> bool {
+        if !p.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(p)
+                .map(|m| (m.permissions().mode() & 0o111) != 0)
+                .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    };
+
+    if bin.components().count() > 1 {
+        return is_exec_file(bin).then(|| bin.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if is_exec_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn check_vmm_preflight(cfg: &EphemeralVmmConfig) -> Result<Option<PathBuf>, String> {
+    match cfg.vmm {
+        VmmBackend::Qemu => {
+            let qemu = qemu_binary();
+            if find_binary_in_path(&qemu).is_none() {
+                return Err(format!(
+                    "QEMU binary '{}' was not found on PATH.\nInstall QEMU first:\n  macOS:         brew install qemu\n  Ubuntu/Debian: sudo apt update && sudo apt install -y qemu-system-x86\n(Or point QEMU=/path/to/qemu-system-x86_64.)",
+                    qemu.display()
+                ));
+            }
+            Ok(None)
+        }
+        VmmBackend::Firecracker => {
+            if !cfg!(target_os = "linux") {
+                return Err(format!(
+                    "AWS Firecracker backend (--vmm firecracker) requires an x86_64 Linux host with /dev/kvm (detected OS: {}).\nUse '--vmm qemu' locally on macOS/non-Linux machines, or run this command on an x86_64 Linux/KVM host.",
+                    std::env::consts::OS
+                ));
+            }
+
+            let kvm_path = Path::new("/dev/kvm");
+            if !kvm_path.exists() {
+                return Err(
+                    "/dev/kvm was not found on this Linux host.\nEnable KVM hardware virtualization (or nested KVM in your cloud VM), or use '--vmm qemu'.".to_string(),
+                );
+            }
+            if let Err(err) = fs::OpenOptions::new().read(true).write(true).open(kvm_path) {
+                return Err(format!(
+                    "/dev/kvm exists but is not readable/writable ({err}).\nGrant KVM access (e.g., add your user to the 'kvm' group or run on a KVM-enabled x86_64 Linux host), or use '--vmm qemu'."
+                ));
+            }
+
+            let requested = cfg
+                .firecracker_bin
+                .as_deref()
+                .unwrap_or_else(|| Path::new("firecracker"));
+            let resolved = find_binary_in_path(requested).ok_or_else(|| {
+                format!(
+                    "Firecracker binary '{}' was not found.\nInstall AWS Firecracker on PATH or pass '--firecracker-bin <path>', or use '--vmm qemu'.",
+                    requested.display()
+                )
+            })?;
+
+            let tap_sysfs = PathBuf::from("/sys/class/net").join(&cfg.tap);
+            if !tap_sysfs.exists() {
+                return Err(format!(
+                    "TAP network interface '{}' does not exist.\nCreate and bring it up on your Linux KVM host first:\n  sudo ip tuntap add dev {} mode tap user \"$(id -un)\"\n  sudo ip addr add {}/24 dev {}\n  sudo ip link set dev {} up",
+                    cfg.tap, cfg.tap, cfg.guest_gw, cfg.tap, cfg.tap
+                ));
+            }
+
+            Ok(Some(resolved))
+        }
+    }
+}
+
+fn preflight_or_exit(cfg: &EphemeralVmmConfig) -> Option<PathBuf> {
+    match check_vmm_preflight(cfg) {
+        Ok(bin) => bin,
+        Err(msg) => {
+            eprintln!("[ember] {msg}");
+            std::process::exit(1);
+        }
+    }
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn json_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn canonical_path_string(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    resolved.to_string_lossy().into_owned()
+}
+
+fn resolve_prebuilt_artifacts(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let target_elf = root
+        .join("kernel")
+        .join("target")
+        .join("x86_64-unknown-none")
+        .join("release")
+        .join("ember");
+    let dist_elf = root.join("dist").join("ember.elf");
+    let kernel_elf = if target_elf.is_file() {
+        target_elf
+    } else if dist_elf.is_file() {
+        dist_elf
+    } else {
+        return None;
+    };
+
+    let target_initfs = root.join("target").join("initfs.img");
+    let dist_initfs = root.join("dist").join("initfs.img");
+    let initfs_img = if target_initfs.is_file() {
+        target_initfs
+    } else if dist_initfs.is_file() {
+        dist_initfs
+    } else {
+        return None;
+    };
+
+    Some((kernel_elf, initfs_img))
+}
+
 fn alloc_ephemeral_port() -> u16 {
     let listener =
         TcpListener::bind("127.0.0.1:0").expect("failed to bind ephemeral localhost port");
@@ -1954,18 +2254,14 @@ fn ensure_ephemeral_artifacts(
     no_build: bool,
     log_to_stderr: bool,
 ) -> (PathBuf, PathBuf) {
-    let kernel_elf = root
-        .join("kernel")
-        .join("target")
-        .join("x86_64-unknown-none")
-        .join("release")
-        .join("ember");
-    let initfs_img = root.join("target").join("initfs.img");
-    if no_build && kernel_elf.is_file() && initfs_img.is_file() {
-        let _ = verify_pvh_elf(&kernel_elf);
-        return (kernel_elf, initfs_img);
+    if no_build {
+        if let Some((kernel_elf, initfs_img)) = resolve_prebuilt_artifacts(root) {
+            let _ = verify_pvh_elf(&kernel_elf);
+            return (kernel_elf, initfs_img);
+        }
     }
 
+    let initfs_img = root.join("target").join("initfs.img");
     let _ = build_wasm_guest_inner(root, log_to_stderr);
     let (built_elf, _) = build_kernel_inner(root, true, &[], log_to_stderr);
     pack_initfs_inner(assets_dir, &initfs_img, log_to_stderr);
@@ -1995,72 +2291,281 @@ struct EphemeralInvokeResult {
     serial_log: String,
 }
 
+struct RunningEphemeralVm {
+    child: std::process::Child,
+    host: String,
+    port: u16,
+    startup_lines: Vec<String>,
+    stdout_drain: std::thread::JoinHandle<String>,
+    stderr_drain: Option<std::thread::JoinHandle<String>>,
+    _temp_cfg: Option<TempFileGuard>,
+}
+
+fn spawn_pipe_drain_thread<R: Read + Send + 'static>(mut reader: R) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = reader.read_to_string(&mut s);
+        s
+    })
+}
+
+fn write_temp_firecracker_config(
+    kernel_elf: &Path,
+    initfs_img: &Path,
+    cfg: &EphemeralVmmConfig,
+) -> Result<TempFileGuard, String> {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let cfg_path = std::env::temp_dir().join(format!("ember-fc-{pid}-{seq}.json"));
+
+    let elf_abs = json_escape(&canonical_path_string(kernel_elf));
+    let initfs_abs = json_escape(&canonical_path_string(initfs_img));
+    let boot_args = json_escape(&cfg.firecracker_boot_args());
+    let tap = json_escape(&cfg.tap);
+
+    let json = format!(
+        r#"{{
+  "boot-source": {{
+    "kernel_image_path": "{elf_abs}",
+    "boot_args": "{boot_args}"
+  }},
+  "drives": [
+    {{
+      "drive_id": "initfs",
+      "path_on_host": "{initfs_abs}",
+      "is_root_device": false,
+      "is_read_only": true
+    }}
+  ],
+  "network-interfaces": [
+    {{
+      "iface_id": "eth0",
+      "guest_mac": "52:54:00:12:34:56",
+      "host_dev_name": "{tap}"
+    }}
+  ],
+  "entropy": {{}},
+  "machine-config": {{
+    "vcpu_count": 1,
+    "mem_size_mib": 128,
+    "smt": false
+  }}
+}}
+"#
+    );
+
+    fs::write(&cfg_path, json).map_err(|e| {
+        format!(
+            "failed writing temp Firecracker config {}: {e}",
+            cfg_path.display()
+        )
+    })?;
+    Ok(TempFileGuard(cfg_path))
+}
+
+fn spawn_firecracker_and_wait_http_ready(
+    kernel_elf: &Path,
+    initfs_img: &Path,
+    cfg: &EphemeralVmmConfig,
+    fc_bin: &Path,
+) -> Result<RunningEphemeralVm, String> {
+    let temp_cfg = write_temp_firecracker_config(kernel_elf, initfs_img, cfg)?;
+    let mut child = Command::new(fc_bin)
+        .arg("--no-api")
+        .arg("--config-file")
+        .arg(&temp_cfg.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed spawning Firecracker '{}': {e}", fc_bin.display()))?;
+
+    let stdout_drain = spawn_pipe_drain_thread(
+        child
+            .stdout
+            .take()
+            .expect("failed capturing Firecracker stdout"),
+    );
+    let stderr_drain = spawn_pipe_drain_thread(
+        child
+            .stderr
+            .take()
+            .expect("failed capturing Firecracker stderr"),
+    );
+
+    let probe_timeout = Duration::from_millis(50);
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = stdout_drain.join().unwrap_or_default();
+                let err = stderr_drain.join().unwrap_or_default();
+                return Err(format!(
+                    "Firecracker exited before HTTP became ready ({status}): stdout={out:?} stderr={err:?}"
+                ));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed polling Firecracker startup state: {err}"));
+            }
+        }
+
+        if let Ok((hdr, _)) = http_raw_request_addr(
+            &cfg.guest_ip,
+            80,
+            "GET",
+            "/health",
+            &[],
+            Some(probe_timeout),
+            probe_timeout,
+        ) {
+            if parse_http_status_code(&hdr) == 200 {
+                break;
+            }
+        }
+
+        if Instant::now() >= ready_deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let out = stdout_drain.join().unwrap_or_default();
+            let err = stderr_drain.join().unwrap_or_default();
+            return Err(format!(
+                "Firecracker guest http://{}:80/health did not answer within 5s\nstdout:\n{out}\nstderr:\n{err}",
+                cfg.guest_ip
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    Ok(RunningEphemeralVm {
+        child,
+        host: cfg.guest_ip.clone(),
+        port: 80,
+        startup_lines: Vec::new(),
+        stdout_drain,
+        stderr_drain: Some(stderr_drain),
+        _temp_cfg: Some(temp_cfg),
+    })
+}
+
 fn invoke_ephemeral_vm(
     kernel_elf: &Path,
     initfs_img: &Path,
+    cfg: &EphemeralVmmConfig,
+    fc_bin: Option<&Path>,
     method: &str,
     route: &str,
     req_body: &[u8],
     verbose: bool,
 ) -> Result<EphemeralInvokeResult, String> {
     let total_start = Instant::now();
-    let port = alloc_ephemeral_port();
-
     let boot_start = Instant::now();
-    let (mut child, startup_log, drain_handle) = spawn_and_wait_http_ready_inner(
-        kernel_elf,
-        initfs_img,
-        port,
-        "console=ttyS0 reboot=k panic=1 ember.shutdown=1",
-        None,
-        verbose,
-    );
+
+    let mut vm = match cfg.vmm {
+        VmmBackend::Qemu => {
+            let port = alloc_ephemeral_port();
+            let (child, startup_lines, stdout_drain) = spawn_and_wait_http_ready_inner(
+                kernel_elf,
+                initfs_img,
+                port,
+                "console=ttyS0 reboot=k panic=1 ember.shutdown=1",
+                None,
+                verbose,
+            );
+            RunningEphemeralVm {
+                child,
+                host: "127.0.0.1".to_string(),
+                port,
+                startup_lines,
+                stdout_drain,
+                stderr_drain: None,
+                _temp_cfg: None,
+            }
+        }
+        VmmBackend::Firecracker => {
+            let bin = fc_bin.ok_or_else(|| "missing Firecracker binary path".to_string())?;
+            spawn_firecracker_and_wait_http_ready(kernel_elf, initfs_img, cfg, bin)?
+        }
+    };
     let boot_ms = boot_start.elapsed().as_secs_f64() * 1000.0;
 
     let exec_start = Instant::now();
-    let exec_resp = http_raw_request(port, method, route, req_body);
+    let exec_resp = http_raw_request_addr(
+        &vm.host,
+        vm.port,
+        method,
+        route,
+        req_body,
+        None,
+        Duration::from_secs(5),
+    );
     let exec_ms = exec_start.elapsed().as_secs_f64() * 1000.0;
 
     // Always tear down the microVM cleanly, even if the guest invocation returned 404/500 or erred.
     let shutdown_start = Instant::now();
-    let shutdown_resp = http_post(port, "/shutdown", &[]);
+    let shutdown_resp = http_raw_request_addr(
+        &vm.host,
+        vm.port,
+        "POST",
+        "/shutdown",
+        &[],
+        None,
+        Duration::from_secs(5),
+    );
     let deadline = Duration::from_millis(3000);
     let mut used_fallback_kill = false;
     let vm_exit_code = loop {
-        match child.try_wait() {
+        match vm.child.try_wait() {
             Ok(Some(status)) => break status.code(),
             Ok(None) => {
                 if shutdown_start.elapsed() >= deadline {
                     used_fallback_kill = true;
-                    let _ = child.kill();
-                    break child.wait().ok().and_then(|s| s.code());
+                    let _ = vm.child.kill();
+                    break vm.child.wait().ok().and_then(|s| s.code());
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("failed polling QEMU self-exit: {err}"));
+                let _ = vm.child.kill();
+                let _ = vm.child.wait();
+                return Err(format!("failed polling VMM self-exit: {err}"));
             }
         }
     };
     let shutdown_ms = shutdown_start.elapsed().as_secs_f64() * 1000.0;
 
-    let drained = drain_handle.join().unwrap_or_default();
-    let mut serial_log = startup_log.join("\n");
+    let drained = vm.stdout_drain.join().unwrap_or_default();
+    let stderr_drained = vm
+        .stderr_drain
+        .take()
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let mut serial_log = vm.startup_lines.join("\n");
     if !drained.is_empty() {
         if !serial_log.is_empty() && !serial_log.ends_with('\n') {
             serial_log.push('\n');
         }
         serial_log.push_str(&drained);
     }
+    if !stderr_drained.is_empty() {
+        if !serial_log.is_empty() && !serial_log.ends_with('\n') {
+            serial_log.push('\n');
+        }
+        serial_log.push_str(&stderr_drained);
+    }
 
-    let shutdown_raw = shutdown_resp.map_err(|e| format!("POST /shutdown failed: {e}"))?;
-    let (shutdown_hdr, shutdown_body) = split_response(&shutdown_raw);
+    let (shutdown_hdr, shutdown_body_bytes) =
+        shutdown_resp.map_err(|e| format!("POST /shutdown failed: {e}"))?;
+    let shutdown_body = String::from_utf8_lossy(&shutdown_body_bytes);
     if !shutdown_hdr.starts_with("HTTP/1.1 200 OK")
         || !shutdown_body.contains("\"status\":\"shutting_down\"")
     {
-        return Err(format!("unexpected POST /shutdown response: {shutdown_raw:?}"));
+        return Err(format!(
+            "unexpected POST /shutdown response: hdr={shutdown_hdr:?} body={shutdown_body:?}"
+        ));
     }
 
     let (hdr, body) = exec_resp?;
@@ -2111,10 +2616,13 @@ fn run_invoke(
     query: Option<String>,
     no_build: bool,
     verbose: bool,
+    cfg: &EphemeralVmmConfig,
 ) {
     if list && data.is_some() {
-        panic!("--data cannot be combined with --list");
+        eprintln!("[ember-invoke] --data cannot be combined with --list");
+        std::process::exit(1);
     }
+    let fc_bin = preflight_or_exit(cfg);
     let route = build_invoke_route(fn_name.as_deref(), list, query.as_deref());
     let (kernel_elf, initfs_img) =
         ensure_ephemeral_artifacts(root, assets_dir, no_build, true);
@@ -2123,6 +2631,8 @@ fn run_invoke(
     match invoke_ephemeral_vm(
         &kernel_elf,
         &initfs_img,
+        cfg,
+        fc_bin.as_deref(),
         method,
         &route,
         data.as_deref().map(str::as_bytes).unwrap_or(&[]),
@@ -2141,7 +2651,8 @@ fn run_invoke(
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "signal".to_string());
             eprintln!(
-                "[ember-invoke] target={} status={} boot={:.1}ms exec={:.1}ms shutdown={:.1}ms total={:.1}ms vm_exit={vm_exit}",
+                "[ember-invoke] vmm={} target={} status={} boot={:.1}ms exec={:.1}ms shutdown={:.1}ms total={:.1}ms vm_exit={vm_exit}",
+                cfg.vmm.as_str(),
                 res.route,
                 res.status_code,
                 res.boot_ms,
@@ -2156,7 +2667,8 @@ fn run_invoke(
             }
             if verbose {
                 eprintln!(
-                    "=== QEMU Serial Output ({} lines) ===",
+                    "=== {} Serial Output ({} lines) ===",
+                    cfg.vmm.display_name(),
                     res.serial_log.lines().count()
                 );
                 for line in res.serial_log.lines() {
@@ -2177,8 +2689,9 @@ fn run_invoke(
     }
 }
 
-fn run_invoke_test(root: &Path, assets_dir: &Path) {
-    let (kernel_elf, initfs_img) = ensure_ephemeral_artifacts(root, assets_dir, false, false);
+fn run_invoke_test(root: &Path, assets_dir: &Path, no_build: bool, cfg: &EphemeralVmmConfig) {
+    let fc_bin = preflight_or_exit(cfg);
+    let (kernel_elf, initfs_img) = ensure_ephemeral_artifacts(root, assets_dir, no_build, false);
 
     struct Case<'a> {
         label: &'a str,
@@ -2224,6 +2737,8 @@ fn run_invoke_test(root: &Path, assets_dir: &Path) {
         let res = invoke_ephemeral_vm(
             &kernel_elf,
             &initfs_img,
+            cfg,
+            fc_bin.as_deref(),
             case.method,
             case.route,
             case.body,
@@ -2280,7 +2795,10 @@ fn run_invoke_test(root: &Path, assets_dir: &Path) {
         results.push((case.label, res));
     }
 
-    println!("\n=== Phase 13A Ephemeral MicroVM Invoke Summary (QEMU microvm TCG) ===");
+    println!(
+        "\n=== Phase 13A Ephemeral MicroVM Invoke Summary ({}) ===",
+        cfg.vmm.display_name()
+    );
     println!(
         "{:<28} {:<8} {:>9} {:>9} {:>11} {:>9}  {}",
         "Case", "Status", "Boot(ms)", "Exec(ms)", "Shutdn(ms)", "Total(ms)", "VM Exit"
@@ -2508,6 +3026,9 @@ fn handle_gateway_connection(
     mut stream: TcpStream,
     kernel_elf: &Path,
     initfs_img: &Path,
+    cfg: &EphemeralVmmConfig,
+    fc_bin: Option<&Path>,
+    vm_lock: Option<&Mutex<()>>,
     verbose: bool,
     metrics: &GatewayMetrics,
 ) {
@@ -2532,8 +3053,11 @@ fn handle_gateway_connection(
                 write_http_response(&mut stream, 405, "application/json", &[], body.as_bytes());
                 return;
             }
-            let body = b"{\"status\":\"ok\",\"mode\":\"ephemeral-gateway\",\"vm_isolation\":\"per-request\"}\n";
-            write_http_response(&mut stream, 200, "application/json", &[], body);
+            let body = format!(
+                "{{\"status\":\"ok\",\"mode\":\"ephemeral-gateway\",\"vmm\":\"{}\",\"vm_isolation\":\"per-request\"}}\n",
+                cfg.vmm.as_str()
+            );
+            write_http_response(&mut stream, 200, "application/json", &[], body.as_bytes());
             return;
         }
         "/gateway/metrics" => {
@@ -2584,14 +3108,23 @@ fn handle_gateway_connection(
         return;
     }
 
-    match invoke_ephemeral_vm(
-        kernel_elf,
-        initfs_img,
-        &req.method,
-        &req.target,
-        &req.body,
-        verbose,
-    ) {
+    let vm_res = {
+        // A single TAP device (e.g. tap0) can attach to only one Firecracker VM at a time;
+        // QEMU runs stay fully concurrent across distinct ephemeral localhost ports.
+        let _tap_guard = vm_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        invoke_ephemeral_vm(
+            kernel_elf,
+            initfs_img,
+            cfg,
+            fc_bin,
+            &req.method,
+            &req.target,
+            &req.body,
+            verbose,
+        )
+    };
+
+    match vm_res {
         Ok(res) => {
             let clean_exit = res.vm_exit_code == Some(0) && !res.used_fallback_kill;
             metrics.record_vm_run(res.boot_ms, res.total_ms, clean_exit, res.used_fallback_kill);
@@ -2601,7 +3134,8 @@ fn handle_gateway_connection(
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "signal".to_string());
             eprintln!(
-                "[ember-gateway] {} {} -> {} (boot={:.1}ms exec={:.1}ms shutdown={:.1}ms total={:.1}ms vm_exit={vm_exit})",
+                "[ember-gateway] vmm={} {} {} -> {} (boot={:.1}ms exec={:.1}ms shutdown={:.1}ms total={:.1}ms vm_exit={vm_exit})",
+                cfg.vmm.as_str(),
                 req.method,
                 req.target,
                 res.status_code,
@@ -2619,6 +3153,7 @@ fn handle_gateway_connection(
 
             let headers = [
                 ("X-Ember-Isolated", "true".to_string()),
+                ("X-Ember-Vmm", cfg.vmm.as_str().to_string()),
                 ("X-Ember-Boot-Ms", format!("{:.2}", res.boot_ms)),
                 ("X-Ember-Exec-Ms", format!("{:.2}", res.exec_ms)),
                 ("X-Ember-Shutdown-Ms", format!("{:.2}", res.shutdown_ms)),
@@ -2630,8 +3165,10 @@ fn handle_gateway_connection(
         Err(err) => {
             metrics.record_vm_run(0.0, 0.0, false, true);
             eprintln!(
-                "[ember-gateway] {} {} -> 502 error: {err}",
-                req.method, req.target
+                "[ember-gateway] vmm={} {} {} -> 502 error: {err}",
+                cfg.vmm.as_str(),
+                req.method,
+                req.target
             );
             let body = format!("{{\"error\":\"vm_gateway_error\",\"detail\":\"{err}\"}}\n");
             write_http_response(&mut stream, 502, "application/json", &[], body.as_bytes());
@@ -2643,6 +3180,8 @@ fn serve_gateway_loop(
     listener: TcpListener,
     kernel_elf: PathBuf,
     initfs_img: PathBuf,
+    cfg: EphemeralVmmConfig,
+    fc_bin: Option<PathBuf>,
     verbose: bool,
     metrics: Arc<GatewayMetrics>,
     stop_flag: Option<Arc<AtomicBool>>,
@@ -2652,6 +3191,11 @@ fn serve_gateway_loop(
             .set_nonblocking(true)
             .expect("failed to set non-blocking gateway listener");
     }
+
+    let vm_lock: Option<Arc<Mutex<()>>> = match cfg.vmm {
+        VmmBackend::Firecracker => Some(Arc::new(Mutex::new(()))),
+        VmmBackend::Qemu => None,
+    };
 
     let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
     loop {
@@ -2667,9 +3211,21 @@ fn serve_gateway_loop(
                 workers.retain(|h| !h.is_finished());
                 let elf = kernel_elf.clone();
                 let img = initfs_img.clone();
+                let cfg_clone = cfg.clone();
+                let fc_clone = fc_bin.clone();
+                let lock_clone = vm_lock.clone();
                 let metrics_ref = Arc::clone(&metrics);
                 workers.push(std::thread::spawn(move || {
-                    handle_gateway_connection(stream, &elf, &img, verbose, &metrics_ref);
+                    handle_gateway_connection(
+                        stream,
+                        &elf,
+                        &img,
+                        &cfg_clone,
+                        fc_clone.as_deref(),
+                        lock_clone.as_deref(),
+                        verbose,
+                        &metrics_ref,
+                    );
                 }));
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -2693,27 +3249,40 @@ fn run_serve_ephemeral(
     port: u16,
     no_build: bool,
     verbose: bool,
+    cfg: &EphemeralVmmConfig,
 ) {
+    let fc_bin = preflight_or_exit(cfg);
     let (kernel_elf, initfs_img) =
         ensure_ephemeral_artifacts(root, assets_dir, no_build, false);
     let listener = TcpListener::bind(("127.0.0.1", port))
         .unwrap_or_else(|e| panic!("failed to bind gateway on 127.0.0.1:{port}: {e}"));
 
     println!(
-        "\n[ember-gateway] Listening on http://127.0.0.1:{port} (per-request isolated microVMs, Ctrl+C to stop)\n\
+        "\n[ember-gateway] Listening on http://127.0.0.1:{port} (vmm={}, per-request isolated microVMs, Ctrl+C to stop)\n\
          Try:\n\
            curl -s http://127.0.0.1:{port}/gateway/health\n\
            curl -s http://127.0.0.1:{port}/gateway/metrics\n\
            curl -s http://127.0.0.1:{port}/fn\n\
-           curl -i -X POST -d \"hello gateway sandbox\" http://127.0.0.1:{port}/fn/hash"
+           curl -i -X POST -d \"hello gateway sandbox\" http://127.0.0.1:{port}/fn/hash",
+        cfg.vmm.as_str()
     );
 
     let metrics = Arc::new(GatewayMetrics::new());
-    serve_gateway_loop(listener, kernel_elf, initfs_img, verbose, metrics, None);
+    serve_gateway_loop(
+        listener,
+        kernel_elf,
+        initfs_img,
+        cfg.clone(),
+        fc_bin,
+        verbose,
+        metrics,
+        None,
+    );
 }
 
-fn run_gateway_test(root: &Path, assets_dir: &Path) {
-    let (kernel_elf, initfs_img) = ensure_ephemeral_artifacts(root, assets_dir, false, false);
+fn run_gateway_test(root: &Path, assets_dir: &Path, no_build: bool, cfg: &EphemeralVmmConfig) {
+    let fc_bin = preflight_or_exit(cfg);
+    let (kernel_elf, initfs_img) = ensure_ephemeral_artifacts(root, assets_dir, no_build, false);
     let listener =
         TcpListener::bind("127.0.0.1:0").expect("failed to bind ephemeral gateway test port");
     let gw_port = listener
@@ -2726,10 +3295,12 @@ fn run_gateway_test(root: &Path, assets_dir: &Path) {
     let server_handle = {
         let elf = kernel_elf.clone();
         let img = initfs_img.clone();
+        let cfg_clone = cfg.clone();
+        let fc_clone = fc_bin.clone();
         let stop = Arc::clone(&stop_flag);
         let m = Arc::clone(&metrics);
         std::thread::spawn(move || {
-            serve_gateway_loop(listener, elf, img, false, m, Some(stop));
+            serve_gateway_loop(listener, elf, img, cfg_clone, fc_clone, false, m, Some(stop));
         })
     };
 
@@ -2819,6 +3390,9 @@ fn run_gateway_test(root: &Path, assets_dir: &Path) {
         let isolated_hdr = parse_header_value(&hdr, "x-ember-isolated")
             .unwrap_or("-")
             .to_string();
+        let vmm_hdr = parse_header_value(&hdr, "x-ember-vmm")
+            .unwrap_or("-")
+            .to_string();
         let boot_ms = parse_header_value(&hdr, "x-ember-boot-ms")
             .unwrap_or("-")
             .to_string();
@@ -2837,6 +3411,14 @@ fn run_gateway_test(root: &Path, assets_dir: &Path) {
                 case.label
             );
             assert_eq!(
+                vmm_hdr,
+                cfg.vmm.as_str(),
+                "case {} ({}) expected X-Ember-Vmm: {}, got {vmm_hdr:?}",
+                idx + 1,
+                case.label,
+                cfg.vmm.as_str()
+            );
+            assert_eq!(
                 vm_exit, "0",
                 "case {} ({}) expected X-Ember-Vm-Exit: 0, got {vm_exit:?}",
                 idx + 1,
@@ -2852,10 +3434,17 @@ fn run_gateway_test(root: &Path, assets_dir: &Path) {
         }
 
         match idx {
-            0 => assert!(
-                body.contains("\"ephemeral-gateway\""),
-                "case 1 expected ephemeral-gateway: {body:?}"
-            ),
+            0 => {
+                assert!(
+                    body.contains("\"ephemeral-gateway\""),
+                    "case 1 expected ephemeral-gateway: {body:?}"
+                );
+                let expected_vmm = format!("\"vmm\":\"{}\"", cfg.vmm.as_str());
+                assert!(
+                    body.contains(&expected_vmm),
+                    "case 1 expected {expected_vmm}: {body:?}"
+                );
+            }
             1 => assert!(
                 body.contains("\"handler\"") && body.contains("\"hash\""),
                 "case 2 expected handler and hash: {body:?}"
@@ -2917,7 +3506,10 @@ fn run_gateway_test(root: &Path, assets_dir: &Path) {
         .join()
         .expect("gateway background thread panicked");
 
-    println!("\n=== Phase 13B Ephemeral MicroVM Gateway Summary (QEMU microvm TCG) ===");
+    println!(
+        "\n=== Phase 13B Ephemeral MicroVM Gateway Summary ({}) ===",
+        cfg.vmm.display_name()
+    );
     println!(
         "{:<25} {:<8} {:<10} {:>9} {:>9}  {}",
         "Request", "Status", "Isolated", "Boot(ms)", "Total(ms)", "VM Exit"
@@ -2959,10 +3551,10 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
                test-idle       [--port 8080] [--assets dir]                                     Verify tickless sti;hlt idle sleep\n\
                test-config     [--assets dir]                                                   Verify dynamic PVH cmdline IP/GW/port\n\
                test-shutdown   [--port 8080] [--assets dir]                                     Verify 403 default, POST /shutdown, and panic=1 exit\n\
-               invoke          [<fn_name> | --list] [-d|--data <text>] [-q|--query <k=v>] [--no-build] [-v|--verbose]  Run one-shot ephemeral microVM\n\
-               test-invoke     [--assets dir]                                                   Verify 4-case ephemeral microVM invoke lifecycle\n\
-               serve-ephemeral [--port 8080] [--no-build] [--assets dir] [--verbose]            Start per-request isolated microVM HTTP gateway\n\
-               test-gateway    [--assets dir]                                                   Verify 6-case ephemeral gateway & VM metrics"
+               invoke          [<fn_name> | --list] [-d|--data <text>] [-q|--query <k=v>] [--vmm qemu|firecracker] [--tap tap0] [--guest-ip ip] [--guest-gw ip] [--firecracker-bin path] [--no-build] [-v|--verbose]\n\
+               test-invoke     [--vmm qemu|firecracker] [--tap tap0] [--guest-ip ip] [--guest-gw ip] [--firecracker-bin path] [--no-build] [--assets dir]\n\
+               serve-ephemeral [--port 8080] [--vmm qemu|firecracker] [--tap tap0] [--guest-ip ip] [--guest-gw ip] [--firecracker-bin path] [--no-build] [--assets dir] [--verbose]\n\
+               test-gateway    [--vmm qemu|firecracker] [--tap tap0] [--guest-ip ip] [--guest-gw ip] [--firecracker-bin path] [--no-build] [--assets dir]"
         );
         std::process::exit(0);
     }
@@ -2998,6 +3590,9 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
     let mut out = PathBuf::from(DEFAULT_DIST);
     let mut requests = DEFAULT_BENCH_REQUESTS;
     let mut concurrency = DEFAULT_BENCH_CONCURRENCY;
+    let mut vmm = VmmBackend::Qemu;
+    let mut tap = String::from("tap0");
+    let mut firecracker_bin: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < rest.len() {
@@ -3009,6 +3604,16 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
             "--allow-shutdown" => allow_shutdown = true,
             "--list" => list = true,
             "-v" | "--verbose" => verbose = true,
+            "--vmm" => {
+                vmm = VmmBackend::parse(next_arg_value(rest, &mut i, "--vmm"));
+            }
+            "--tap" => {
+                tap = next_arg_value(rest, &mut i, "--tap").to_string();
+            }
+            "--firecracker-bin" => {
+                firecracker_bin =
+                    Some(PathBuf::from(next_arg_value(rest, &mut i, "--firecracker-bin")));
+            }
             "-d" | "--data" => {
                 data = Some(next_arg_value(rest, &mut i, "--data").to_string());
             }
@@ -3101,15 +3706,41 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
             no_build,
             verbose,
             assets,
+            vmm,
+            tap,
+            guest_ip,
+            guest_gw,
+            firecracker_bin,
         },
-        "test-invoke" => Subcommand::TestInvoke { assets },
+        "test-invoke" => Subcommand::TestInvoke {
+            no_build,
+            assets,
+            vmm,
+            tap,
+            guest_ip,
+            guest_gw,
+            firecracker_bin,
+        },
         "serve-ephemeral" => Subcommand::ServeEphemeral {
             port,
             no_build,
             verbose,
             assets,
+            vmm,
+            tap,
+            guest_ip,
+            guest_gw,
+            firecracker_bin,
         },
-        "test-gateway" => Subcommand::TestGateway { assets },
+        "test-gateway" => Subcommand::TestGateway {
+            no_build,
+            assets,
+            vmm,
+            tap,
+            guest_ip,
+            guest_gw,
+            firecracker_bin,
+        },
         _ => unreachable!(),
     }
 }
@@ -3251,8 +3882,14 @@ fn main() {
             no_build,
             verbose,
             assets,
+            vmm,
+            tap,
+            guest_ip,
+            guest_gw,
+            firecracker_bin,
         } => {
             let assets_dir = resolve_path(&root, &assets);
+            let cfg = EphemeralVmmConfig::from_cli(vmm, tap, guest_ip, guest_gw, firecracker_bin);
             run_invoke(
                 &root,
                 &assets_dir,
@@ -3262,24 +3899,49 @@ fn main() {
                 query,
                 no_build,
                 verbose,
+                &cfg,
             );
         }
-        Subcommand::TestInvoke { assets } => {
+        Subcommand::TestInvoke {
+            no_build,
+            assets,
+            vmm,
+            tap,
+            guest_ip,
+            guest_gw,
+            firecracker_bin,
+        } => {
             let assets_dir = resolve_path(&root, &assets);
-            run_invoke_test(&root, &assets_dir);
+            let cfg = EphemeralVmmConfig::from_cli(vmm, tap, guest_ip, guest_gw, firecracker_bin);
+            run_invoke_test(&root, &assets_dir, no_build, &cfg);
         }
         Subcommand::ServeEphemeral {
             port,
             no_build,
             verbose,
             assets,
+            vmm,
+            tap,
+            guest_ip,
+            guest_gw,
+            firecracker_bin,
         } => {
             let assets_dir = resolve_path(&root, &assets);
-            run_serve_ephemeral(&root, &assets_dir, port, no_build, verbose);
+            let cfg = EphemeralVmmConfig::from_cli(vmm, tap, guest_ip, guest_gw, firecracker_bin);
+            run_serve_ephemeral(&root, &assets_dir, port, no_build, verbose, &cfg);
         }
-        Subcommand::TestGateway { assets } => {
+        Subcommand::TestGateway {
+            no_build,
+            assets,
+            vmm,
+            tap,
+            guest_ip,
+            guest_gw,
+            firecracker_bin,
+        } => {
             let assets_dir = resolve_path(&root, &assets);
-            run_gateway_test(&root, &assets_dir);
+            let cfg = EphemeralVmmConfig::from_cli(vmm, tap, guest_ip, guest_gw, firecracker_bin);
+            run_gateway_test(&root, &assets_dir, no_build, &cfg);
         }
     }
 }

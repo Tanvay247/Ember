@@ -49,7 +49,7 @@ jobs:
 
       - name: Configure tap0 Network Interface
         run: |
-          sudo ip tuntap add dev tap0 mode tap
+          sudo ip tuntap add dev tap0 mode tap user "$(id -un)"
           sudo ip addr add 172.16.0.1/24 dev tap0
           sudo ip link set dev tap0 up
           ip addr show tap0
@@ -139,3 +139,12 @@ jobs:
             wait "$PID" 2>/dev/null || true
             sleep 0.2
           done
+
+      - name: Verify Ephemeral Firecracker Runner & Gateway (Phase 13C)
+        run: |
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm 2>/dev/null || sudo chmod 666 /dev/kvm
+          fi
+          cargo run -- test-invoke --vmm firecracker --no-build
+          cargo run -- test-gateway --vmm firecracker --no-build
+          cargo run -- invoke hash --vmm firecracker --data "Ember Firecracker ephemeral sandbox" --no-build
