@@ -25,6 +25,7 @@ pub struct RuntimeConfig {
     pub prefix_len: u8,
     pub gateway: [u8; 4],
     pub http_port: u16,
+    pub http_timeout_ms: u64,
     pub reboot_on_reset: bool,
     pub panic_reboot: bool,
     pub allow_shutdown: bool,
@@ -38,6 +39,7 @@ impl RuntimeConfig {
             prefix_len: 24,
             gateway: [10, 0, 2, 2],
             http_port: 80,
+            http_timeout_ms: 2000,
             reboot_on_reset: true,
             panic_reboot: false,
             allow_shutdown: false,
@@ -191,6 +193,16 @@ pub fn parse_from_cmdline(cmdline: &str) -> RuntimeConfig {
                 }
                 Err(_) => {
                     println!("[CFG] WARN: ignoring invalid panic='{}'", val);
+                }
+            }
+        } else if let Some(val) = token.strip_prefix("ember.http_timeout_ms=") {
+            match val.parse::<u64>() {
+                Ok(ms) => {
+                    cfg.http_timeout_ms = ms.clamp(100, 30_000);
+                    overridden = true;
+                }
+                Err(_) => {
+                    println!("[CFG] WARN: ignoring invalid ember.http_timeout_ms='{}'", val);
                 }
             }
         } else if let Some(val) = token.strip_prefix("ember.shutdown=") {

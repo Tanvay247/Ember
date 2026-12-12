@@ -533,6 +533,10 @@ fn with_socket<R>(handle: SocketHandle, f: impl FnOnce(&mut tcp::Socket<'static>
     f(socket)
 }
 
+/// Error returned when an async socket read exceeds its deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadTimeout;
+
 /// Waker-driven async TCP socket wrapper backed by `NET_STACK`.
 pub struct AsyncTcpSocket {
     handle: SocketHandle,
@@ -578,6 +582,7 @@ impl AsyncTcpSocket {
     }
 
     /// Reads available bytes into `buf`, returning `0` on EOF.
+    #[allow(dead_code)]
     pub async fn read(&self, buf: &mut [u8]) -> usize {
         poll_fn(|cx| {
             with_socket(self.handle, |socket| {
@@ -593,6 +598,50 @@ impl AsyncTcpSocket {
             })
         })
         .await
+    }
+
+    /// Reads available bytes up to an absolute monotonic deadline `deadline_us`,
+    /// returning `Ok(0)` on clean EOF or `Err(ReadTimeout)` once expired.
+    pub async fn read_until_deadline(
+        &self,
+        buf: &mut [u8],
+        deadline_us: u64,
+    ) -> Result<usize, ReadTimeout> {
+        poll_fn(|cx| {
+            with_socket(self.handle, |socket| {
+                if socket.can_recv() {
+                    let n = socket.recv_slice(buf).expect("tcp recv_slice failed");
+                    Poll::Ready(Ok(n))
+                } else if !socket.may_recv() {
+                    Poll::Ready(Ok(0))
+                } else if time::now_us() >= deadline_us {
+                    Poll::Ready(Err(ReadTimeout))
+                } else {
+                    socket.register_recv_waker(cx.waker());
+                    time::register_timer(deadline_us, cx.waker().clone());
+                    Poll::Pending
+                }
+            })
+        })
+        .await
+    }
+
+    /// Reads available bytes into `buf` within `timeout_ms`, returning `Err(ReadTimeout)` on expiry.
+    pub async fn read_with_timeout(
+        &self,
+        buf: &mut [u8],
+        timeout_ms: u64,
+    ) -> Result<usize, ReadTimeout> {
+        let deadline_us = time::now_us().saturating_add(timeout_ms.saturating_mul(1000));
+        self.read_until_deadline(buf, deadline_us).await
+    }
+
+    /// Immediately aborts the TCP socket, resetting it to `Closed` for reuse.
+    #[allow(dead_code)]
+    pub fn abort(&self) {
+        with_socket(self.handle, |socket| {
+            socket.abort();
+        });
     }
 
     /// Queues all bytes in `data` onto the TCP transmit buffer.

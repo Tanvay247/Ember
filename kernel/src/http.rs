@@ -19,6 +19,7 @@ const MAX_HTTP_BODY_BYTES: usize = 4096;
 
 static REQUESTS_SERVED: AtomicU64 = AtomicU64::new(0);
 static BOOT_READY_US: AtomicU64 = AtomicU64::new(0);
+static HTTP_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
 // Pre-formatted static HTTP responses: zero heap allocations on static hot paths.
 const RESP_ROOT_CLOSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 42\r\nConnection: close\r\n\r\nHello from Ember async unikernel (ring0)!\n";
@@ -28,6 +29,7 @@ const RESP_HEALTH_KEEP: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/j
 const RESP_NOT_FOUND_CLOSE: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 14\r\nConnection: close\r\n\r\n404 Not Found\n";
 const RESP_NOT_FOUND_KEEP: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 14\r\nConnection: keep-alive\r\n\r\n404 Not Found\n";
 const RESP_BAD_REQUEST_CLOSE: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 16\r\nConnection: close\r\n\r\n400 Bad Request\n";
+const RESP_408_CLOSE: &[u8] = b"HTTP/1.1 408 Request Timeout\r\nContent-Type: text/plain\r\nContent-Length: 19\r\nConnection: close\r\n\r\n408 Request Timeout";
 const RESP_PAYLOAD_TOO_LARGE_CLOSE: &[u8] = b"HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nContent-Length: 22\r\nConnection: close\r\n\r\n413 Payload Too Large\n";
 
 /// Spawns the concurrent HTTP/1.1 worker tasks onto `executor`.
@@ -40,7 +42,12 @@ pub fn spawn_server(executor: &mut Executor, cfg: &RuntimeConfig) {
         core::array::from_fn(|_| AsyncTcpSocket::new(SOCKET_BUF_BYTES, SOCKET_BUF_BYTES));
 
     for (worker_id, (primary, backup)) in primaries.into_iter().zip(backups).enumerate() {
-        executor.spawn(http_worker(worker_id, cfg.http_port, [primary, backup]));
+        executor.spawn(http_worker(
+            worker_id,
+            cfg.http_port,
+            cfg.http_timeout_ms,
+            [primary, backup],
+        ));
     }
     let ready_us = time::now_us();
     BOOT_READY_US.store(ready_us, Ordering::Relaxed);
@@ -398,10 +405,11 @@ fn build_metrics_response(req_id: u64, close: bool) -> Vec<u8> {
     let idle_stats = executor::idle_stats();
     let rng_stats = rng::stats();
     let boot_ready_us = BOOT_READY_US.load(Ordering::Relaxed);
+    let http_timeouts = HTTP_TIMEOUTS.load(Ordering::Relaxed);
     let initfs_files = initfs::file_count();
 
     let body = format!(
-        "{{\"ip\":\"{}.{}.{}.{}/{}\",\"gateway\":\"{}.{}.{}.{}\",\"http_port\":{},\"allow_shutdown\":{},\"panic_reboot\":{},\"rng_source\":\"{}\",\"rng_bytes_generated\":{},\"rng_calls\":{},\"uptime_ms\":{},\"boot_ready_us\":{},\"requests_served\":{},\"workers\":{},\"initfs_files\":{},\"wasm_functions\":{},\"wasm_loaded\":{},\"wasm_compiled\":{},\"wasm_compile_us\":{},\"wasm_invocations\":{},\"wasm_traps\":{},\"wasm_fuel_consumed\":{},\"wasm_host_calls\":{},\"virtio_net_irqs\":{},\"lapic_timer_irqs\":{},\"idle_halts\":{},\"idle_halt_us\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
+        "{{\"ip\":\"{}.{}.{}.{}/{}\",\"gateway\":\"{}.{}.{}.{}\",\"http_port\":{},\"allow_shutdown\":{},\"panic_reboot\":{},\"rng_source\":\"{}\",\"rng_bytes_generated\":{},\"rng_calls\":{},\"uptime_ms\":{},\"boot_ready_us\":{},\"requests_served\":{},\"http_timeouts\":{},\"workers\":{},\"initfs_files\":{},\"wasm_functions\":{},\"wasm_loaded\":{},\"wasm_compiled\":{},\"wasm_compile_us\":{},\"wasm_invocations\":{},\"wasm_traps\":{},\"wasm_fuel_consumed\":{},\"wasm_host_calls\":{},\"virtio_net_irqs\":{},\"lapic_timer_irqs\":{},\"idle_halts\":{},\"idle_halt_us\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"dma_zero_copy_shares\":{},\"dma_bounce_copies\":{},\"tx_pool_free\":{},\"tx_pool_capacity\":{},\"rx_ring_depth\":{},\"slab_allocs\":{},\"fallback_allocs\":{}}}\n",
         cfg.ipv4[0],
         cfg.ipv4[1],
         cfg.ipv4[2],
@@ -420,6 +428,7 @@ fn build_metrics_response(req_id: u64, close: bool) -> Vec<u8> {
         time::now_ms(),
         boot_ready_us,
         req_id,
+        http_timeouts,
         NUM_WORKERS,
         initfs_files,
         wasm_stats.functions_registered,
@@ -458,12 +467,14 @@ fn build_prometheus_response(req_id: u64, close: bool) -> Vec<u8> {
     let idle_stats = executor::idle_stats();
     let rng_stats = rng::stats();
     let boot_ready_us = BOOT_READY_US.load(Ordering::Relaxed);
+    let http_timeouts = HTTP_TIMEOUTS.load(Ordering::Relaxed);
     let initfs_files = initfs::file_count();
 
     let body = format!(
         "# TYPE ember_uptime_ms gauge\nember_uptime_ms {}\n\
          # TYPE ember_boot_ready_us gauge\nember_boot_ready_us {}\n\
          # TYPE ember_http_requests_total counter\nember_http_requests_total {}\n\
+         # TYPE ember_http_timeouts_total counter\nember_http_timeouts_total {}\n\
          # TYPE ember_virtio_net_irqs_total counter\nember_virtio_net_irqs_total {}\n\
          # TYPE ember_lapic_timer_irqs_total counter\nember_lapic_timer_irqs_total {}\n\
          # TYPE ember_idle_halts_total counter\nember_idle_halts_total {}\n\
@@ -485,6 +496,7 @@ fn build_prometheus_response(req_id: u64, close: bool) -> Vec<u8> {
         time::now_ms(),
         boot_ready_us,
         req_id,
+        http_timeouts,
         irq_stats.virtio_net_irqs,
         irq_stats.lapic_timer_irqs,
         idle_stats.idle_halts,
@@ -523,23 +535,67 @@ async fn accept_any(sockets: &[AsyncTcpSocket; 2], http_port: u16) -> usize {
     .await
 }
 
-async fn http_worker(worker_id: usize, http_port: u16, sockets: [AsyncTcpSocket; 2]) {
+async fn http_worker(
+    worker_id: usize,
+    http_port: u16,
+    http_timeout_ms: u64,
+    sockets: [AsyncTcpSocket; 2],
+) {
     let mut req_buf = [0u8; REQ_BUF_BYTES];
+    let idle_timeout_ms = (http_timeout_ms.saturating_mul(2)).min(5000);
 
     loop {
         let idx = accept_any(&sockets, http_port).await;
         let socket = &sockets[idx];
 
         let mut filled = 0usize;
+        let mut is_keepalive_idle = false;
         loop {
+            if is_keepalive_idle && filled == 0 {
+                match socket.read_with_timeout(&mut req_buf, idle_timeout_ms).await {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(net::ReadTimeout) => {
+                        HTTP_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                        println!(
+                            "[HTTP] worker={} keep-alive idle timeout ({}ms) -> closed",
+                            worker_id, idle_timeout_ms
+                        );
+                        break;
+                    }
+                }
+            }
+
+            let req_deadline_us =
+                time::now_us().saturating_add(http_timeout_ms.saturating_mul(1000));
+            let mut timed_out = false;
             let mut end = find_headers_end(&req_buf[..filled]);
             while end.is_none() && filled < req_buf.len() {
-                let n = socket.read(&mut req_buf[filled..]).await;
-                if n == 0 {
-                    break;
+                match socket
+                    .read_until_deadline(&mut req_buf[filled..], req_deadline_us)
+                    .await
+                {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        filled += n;
+                        end = find_headers_end(&req_buf[..filled]);
+                    }
+                    Err(net::ReadTimeout) => {
+                        timed_out = true;
+                        break;
+                    }
                 }
-                filled += n;
-                end = find_headers_end(&req_buf[..filled]);
+            }
+
+            if timed_out {
+                HTTP_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                let _ = socket.write_all(RESP_408_CLOSE).await;
+                println!(
+                    "[HTTP] worker={} SLOWLORIS - -> 408 Request Timeout ({}B)",
+                    worker_id,
+                    RESP_408_CLOSE.len()
+                );
+                break;
             }
 
             if filled == 0 {
@@ -584,11 +640,27 @@ async fn http_worker(worker_id: usize, http_port: u16, sockets: [AsyncTcpSocket;
 
             let total_req_len = headers_end + content_length;
             while filled < total_req_len {
-                let n = socket.read(&mut req_buf[filled..]).await;
-                if n == 0 {
-                    break;
+                match socket
+                    .read_until_deadline(&mut req_buf[filled..], req_deadline_us)
+                    .await
+                {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(net::ReadTimeout) => {
+                        timed_out = true;
+                        break;
+                    }
                 }
-                filled += n;
+            }
+            if timed_out {
+                HTTP_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                let _ = socket.write_all(RESP_408_CLOSE).await;
+                println!(
+                    "[HTTP] worker={} BODY_TIMEOUT - -> 408 Request Timeout ({}B)",
+                    worker_id,
+                    RESP_408_CLOSE.len()
+                );
+                break;
             }
             if filled < total_req_len {
                 break;
@@ -812,6 +884,7 @@ async fn http_worker(worker_id: usize, http_port: u16, sockets: [AsyncTcpSocket;
                 req_buf.copy_within(total_req_len..filled, 0);
             }
             filled = remaining;
+            is_keepalive_idle = true;
 
             if close || !write_ok {
                 break;

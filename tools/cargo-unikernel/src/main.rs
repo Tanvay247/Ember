@@ -72,6 +72,10 @@ enum Subcommand {
         port: u16,
         assets: PathBuf,
     },
+    TestTimeouts {
+        port: u16,
+        assets: PathBuf,
+    },
     Invoke {
         fn_name: Option<String>,
         list: bool,
@@ -1331,6 +1335,7 @@ fn run_benchmark(
             && prom_body.contains("ember_wasm_invocations_total 7")
             && prom_body.contains("ember_wasm_functions 3")
             && prom_body.contains("ember_wasm_traps_total 1")
+            && prom_body.contains("ember_http_timeouts_total 0")
             && prom_body.contains("ember_wasm_host_calls_total"),
         "unexpected /metrics/prometheus response: {prom_resp:?}"
     );
@@ -1377,6 +1382,7 @@ fn run_benchmark(
     let idle_halt_us = extract_json_u64(metrics_body, "idle_halt_us").unwrap_or(0);
     let rng_bytes_generated = extract_json_u64(metrics_body, "rng_bytes_generated").unwrap_or(0);
     let rng_calls = extract_json_u64(metrics_body, "rng_calls").unwrap_or(0);
+    let http_timeouts = extract_json_u64(metrics_body, "http_timeouts").unwrap_or(u64::MAX);
     let cold_start_ms = boot_ready_us as f64 / 1000.0;
     let wasm_compile_ms = wasm_compile_us as f64 / 1000.0;
     let idle_halt_ms = idle_halt_us as f64 / 1000.0;
@@ -1445,14 +1451,15 @@ fn run_benchmark(
         || virtio_net_irqs == 0
         || rng_bytes_generated < 56
         || rng_calls < 5
+        || http_timeouts != 0
     {
         eprintln!(
-            "FAIL: invalid telemetry (dma_zc={dma_zc}, dma_bounce={dma_bounce}, boot_ready_us={boot_ready_us}, wasm_compile_us={wasm_compile_us}, initfs_files={initfs_files}, wasm_functions={wasm_functions}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps}, virtio_net_irqs={virtio_net_irqs}, rng_bytes_generated={rng_bytes_generated}, rng_calls={rng_calls})"
+            "FAIL: invalid telemetry (dma_zc={dma_zc}, dma_bounce={dma_bounce}, boot_ready_us={boot_ready_us}, wasm_compile_us={wasm_compile_us}, initfs_files={initfs_files}, wasm_functions={wasm_functions}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps}, virtio_net_irqs={virtio_net_irqs}, rng_bytes_generated={rng_bytes_generated}, rng_calls={rng_calls}, http_timeouts={http_timeouts})"
         );
         std::process::exit(1);
     }
     println!(
-        "\nPASS: 100% zero-copy DMA + hardware entropy + multi-fn Rust-WASM verified (dma_zero_copy_shares={dma_zc}, dma_bounce_copies=0, rng_bytes={rng_bytes_generated}, virtio_net_irqs={virtio_net_irqs}, idle_halts={idle_halts}, wasm_functions={wasm_functions}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps})"
+        "\nPASS: 100% zero-copy DMA + hardware entropy + multi-fn Rust-WASM verified (dma_zero_copy_shares={dma_zc}, dma_bounce_copies=0, http_timeouts=0, rng_bytes={rng_bytes_generated}, virtio_net_irqs={virtio_net_irqs}, idle_halts={idle_halts}, wasm_functions={wasm_functions}, wasm_invocations={wasm_invocations}, wasm_host_calls={wasm_host_calls}, wasm_traps={wasm_traps})"
     );
 }
 
@@ -2115,6 +2122,171 @@ fn run_shutdown_test(
     );
     println!(
         "\nPASS: Graceful POST /shutdown + default 403 protection + panic=1 auto-exit all verified (QEMU exited cleanly on its own)!"
+    );
+}
+
+fn run_timeouts_test(kernel_elf: &Path, elf_bytes: u64, initfs_img: &Path, port: u16) {
+    let (mut child, startup_log, drain_handle) = spawn_and_wait_http_ready_with_append(
+        kernel_elf,
+        initfs_img,
+        port,
+        "console=ttyS0 reboot=k panic=1 ember.shutdown=1 ember.http_timeout_ms=300",
+        None,
+    );
+
+    assert!(
+        startup_log
+            .iter()
+            .any(|l| l.contains("[CFG]") && l.contains("timeout_ms=300")),
+        "missing expected timeout_ms=300 in [CFG] log: {startup_log:?}"
+    );
+
+    // Case 1: Full-pool Slowloris saturation across all 4 concurrent Ember HTTP workers.
+    let mut stalled_streams = Vec::with_capacity(4);
+    for idx in 0..4 {
+        let mut s = open_tcp_stream(
+            "127.0.0.1",
+            port,
+            None,
+            Duration::from_millis(1500),
+        )
+        .unwrap_or_else(|e| panic!("Case 1 connect {idx} failed: {e}"));
+        s.write_all(b"GET / HTTP/1.1\r\nHost: slowloris\r\n")
+            .unwrap_or_else(|e| panic!("Case 1 write {idx} failed: {e}"));
+        let _ = s.flush();
+        stalled_streams.push(s);
+    }
+
+    let case1_start = Instant::now();
+    let handles: Vec<_> = stalled_streams
+        .into_iter()
+        .map(|mut s| {
+            std::thread::spawn(move || {
+                let mut raw = String::new();
+                s.read_to_string(&mut raw)
+                    .map_err(|e| format!("read_to_string failed: {e}"))?;
+                Ok::<(String, f64), String>((raw, case1_start.elapsed().as_secs_f64() * 1000.0))
+            })
+        })
+        .collect();
+
+    let mut slowloris_results = Vec::with_capacity(4);
+    for (idx, h) in handles.into_iter().enumerate() {
+        let (resp, elapsed_ms) = h
+            .join()
+            .unwrap_or_else(|_| panic!("Case 1 worker thread {idx} panicked"))
+            .unwrap_or_else(|e| panic!("Case 1 socket {idx} failed: {e}"));
+        assert!(
+            elapsed_ms <= 1500.0,
+            "Case 1 socket {idx} took too long to timeout ({elapsed_ms:.1} ms)"
+        );
+        assert!(
+            resp.starts_with("HTTP/1.1 408 Request Timeout") || resp.is_empty(),
+            "Case 1 socket {idx} expected 408 Request Timeout or clean close, got: {resp:?}"
+        );
+        slowloris_results.push((resp, elapsed_ms));
+    }
+    let case1_elapsed_ms = case1_start.elapsed().as_secs_f64() * 1000.0;
+
+    // Case 2: Post-attack worker recovery — immediately serve GET /health -> 200 OK.
+    let recovery_resp = http_get(port, "/health").expect("Case 2 GET /health failed");
+    let (rec_hdr, rec_body) = split_response(&recovery_resp);
+    let rec_body = rec_body.trim();
+    assert!(
+        rec_hdr.starts_with("HTTP/1.1 200 OK") && rec_body.contains("\"status\":\"ok\""),
+        "Case 2 post-Slowloris recovery failed: {recovery_resp:?}"
+    );
+
+    // Case 3: Keep-alive idle reclamation (valid keep-alive request followed by silence).
+    let (idle_close_ms, idle_extra_bytes) = {
+        let mut s = open_tcp_stream(
+            "127.0.0.1",
+            port,
+            None,
+            Duration::from_millis(1500),
+        )
+        .expect("Case 3 connect failed");
+        let mut buf = Vec::new();
+        let (hdr, body) = http_send_on_stream_raw_host(
+            &mut s,
+            &mut buf,
+            "127.0.0.1",
+            port,
+            "GET",
+            "/health",
+            &[],
+            false,
+        )
+        .expect("Case 3 keep-alive GET /health failed");
+        let body_str = String::from_utf8_lossy(&body);
+        assert!(
+            hdr.starts_with("HTTP/1.1 200 OK") && body_str.contains("\"status\":\"ok\""),
+            "Case 3 unexpected /health response: {hdr:?} {body_str:?}"
+        );
+        let idle_start = Instant::now();
+        let mut extra = Vec::new();
+        s.read_to_end(&mut extra)
+            .expect("Case 3 failed waiting for idle socket closure");
+        (idle_start.elapsed().as_secs_f64() * 1000.0, extra.len())
+    };
+    assert!(
+        idle_close_ms <= 1500.0 && idle_extra_bytes == 0,
+        "Case 3 expected clean keep-alive EOF within 1500ms with 0 extra bytes, got elapsed={idle_close_ms:.1}ms extra={idle_extra_bytes}B"
+    );
+
+    // Case 4: Verify telemetry (`http_timeouts >= 5`, `dma_bounce_copies == 0`) & clean self-exit.
+    let metrics_resp = http_get(port, "/metrics").expect("Case 4 GET /metrics failed");
+    let prom_resp = http_get(port, "/metrics/prometheus").expect("Case 4 GET /metrics/prometheus failed");
+    let shutdown_resp = http_post(port, "/shutdown", &[]).expect("Case 4 POST /shutdown failed");
+
+    let (exit_status, shutdown_elapsed) =
+        wait_for_qemu_self_exit(&mut child, Duration::from_millis(3000), "test-timeouts");
+    let drained_log = drain_handle.join().unwrap_or_default();
+
+    let (sh_hdr, sh_body) = split_response(&shutdown_resp);
+    assert!(
+        sh_hdr.starts_with("HTTP/1.1 200 OK") && sh_body.contains("\"status\":\"shutting_down\""),
+        "Case 4 unexpected POST /shutdown response: {shutdown_resp:?}"
+    );
+    assert!(
+        exit_status.success(),
+        "Case 4 QEMU exited non-zero on POST /shutdown: {exit_status:?}"
+    );
+
+    let (m_hdr, metrics_body) = split_response(&metrics_resp);
+    let metrics_body = metrics_body.trim();
+    let http_timeouts = extract_json_u64(metrics_body, "http_timeouts").unwrap_or(0);
+    let dma_bounce = extract_json_u64(metrics_body, "dma_bounce_copies").unwrap_or(u64::MAX);
+    assert!(
+        m_hdr.starts_with("HTTP/1.1 200 OK") && http_timeouts >= 5 && dma_bounce == 0,
+        "Case 4 invalid metrics (expected http_timeouts>=5 and dma_bounce_copies=0): {metrics_resp:?}"
+    );
+    assert!(
+        prom_resp.contains("ember_http_timeouts_total"),
+        "Case 4 missing ember_http_timeouts_total in Prometheus output: {prom_resp:?}"
+    );
+
+    println!("\n=== Stage 6A HTTP Timeout & Slowloris Summary (QEMU microvm TCG) ===");
+    println!("Production ELF:         {:.1} KiB ({elf_bytes} bytes)", elf_bytes as f64 / 1024.0);
+    println!("Config timeout:         ember.http_timeout_ms=300 (idle keep-alive=600 ms)");
+    println!(
+        "Case 1 (4x Slowloris):  4/4 reclaimed in {case1_elapsed_ms:.1} ms ({}x 408 Request Timeout)",
+        slowloris_results
+            .iter()
+            .filter(|(r, _)| r.starts_with("HTTP/1.1 408 Request Timeout"))
+            .count()
+    );
+    println!("Case 2 (Post-Attack):   GET /health -> 200 OK {rec_body}");
+    println!("Case 3 (Keep-Alive):    Idle socket cleanly closed in {idle_close_ms:.1} ms (0 extra bytes)");
+    println!(
+        "Case 4 (Telemetry):     http_timeouts={http_timeouts}, dma_bounce_copies={dma_bounce}, vm_exit=0 ({:.1} ms, 0 kills)",
+        shutdown_elapsed.as_secs_f64() * 1000.0
+    );
+    for line in drained_log.lines().filter(|l| l.contains("[HTTP] worker=") && (l.contains("408") || l.contains("idle timeout"))) {
+        println!("  guest-log: {line}");
+    }
+    println!(
+        "\nPASS: HTTP Slowloris + keep-alive idle timeouts verified (4/4 stalled sockets reclaimed, idle socket closed, http_timeouts={http_timeouts}, dma_bounce_copies=0, vm_exit=0)!"
     );
 }
 
@@ -3592,6 +3764,7 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
                test-idle       [--port 8080] [--assets dir]                                     Verify tickless sti;hlt idle sleep\n\
                test-config     [--assets dir]                                                   Verify dynamic PVH cmdline IP/GW/port\n\
                test-shutdown   [--port 8080] [--assets dir]                                     Verify 403 default, POST /shutdown, and panic=1 exit\n\
+               test-timeouts   [--port 8080] [--assets dir]                                     Verify Slowloris 408 and keep-alive idle timeouts\n\
                invoke          [<fn_name> | --list] [-d|--data <text>] [-q|--query <k=v>] [--vmm qemu|firecracker] [--tap tap0] [--guest-ip ip] [--guest-gw ip] [--firecracker-bin path] [--no-build] [-v|--verbose]\n\
                test-invoke     [--vmm qemu|firecracker] [--tap tap0] [--guest-ip ip] [--guest-gw ip] [--firecracker-bin path] [--no-build] [--assets dir]\n\
                serve-ephemeral [--port 8080] [--vmm qemu|firecracker] [--tap tap0] [--guest-ip ip] [--guest-gw ip] [--firecracker-bin path] [--no-build] [--assets dir] [--verbose]\n\
@@ -3604,8 +3777,8 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
     let (cmd_name, rest): (&str, &[String]) = match raw_args.first().map(String::as_str) {
         Some(
             cmd @ ("build" | "build-guest" | "run" | "bench" | "package" | "test-guard-page"
-            | "test-wx" | "test-idle" | "test-config" | "test-shutdown" | "invoke"
-            | "test-invoke" | "serve-ephemeral" | "test-gateway"),
+            | "test-wx" | "test-idle" | "test-config" | "test-shutdown" | "test-timeouts"
+            | "invoke" | "test-invoke" | "serve-ephemeral" | "test-gateway"),
         ) => (cmd, &raw_args[1..]),
         Some("--elf-only") => ("build", &raw_args[1..]),
         Some("--bench") => ("bench", &raw_args[1..]),
@@ -3739,6 +3912,7 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
         "test-idle" => Subcommand::TestIdle { port, assets },
         "test-config" => Subcommand::TestConfig { assets },
         "test-shutdown" => Subcommand::TestShutdown { port, assets },
+        "test-timeouts" => Subcommand::TestTimeouts { port, assets },
         "invoke" => Subcommand::Invoke {
             fn_name,
             list,
@@ -3914,6 +4088,14 @@ fn main() {
             let initfs_img = root.join("target").join("initfs.img");
             pack_initfs(&assets_dir, &initfs_img);
             run_shutdown_test(&root, &kernel_elf, elf_bytes, &initfs_img, port);
+        }
+        Subcommand::TestTimeouts { port, assets } => {
+            let _ = build_wasm_guest(&root);
+            let (kernel_elf, elf_bytes) = build_kernel(&root, true, &[]);
+            let assets_dir = resolve_path(&root, &assets);
+            let initfs_img = root.join("target").join("initfs.img");
+            pack_initfs(&assets_dir, &initfs_img);
+            run_timeouts_test(&kernel_elf, elf_bytes, &initfs_img, port);
         }
         Subcommand::Invoke {
             fn_name,

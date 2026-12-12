@@ -1,11 +1,36 @@
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use spin::Mutex;
+use x86_64::registers::model_specific::Msr;
 
 const DEFAULT_TICKS_PER_US: u64 = 1000; // 1 GHz fallback for QEMU TCG
+const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4b56_4d01;
+
+#[repr(C, align(64))]
+struct PvclockVcpuTimeInfo {
+    version: u32,
+    pad0: u32,
+    tsc_timestamp: u64,
+    system_time: u64,
+    tsc_to_system_mul: u32,
+    tsc_shift: i8,
+    flags: u8,
+    pad: [u8; 2],
+}
+
+static mut KVM_PVCLOCK_PAGE: PvclockVcpuTimeInfo = PvclockVcpuTimeInfo {
+    version: 0,
+    pad0: 0,
+    tsc_timestamp: 0,
+    system_time: 0,
+    tsc_to_system_mul: 0,
+    tsc_shift: 0,
+    flags: 0,
+    pad: [0; 2],
+};
 
 static TSC_BASELINE: AtomicU64 = AtomicU64::new(0);
 static TICKS_PER_US: AtomicU64 = AtomicU64::new(DEFAULT_TICKS_PER_US);
@@ -21,22 +46,77 @@ fn read_tsc() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
+fn read_kvm_pvclock_ticks_per_us() -> Option<u64> {
+    use core::arch::x86_64::__cpuid;
+
+    let feat = __cpuid(0x4000_0001).eax;
+    if (feat & (1 << 3)) == 0 {
+        return None;
+    }
+
+    let info_ptr = core::ptr::addr_of!(KVM_PVCLOCK_PAGE);
+    let phys_addr = info_ptr as u64;
+
+    unsafe {
+        Msr::new(MSR_KVM_SYSTEM_TIME_NEW).write(phys_addr | 1);
+    }
+
+    let mut calibrated = None;
+    for _ in 0..16 {
+        let v1 = unsafe { core::ptr::read_volatile(&raw const (*info_ptr).version) };
+        if (v1 & 1) != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        fence(Ordering::Acquire);
+        let mul = unsafe { core::ptr::read_volatile(&raw const (*info_ptr).tsc_to_system_mul) };
+        let shift = unsafe { core::ptr::read_volatile(&raw const (*info_ptr).tsc_shift) };
+        fence(Ordering::Acquire);
+        let v2 = unsafe { core::ptr::read_volatile(&raw const (*info_ptr).version) };
+        if v1 == v2 && mul != 0 {
+            let (num, den) = if shift >= 0 {
+                let s = (shift as u32).min(31);
+                (1000u128 << 32, (mul as u128) << s)
+            } else {
+                let s = (shift.unsigned_abs() as u32).min(31);
+                ((1000u128 << 32) << s, mul as u128)
+            };
+            let ticks_per_us = ((num + den / 2) / den) as u64;
+            if (100..=20_000).contains(&ticks_per_us) {
+                calibrated = Some(ticks_per_us);
+            }
+            break;
+        }
+    }
+
+    unsafe {
+        Msr::new(MSR_KVM_SYSTEM_TIME_NEW).write(0);
+    }
+    calibrated
+}
+
 fn detect_ticks_per_us() -> (u64, &'static str) {
     use core::arch::x86_64::__cpuid;
 
-    // CPUID leaf 0x4000_0000 / 0x4000_0010: KVM paravirt timing (EBX/ECX/EDX = "KVMKVMKVM\0\0\0", EAX = tsc_khz).
+    // CPUID leaf 0x4000_0000 / 0x4000_0010 & pvclock MSR 0x4b564d01: KVM paravirt timing.
     let leaf1 = __cpuid(1);
     if (leaf1.ecx & (1 << 31)) != 0 {
         let hv_info = __cpuid(0x4000_0000);
         if hv_info.ebx == u32::from_le_bytes(*b"KVMK")
             && hv_info.ecx == u32::from_le_bytes(*b"VMKV")
             && hv_info.edx == u32::from_le_bytes(*b"M\0\0\0")
-            && hv_info.eax >= 0x4000_0010
         {
-            let kvm_timing = __cpuid(0x4000_0010);
-            let tsc_khz = kvm_timing.eax as u64;
-            if tsc_khz > 0 {
-                return (((tsc_khz + 500) / 1000).max(1), "kvm-0x40000010");
+            if hv_info.eax >= 0x4000_0010 {
+                let kvm_timing = __cpuid(0x4000_0010);
+                let tsc_khz = kvm_timing.eax as u64;
+                if tsc_khz > 0 {
+                    return (((tsc_khz + 500) / 1000).max(1), "kvm-0x40000010");
+                }
+            }
+            if hv_info.eax >= 0x4000_0001 {
+                if let Some(ticks) = read_kvm_pvclock_ticks_per_us() {
+                    return (ticks, "kvm-pvclock");
+                }
             }
         }
     }

@@ -219,6 +219,10 @@ Run from the repository root:
   ```sh
   cargo run -- test-shutdown
   ```
+* **Verify Slowloris `408 Request Timeout` & keep-alive idle timeouts:**
+  ```sh
+  cargo run -- test-timeouts
+  ```
   You can also enable `POST /shutdown` during interactive `run`:
   ```sh
   cargo run -- run --allow-shutdown
@@ -440,6 +444,7 @@ PASS: Tickless sti;hlt idle sleep verified (99.3% guest halted, host CPU 0.7%, i
   - **Phase 13C (`--vmm qemu|firecracker`):** Extends `invoke`, `serve-ephemeral`, `test-invoke`, and `test-gateway` with `--vmm firecracker` (plus `--tap`, `--guest-ip`, `--guest-gw`, `--firecracker-bin`), friendly host preflight checks for OS/`/dev/kvm`/`firecracker`/`tap`, temporary Firecracker JSON generation with RAII cleanup, HTTP readiness + `POST /shutdown` self-exit against `<guest_ip>:80`, single-TAP concurrency locking in `serve-ephemeral`, and live KVM CI verification in [`.github/workflows/firecracker-bench.yml`](file:///Users/tanvayturankar/Desktop/Ember/.github/workflows/firecracker-bench.yml).
 
 - [x] **Phase 14A — Richer `"ember"` WASM Host ABI (`ember_read_asset` & `ember_query_param`):** Extends `wasmi` `Store` state with per-request URL query params (`WasmStoreState`), adds `ember_read_asset` (with `.wasm` bytecode exfiltration blocking returning `-2`) and `ember_query_param`, introduces [`guests/config-wasm/`](file:///Users/tanvayturankar/Desktop/Ember/guests/config-wasm) (`assets/config.wasm`, `/fn/config`), and verifies GET/POST query/asset handling and `-2` isolation under `cargo run -- bench` (`dist/ember.elf < 1 MiB`, `dma_bounce_copies == 0`).
+- [x] **Stage 6A — KVM `pvclock` TSC Calibration & HTTP Slowloris/Idle Timeouts:** Adds zero-wait KVM paravirt clock (`MSR_KVM_SYSTEM_TIME_NEW = 0x4b564d01`) calibration in [`kernel/src/time.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/time.rs) (`source=kvm-pvclock` under KVM, `source=fallback` under QEMU TCG), configurable `ember.http_timeout_ms=` (`default 2000 ms`) in [`kernel/src/config.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/config.rs), waker-driven `AsyncTcpSocket::read_until_deadline` / `read_with_timeout` in [`kernel/src/net.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/net.rs), Slowloris `408 Request Timeout` + silent keep-alive idle reclamation + `http_timeouts` / `ember_http_timeouts_total` telemetry in [`kernel/src/http.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/http.rs), and automated verification via `cargo run -- test-timeouts`.
 
 ## Next Milestones
 

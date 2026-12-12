@@ -81,7 +81,7 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
     let runtime_cfg = config::parse_from_cmdline(pvh_info.cmdline);
     config::init(runtime_cfg);
     println!(
-        "[CFG] ip={}.{}.{}.{}/{} gw={}.{}.{}.{} http_port={} shutdown={} panic_reboot={} (source={})",
+        "[CFG] ip={}.{}.{}.{}/{} gw={}.{}.{}.{} http_port={} timeout_ms={} shutdown={} panic_reboot={} (source={})",
         runtime_cfg.ipv4[0],
         runtime_cfg.ipv4[1],
         runtime_cfg.ipv4[2],
@@ -92,6 +92,7 @@ pub extern "C" fn kernel_main(start_info_addr: u64) -> ! {
         runtime_cfg.gateway[2],
         runtime_cfg.gateway[3],
         runtime_cfg.http_port,
+        runtime_cfg.http_timeout_ms,
         if runtime_cfg.allow_shutdown { "on" } else { "off" },
         if runtime_cfg.panic_reboot { "on" } else { "off" },
         runtime_cfg.source.as_str()
