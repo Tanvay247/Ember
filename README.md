@@ -6,7 +6,7 @@
 
 Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and runtime directly into one minimal, single-address-space executable (`#![no_std]`, `#![no_main]`) with no user-space process switching overhead, no BIOS firmware, and no legacy PC hardware baggage. Hypervisors boot Ember directly via the **x86/HVM Direct Boot (PVH) ELF ABI** (a lightweight startup protocol where the hypervisor loads the kernel ELF straight into memory at `0x100000` and jumps directly to our entry point).
 
-> **`1011.7 KiB` PVH ELF** · **`26.66–33.32 ms` Firecracker KVM Boot (`9.304 ms` QEMU TCG)** · **`0` DMA Bounce Copies (`14,984` shares)** · **`0.627 ms` Lazy WASM Compile** · **`1,022 req/s` Firecracker KVM (`10,694 req/s` QEMU TCG)**
+> **`1019.7 KiB` PVH ELF** · **`22.84–27.41 ms` Firecracker KVM Boot (`9.145 ms` QEMU TCG)** · **`0` DMA Bounce Copies (`17,860` shares)** · **`0.534 ms` Lazy WASM Compile** · **`1,172.53 req/s` Firecracker KVM (`10,912.3 req/s` QEMU TCG)**
 
 ---
 
@@ -23,7 +23,7 @@ flowchart TB
 
     subgraph Boot["MicroVM Boot & Memory Isolation"]
         direction LR
-        PVH["Direct x86_64 PVH ELF (1011.7 KiB)"]
+        PVH["Direct x86_64 PVH ELF (1019.7 KiB)"]
         SEC["W^X (EFER.NXE + CR0.WP)<br/>+ 4 KiB Stack Guard Page (#PF IST)"]
         CLK["Zero-Wait kvm-pvclock TSC<br/>(2445 ticks/us via MSR 0x4b564d01)"]
         PVH --> SEC --> CLK
@@ -372,17 +372,17 @@ Run from the repository root:
 
 Run via GitHub Actions [`Firecracker KVM Benchmark`](file:///Users/tanvayturankar/Desktop/Ember/.github/workflows/firecracker-bench.yml) (`workflow_dispatch`) on `ubuntu-24.04` `x86_64` `/dev/kvm` (`1 vCPU`, `128 MiB` RAM, VirtIO-MMIO Modern v2, host `tap0` `172.16.0.1/24` -> guest `172.16.0.2/24`):
 
-| Benchmark / Check | Verified Stage 6A Result | Details |
+| Benchmark / Check | Verified Phase 14B Result | Details |
 | :--- | :---: | :--- |
-| **Production PVH ELF & InitFS** | **`1011.7 KiB`** (`< 1 MiB`) | `initfs.img`: `6` files (`10.5 KiB`, `3` WASM functions) |
+| **Production PVH ELF & InitFS** | **`1019.7 KiB`** (`< 1 MiB`) | `initfs.img`: `7` files (`69.5 KiB`, `4` WASM functions: `handler`, `hash`, `config`, `wasi-echo`) |
 | **TSC Clock Calibration** | **`2445 ticks/us`** (`2.445 GHz`) | `source=kvm-pvclock` via zero-wait `MSR_KVM_SYSTEM_TIME_NEW` (`0x4b564d01`) |
-| **Guest Cold-Start (`boot_ready_us`)** | **`26.66–33.32 ms`** | Host wall-clock `71.08–72.23 ms` on warm `tap0` |
-| **WASM Lazy Compile (`wasm_compile_us`)** | **`0.627 ms`** (`627 µs`) | Compiled once on first request and cached |
-| **Static HTTP (`GET /`, `wrk -t4 -c4 -d5s`)** | **`1,022.02 req/s`** | `p50=4.08 ms`, `p99=4.60 ms`, `0` errors |
-| **Sandboxed WASM (`GET /wasm`, `wrk -t4 -c4 -d5s`)** | **`453.92 req/s`** | `p50=8.76 ms`, `p99=9.66 ms`, `0` errors |
-| **Ephemeral `test-invoke --vmm firecracker`** | **`4/4 PASS`** (`0` kills) | `88.5–127.8 ms` total (`boot=54.3–80.4 ms`, `exec=1.4–8.1 ms`, `vm_exit=0`) |
-| **Ephemeral `test-gateway --vmm firecracker`** | **`6/6 PASS`** (`3/3` isolated VMs) | `94.4–109.6 ms` total (`vm_exit=0`, `0` fallback kills, `POST /shutdown -> 403`) |
-| **Zero-Copy DMA & Timeout Telemetry** | **`0` bounce copies** / **`0` timeouts** | `14,984` zero-copy shares & `http_timeouts = 0` across `7,402` requests; local QEMU TCG `bench`: `9.304 ms` cold-start, `10,694.3 req/s`; `test-timeouts`: `4/4` Slowloris reclaimed in `305.9 ms` (`408`), keep-alive idle closed in `601.2 ms` |
+| **Guest Cold-Start (`boot_ready_us`)** | **`22.84–27.41 ms`** | Host wall-clock `67.98–68.81 ms` across `5/5` runs |
+| **WASM Lazy Compile (`wasm_compile_us`)** | **`0.534 ms`** (`534 µs`) | Compiled once on first request and cached |
+| **Static HTTP (`GET /`, `wrk -t4 -c4 -d5s`)** | **`1,172.53 req/s`** | `p50=3.32 ms`, `0` errors |
+| **Sandboxed WASM (`GET /wasm`, `wrk -t4 -c4 -d5s`)** | **`567.98 req/s`** | `p50=6.99 ms`, `0` errors |
+| **Live WASI Preview 1 (`wasi_snapshot_preview1`)** | **`GET` & `POST` + `invoke` PASS** | `GET /fn/wasi-echo?hello=firecracker` & `POST /fn/wasi-echo` PASS; standalone `invoke wasi-echo --vmm firecracker`: `200 OK`, boot `75.9 ms`, exec `9.0 ms`, shutdown `38.8 ms`, total `123.8 ms`, `vm_exit=0` |
+| **Ephemeral Firecracker Lifecycle (`test-invoke`, `test-gateway`, `invoke`)** | **`9/9` Clean Exits (`0` kills)** | All `9/9` isolated Firecracker KVM microVMs self-exited cleanly (`vm_exit=0`, `0` fallback kills) |
+| **Zero-Copy DMA & Timeout Telemetry** | **`0` bounce copies** / **`0` timeouts** | `17,860` zero-copy shares & `http_timeouts = 0` across `8,839` requests; local QEMU TCG `bench`: `9.145 ms` cold-start, `10,912.3 req/s` |
 
 ### Real Hardware Debugging Stories
 
@@ -499,7 +499,7 @@ PASS: Tickless sti;hlt idle sleep verified (99.3% guest halted, host CPU 0.7%, i
 
 - [x] **Phase 14A — Richer `"ember"` WASM Host ABI (`ember_read_asset` & `ember_query_param`):** Extends `wasmi` `Store` state with per-request URL query params (`WasmStoreState`), adds `ember_read_asset` (with `.wasm` bytecode exfiltration blocking returning `-2`) and `ember_query_param`, introduces [`guests/config-wasm/`](file:///Users/tanvayturankar/Desktop/Ember/guests/config-wasm) (`assets/config.wasm`, `/fn/config`), and verifies GET/POST query/asset handling and `-2` isolation under `cargo run -- bench` (`dist/ember.elf < 1 MiB`, `dma_bounce_copies == 0`).
 - [x] **Stage 6A — KVM `pvclock` TSC Calibration & HTTP Slowloris/Idle Timeouts:** Adds zero-wait KVM paravirt clock (`MSR_KVM_SYSTEM_TIME_NEW = 0x4b564d01`) calibration in [`kernel/src/time.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/time.rs) (`source=kvm-pvclock` under KVM, `source=fallback` under QEMU TCG), configurable `ember.http_timeout_ms=` (`default 2000 ms`) in [`kernel/src/config.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/config.rs), waker-driven `AsyncTcpSocket::read_until_deadline` / `read_with_timeout` in [`kernel/src/net.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/net.rs), Slowloris `408 Request Timeout` + silent keep-alive idle reclamation + `http_timeouts` / `ember_http_timeouts_total` telemetry in [`kernel/src/http.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/http.rs), and automated verification via `cargo run -- test-timeouts`.
-- [x] **Phase 14B — Minimal WASI Preview 1 (`wasm32-wasip1`) Support:** Adds `"wasm32-wasip1"` to [`rust-toolchain.toml`](file:///Users/tanvayturankar/Desktop/Ember/rust-toolchain.toml), implements a zero-external-crate `wasi_snapshot_preview1` shim in [`kernel/src/wasm.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/wasm.rs) (`fd_write`, `fd_read`, `fd_fdstat_get`, `fd_prestat_get`, `fd_prestat_dir_name`, `fd_close`, `fd_seek`, `args_sizes_get`, `args_get`, `environ_sizes_get`, `environ_get`, `clock_time_get`, `random_get` backed by `virtio-rng`, `proc_exit`, `sched_yield`), auto-detects `_start` WASI modules (`512 KiB` memory cap, `500k` fuel cap) alongside Ember native guests (`128 KiB` / `100k`), adds standard-library [`guests/wasi-echo/`](file:///Users/tanvayturankar/Desktop/Ember/guests/wasi-echo) (`assets/wasi-echo.wasm`, `/fn/wasi-echo`), and keeps `ember.elf < 1 MiB` (`1019.7 KiB`) with sub-10 ms QEMU TCG cold-start (`9.396 ms`).
+- [x] **Phase 14B — Minimal WASI Preview 1 (`wasm32-wasip1`) Support:** **Verified on macOS QEMU & AWS Firecracker KVM** (`9/9` isolated Firecracker KVM microVMs exited cleanly with `vm_exit=0` and `0` kills; `invoke wasi-echo --vmm firecracker` `200 OK` in `123.8 ms`). Adds `"wasm32-wasip1"` to [`rust-toolchain.toml`](file:///Users/tanvayturankar/Desktop/Ember/rust-toolchain.toml), implements a zero-external-crate `wasi_snapshot_preview1` shim in [`kernel/src/wasm.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/wasm.rs) (`fd_write`, `fd_read`, `fd_fdstat_get`, `fd_prestat_get`, `fd_prestat_dir_name`, `fd_close`, `fd_seek`, `args_sizes_get`, `args_get`, `environ_sizes_get`, `environ_get`, `clock_time_get`, `random_get` backed by `virtio-rng`, `proc_exit`, `sched_yield`), auto-detects `_start` WASI modules (`512 KiB` memory cap, `500k` fuel cap) alongside Ember native guests (`128 KiB` / `100k`), adds standard-library [`guests/wasi-echo/`](file:///Users/tanvayturankar/Desktop/Ember/guests/wasi-echo) (`assets/wasi-echo.wasm`, `/fn/wasi-echo`), and achieves `1019.7 KiB` ELF size with `9.145 ms` QEMU TCG cold-start (`10,912.3 req/s`).
 
 ## Next Milestones
 
