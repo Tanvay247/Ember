@@ -168,3 +168,7 @@ jobs:
             echo "ERROR: unexpected ephemeral WASI Firecracker output: $WASI_INVOKE_OUT"
             exit 1
           fi
+
+      - name: Verify Firecracker Snapshot & Restore (Phase 15)
+        run: |
+          sudo -E ./target/debug/cargo-unikernel test-snapshot --no-build

@@ -1,6 +1,8 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,9 +20,14 @@ const DATA_START_OFFSET: usize = 3 * SECTOR_SIZE;
 const DEFAULT_PORT: u16 = 8080;
 const DEFAULT_ASSETS: &str = "assets";
 const DEFAULT_DIST: &str = "dist";
+const DEFAULT_SNAPSHOT_DIR: &str = "dist/snapshot";
+const DEFAULT_FC_IP: &str = "172.16.0.2";
+const DEFAULT_FC_GW: &str = "172.16.0.1";
+const DEFAULT_FC_PORT: u16 = 80;
 const DEFAULT_BENCH_REQUESTS: usize = 200;
 const DEFAULT_BENCH_CONCURRENCY: usize = 4;
 
+#[derive(Debug, PartialEq, Eq)]
 enum Subcommand {
     Build {
         release: bool,
@@ -117,6 +124,26 @@ enum Subcommand {
         tap: String,
         guest_ip: Option<String>,
         guest_gw: Option<String>,
+        firecracker_bin: Option<PathBuf>,
+    },
+    SnapshotCreate {
+        out: PathBuf,
+        tap: String,
+        guest_ip: String,
+        guest_gw: String,
+        port: u16,
+        no_build: bool,
+        assets: PathBuf,
+        firecracker_bin: Option<PathBuf>,
+    },
+    TestSnapshot {
+        dir: PathBuf,
+        tap: String,
+        guest_ip: String,
+        guest_gw: String,
+        port: u16,
+        no_build: bool,
+        assets: PathBuf,
         firecracker_bin: Option<PathBuf>,
     },
 }
@@ -2390,7 +2417,7 @@ fn check_vmm_preflight(cfg: &EphemeralVmmConfig) -> Result<Option<PathBuf>, Stri
         VmmBackend::Firecracker => {
             if !cfg!(target_os = "linux") {
                 return Err(format!(
-                    "AWS Firecracker backend (--vmm firecracker) requires an x86_64 Linux host with /dev/kvm (detected OS: {}).\nUse '--vmm qemu' locally on macOS/non-Linux machines, or run this command on an x86_64 Linux/KVM host.",
+                    "AWS Firecracker (--vmm firecracker / snapshot-create / test-snapshot) requires an x86_64 Linux host with /dev/kvm (detected OS: {}).\nUse '--vmm qemu' locally on macOS/non-Linux machines, or run Firecracker commands on an x86_64 Linux/KVM host.",
                     std::env::consts::OS
                 ));
             }
@@ -3792,6 +3819,855 @@ fn run_gateway_test(root: &Path, assets_dir: &Path, no_build: bool, cfg: &Epheme
     );
 }
 
+struct ChildKillGuard(Option<std::process::Child>);
+
+impl ChildKillGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> Option<&mut std::process::Child> {
+        self.0.as_mut()
+    }
+
+    fn take(&mut self) -> Option<std::process::Child> {
+        self.0.take()
+    }
+}
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SnapshotRunConfig {
+    dir: PathBuf,
+    tap: String,
+    guest_ip: String,
+    guest_gw: String,
+    port: u16,
+    no_build: bool,
+    assets_dir: PathBuf,
+    firecracker_bin: Option<PathBuf>,
+}
+
+impl SnapshotRunConfig {
+    fn vmm_config(&self) -> EphemeralVmmConfig {
+        EphemeralVmmConfig::from_cli(
+            VmmBackend::Firecracker,
+            self.tap.clone(),
+            Some(self.guest_ip.clone()),
+            Some(self.guest_gw.clone()),
+            self.firecracker_bin.clone(),
+        )
+    }
+
+    fn boot_args(&self) -> String {
+        let mut net = NetworkSpec::firecracker_default();
+        net.apply_overrides(Some(&self.guest_ip), Some(&self.guest_gw), Some(self.port));
+        format!(
+            "console=ttyS0 reboot=k panic=1 ip={}::{}:{}::eth0:off ember.port={} ember.shutdown=1",
+            net.ip_str(),
+            net.gateway_str(),
+            net.netmask_str(),
+            self.port
+        )
+    }
+}
+
+fn parse_http_head(raw: &[u8]) -> Option<(usize, u16, Option<usize>)> {
+    let header_end = raw.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    let headers = String::from_utf8_lossy(&raw[..header_end]);
+    let status = parse_http_status_code(&headers);
+    if status == 0 {
+        return None;
+    }
+    let content_len = parse_content_length(&headers);
+    Some((header_end, status, content_len))
+}
+
+fn decode_http_response_bytes(raw: &[u8]) -> Result<(u16, String), String> {
+    let (header_end, status, content_len) =
+        parse_http_head(raw).ok_or_else(|| "incomplete or invalid HTTP response headers".to_string())?;
+    if status == 204 {
+        return Ok((status, String::new()));
+    }
+    let body_slice = match content_len {
+        Some(len) => {
+            let needed = header_end + len;
+            raw.get(header_end..needed).ok_or_else(|| {
+                format!(
+                    "truncated HTTP body (expected {len} bytes, got {})",
+                    raw.len().saturating_sub(header_end)
+                )
+            })?
+        }
+        None => &raw[header_end..],
+    };
+    let body = String::from_utf8_lossy(body_slice)
+        .trim_end_matches('\0')
+        .to_string();
+    Ok((status, body))
+}
+
+fn format_fc_api_http_request(method: &str, path: &str, body: Option<&str>) -> String {
+    match body {
+        Some(json) => format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+            json.len()
+        ),
+        None => format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        ),
+    }
+}
+
+fn format_snapshot_create_payload(snapshot_path: &str, mem_file_path: &str) -> String {
+    format!(
+        "{{\"snapshot_type\":\"Full\",\"snapshot_path\":\"{}\",\"mem_file_path\":\"{}\"}}",
+        json_escape(snapshot_path),
+        json_escape(mem_file_path)
+    )
+}
+
+fn format_snapshot_load_payload(
+    snapshot_path: &str,
+    mem_file_path: &str,
+    resume_vm: bool,
+) -> String {
+    format!(
+        "{{\"snapshot_path\":\"{}\",\"mem_backend\":{{\"backend_path\":\"{}\",\"backend_type\":\"File\"}},\"resume_vm\":{resume_vm}}}",
+        json_escape(snapshot_path),
+        json_escape(mem_file_path)
+    )
+}
+
+#[cfg(unix)]
+fn fc_api_request(
+    sock_path: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    let mut stream = UnixStream::connect(sock_path).map_err(|e| {
+        format!(
+            "failed connecting to Firecracker socket {}: {e}",
+            sock_path.display()
+        )
+    })?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .map_err(|e| format!("failed setting unix socket read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| format!("failed setting unix socket write timeout: {e}"))?;
+
+    let req = format_fc_api_http_request(method, path, body);
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("failed writing Firecracker API request {method} {path}: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("failed flushing Firecracker API request {method} {path}: {e}"))?;
+
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 2048];
+    let (header_end, status, content_len) = loop {
+        if let Some(parsed) = parse_http_head(&buf) {
+            break parsed;
+        }
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|e| format!("failed reading Firecracker API headers ({method} {path}): {e}"))?;
+        if n == 0 {
+            return Err(format!(
+                "unexpected EOF reading Firecracker API headers ({method} {path})"
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    if status == 204 {
+        return Ok((204, String::new()));
+    }
+
+    if let Some(len) = content_len {
+        let needed = header_end + len;
+        while buf.len() < needed {
+            let n = stream
+                .read(&mut chunk)
+                .map_err(|e| format!("failed reading Firecracker API body ({method} {path}): {e}"))?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    } else {
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "failed reading Firecracker API body ({method} {path}): {err}"
+                    ));
+                }
+            }
+        }
+    }
+
+    decode_http_response_bytes(&buf)
+}
+
+#[cfg(not(unix))]
+fn fc_api_request(
+    _sock_path: &Path,
+    _method: &str,
+    _path: &str,
+    _body: Option<&str>,
+) -> Result<(u16, String), String> {
+    Err("Firecracker Unix socket API requires a Unix/Linux host".to_string())
+}
+
+fn fc_api_expect(
+    sock_path: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    expected_status: u16,
+) -> Result<String, String> {
+    let (status, resp_body) = fc_api_request(sock_path, method, path, body)?;
+    if status != expected_status {
+        return Err(format!(
+            "Firecracker API {method} {path} returned HTTP {status} (expected {expected_status}): {resp_body}"
+        ));
+    }
+    Ok(resp_body)
+}
+
+#[cfg(unix)]
+fn wait_for_unix_socket(
+    sock_path: &Path,
+    child: &mut ChildKillGuard,
+    timeout: Duration,
+) -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        if let Some(c) = child.as_mut() {
+            match c.try_wait() {
+                Ok(Some(status)) => {
+                    return Err(format!(
+                        "Firecracker exited ({status}) before creating API socket {}",
+                        sock_path.display()
+                    ));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return Err(format!("failed polling Firecracker process state: {err}"));
+                }
+            }
+        }
+        if sock_path.exists() && UnixStream::connect(sock_path).is_ok() {
+            return Ok(());
+        }
+        if start.elapsed() >= timeout {
+            return Err(format!(
+                "timed out after {}ms waiting for Firecracker API socket {}",
+                timeout.as_millis(),
+                sock_path.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_for_unix_socket(
+    _sock_path: &Path,
+    _child: &mut ChildKillGuard,
+    _timeout: Duration,
+) -> Result<(), String> {
+    Err("Firecracker Unix socket API requires a Unix/Linux host".to_string())
+}
+
+fn wait_for_guest_http_health(
+    host: &str,
+    port: u16,
+    child: &mut ChildKillGuard,
+    poll_interval: Duration,
+    timeout: Duration,
+) -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        if let Some(c) = child.as_mut() {
+            match c.try_wait() {
+                Ok(Some(status)) => {
+                    return Err(format!(
+                        "Firecracker exited ({status}) before http://{host}:{port}/health became ready"
+                    ));
+                }
+                Ok(None) => {}
+                Err(err) => return Err(format!("failed polling Firecracker status: {err}")),
+            }
+        }
+
+        if let Ok((hdr, _)) = http_raw_request_addr(
+            host,
+            port,
+            "GET",
+            "/health",
+            &[],
+            Some(Duration::from_millis(50)),
+            Duration::from_millis(500),
+        ) {
+            if parse_http_status_code(&hdr) == 200 {
+                return Ok(());
+            }
+        }
+
+        if start.elapsed() >= timeout {
+            return Err(format!(
+                "Ember guest http://{host}:{port}/health did not become ready within {}s",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(poll_interval);
+    }
+}
+
+struct SnapshotCreatedInfo {
+    cold_boot_ms: f64,
+    vmstate_path: PathBuf,
+    mem_path: PathBuf,
+    initfs_path: PathBuf,
+    vmstate_bytes: u64,
+    mem_bytes: u64,
+    initfs_bytes: u64,
+}
+
+fn create_firecracker_snapshot(
+    root: &Path,
+    cfg: &SnapshotRunConfig,
+    fc_bin: &Path,
+) -> Result<SnapshotCreatedInfo, String> {
+    let (kernel_elf, src_initfs) =
+        ensure_ephemeral_artifacts(root, &cfg.assets_dir, cfg.no_build, false);
+
+    fs::create_dir_all(&cfg.dir).map_err(|e| {
+        format!(
+            "failed creating snapshot output directory {}: {e}",
+            cfg.dir.display()
+        )
+    })?;
+
+    let staged_initfs = cfg.dir.join("initfs.img");
+    fs::copy(&src_initfs, &staged_initfs).map_err(|e| {
+        format!(
+            "failed staging initfs into {}: {e}",
+            staged_initfs.display()
+        )
+    })?;
+
+    let vmstate_path = cfg.dir.join("vmstate.snap");
+    let mem_path = cfg.dir.join("mem.snap");
+    let sock_path = cfg.dir.join("fc-create.sock");
+    let _ = fs::remove_file(&vmstate_path);
+    let _ = fs::remove_file(&mem_path);
+    let _ = fs::remove_file(&sock_path);
+    let _sock_guard = TempFileGuard(sock_path.clone());
+
+    let elf_abs = canonical_path_string(&kernel_elf);
+    let initfs_abs = canonical_path_string(&staged_initfs);
+    let dir_abs = fs::canonicalize(&cfg.dir)
+        .unwrap_or_else(|_| PathBuf::from(canonical_path_string(&cfg.dir)));
+    let vmstate_abs = dir_abs.join("vmstate.snap").to_string_lossy().into_owned();
+    let mem_abs = dir_abs.join("mem.snap").to_string_lossy().into_owned();
+
+    let mut child = ChildKillGuard::new(
+        Command::new(fc_bin)
+            .arg("--api-sock")
+            .arg(&sock_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed spawning Firecracker '{}': {e}", fc_bin.display()))?,
+    );
+    let stdout_drain = spawn_pipe_drain_thread(
+        child
+            .as_mut()
+            .unwrap()
+            .stdout
+            .take()
+            .expect("failed capturing Firecracker stdout"),
+    );
+    let stderr_drain = spawn_pipe_drain_thread(
+        child
+            .as_mut()
+            .unwrap()
+            .stderr
+            .take()
+            .expect("failed capturing Firecracker stderr"),
+    );
+
+    let step_res: Result<f64, String> = (|| {
+        wait_for_unix_socket(&sock_path, &mut child, Duration::from_millis(2000))?;
+
+        let boot_body = format!(
+            "{{\"kernel_image_path\":\"{}\",\"boot_args\":\"{}\"}}",
+            json_escape(&elf_abs),
+            json_escape(&cfg.boot_args())
+        );
+        fc_api_expect(&sock_path, "PUT", "/boot-source", Some(&boot_body), 204)?;
+
+        let drive_body = format!(
+            "{{\"drive_id\":\"initfs\",\"path_on_host\":\"{}\",\"is_root_device\":false,\"is_read_only\":true}}",
+            json_escape(&initfs_abs)
+        );
+        fc_api_expect(&sock_path, "PUT", "/drives/initfs", Some(&drive_body), 204)?;
+
+        let net_body = format!(
+            "{{\"iface_id\":\"eth0\",\"guest_mac\":\"52:54:00:12:34:56\",\"host_dev_name\":\"{}\"}}",
+            json_escape(&cfg.tap)
+        );
+        fc_api_expect(
+            &sock_path,
+            "PUT",
+            "/network-interfaces/eth0",
+            Some(&net_body),
+            204,
+        )?;
+        fc_api_expect(&sock_path, "PUT", "/entropy", Some("{}"), 204)?;
+        fc_api_expect(
+            &sock_path,
+            "PUT",
+            "/machine-config",
+            Some("{\"vcpu_count\":1,\"mem_size_mib\":128,\"smt\":false}"),
+            204,
+        )?;
+
+        let boot_start = Instant::now();
+        fc_api_expect(
+            &sock_path,
+            "PUT",
+            "/actions",
+            Some("{\"action_type\":\"InstanceStart\"}"),
+            204,
+        )?;
+        wait_for_guest_http_health(
+            &cfg.guest_ip,
+            cfg.port,
+            &mut child,
+            Duration::from_millis(2),
+            Duration::from_secs(5),
+        )?;
+        let cold_boot_ms = boot_start.elapsed().as_secs_f64() * 1000.0;
+
+        // Allow the readiness HTTP worker to finish `flush_and_close()` cleanly back to `Listen`.
+        std::thread::sleep(Duration::from_millis(15));
+
+        fc_api_expect(&sock_path, "PATCH", "/vm", Some("{\"state\":\"Paused\"}"), 204)?;
+        let snap_body = format_snapshot_create_payload(&vmstate_abs, &mem_abs);
+        fc_api_expect(&sock_path, "PUT", "/snapshot/create", Some(&snap_body), 204)?;
+        Ok(cold_boot_ms)
+    })();
+
+    if let Some(mut c) = child.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    let fc_out = stdout_drain.join().unwrap_or_default();
+    let fc_err = stderr_drain.join().unwrap_or_default();
+
+    let cold_boot_ms = step_res.map_err(|e| format!("{e}\nstdout:\n{fc_out}\nstderr:\n{fc_err}"))?;
+    let vmstate_bytes = fs::metadata(&vmstate_path)
+        .map_err(|e| format!("missing snapshot vmstate file {}: {e}", vmstate_path.display()))?
+        .len();
+    let mem_bytes = fs::metadata(&mem_path)
+        .map_err(|e| format!("missing snapshot mem file {}: {e}", mem_path.display()))?
+        .len();
+    let initfs_bytes = fs::metadata(&staged_initfs)
+        .map_err(|e| format!("missing staged initfs {}: {e}", staged_initfs.display()))?
+        .len();
+
+    let manifest_json = format!(
+        "{{\n  \"snapshot_path\": \"{}\",\n  \"mem_file_path\": \"{}\",\n  \"initfs_path\": \"{}\",\n  \"guest_ip\": \"{}\",\n  \"guest_gw\": \"{}\",\n  \"tap\": \"{}\",\n  \"http_port\": {},\n  \"cold_boot_ms\": {:.3},\n  \"vmstate_bytes\": {},\n  \"mem_bytes\": {},\n  \"initfs_bytes\": {}\n}}\n",
+        json_escape(&vmstate_abs),
+        json_escape(&mem_abs),
+        json_escape(&initfs_abs),
+        json_escape(&cfg.guest_ip),
+        json_escape(&cfg.guest_gw),
+        json_escape(&cfg.tap),
+        cfg.port,
+        cold_boot_ms,
+        vmstate_bytes,
+        mem_bytes,
+        initfs_bytes
+    );
+    fs::write(cfg.dir.join("snapshot-manifest.json"), manifest_json)
+        .map_err(|e| format!("failed writing snapshot-manifest.json: {e}"))?;
+
+    Ok(SnapshotCreatedInfo {
+        cold_boot_ms,
+        vmstate_path,
+        mem_path,
+        initfs_path: staged_initfs,
+        vmstate_bytes,
+        mem_bytes,
+        initfs_bytes,
+    })
+}
+
+fn run_snapshot_create(root: &Path, cfg: &SnapshotRunConfig) {
+    let vmm_cfg = cfg.vmm_config();
+    let fc_bin = preflight_or_exit(&vmm_cfg)
+        .expect("Firecracker binary path missing after preflight");
+    match create_firecracker_snapshot(root, cfg, &fc_bin) {
+        Ok(info) => {
+            println!(
+                "Snapshot created at {} (cold_boot={:.2}ms, vmstate={}B ({:.1} KiB), mem={}B ({:.1} MiB), initfs={}B)",
+                cfg.dir.display(),
+                info.cold_boot_ms,
+                info.vmstate_bytes,
+                info.vmstate_bytes as f64 / 1024.0,
+                info.mem_bytes,
+                info.mem_bytes as f64 / (1024.0 * 1024.0),
+                info.initfs_bytes
+            );
+            println!("  vmstate:  {}", info.vmstate_path.display());
+            println!("  mem:      {}", info.mem_path.display());
+            println!("  initfs:   {}", info.initfs_path.display());
+            println!(
+                "  manifest: {}",
+                cfg.dir.join("snapshot-manifest.json").display()
+            );
+        }
+        Err(err) => {
+            eprintln!("[ember-snapshot] snapshot-create failed: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+struct CloneVerifyResult {
+    label: &'static str,
+    api_load_ms: f64,
+    ready_ms: f64,
+    total_ms: f64,
+    hex: String,
+    token: String,
+    reqs: u64,
+    vm_exit_code: Option<i32>,
+}
+
+fn run_snapshot_clone(
+    label: &'static str,
+    sock_name: &str,
+    cfg: &SnapshotRunConfig,
+    fc_bin: &Path,
+    vmstate_abs: &str,
+    mem_abs: &str,
+) -> Result<CloneVerifyResult, String> {
+    let sock_path = cfg.dir.join(sock_name);
+    let _ = fs::remove_file(&sock_path);
+    let _sock_guard = TempFileGuard(sock_path.clone());
+
+    let restore_start = Instant::now();
+    let mut child = ChildKillGuard::new(
+        Command::new(fc_bin)
+            .arg("--api-sock")
+            .arg(&sock_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Clone {label}: failed spawning Firecracker: {e}"))?,
+    );
+    let stdout_drain = spawn_pipe_drain_thread(
+        child
+            .as_mut()
+            .unwrap()
+            .stdout
+            .take()
+            .expect("failed capturing Firecracker stdout"),
+    );
+    let stderr_drain = spawn_pipe_drain_thread(
+        child
+            .as_mut()
+            .unwrap()
+            .stderr
+            .take()
+            .expect("failed capturing Firecracker stderr"),
+    );
+
+    let clone_res: Result<CloneVerifyResult, String> = (|| {
+        wait_for_unix_socket(&sock_path, &mut child, Duration::from_millis(2000))?;
+
+        let load_start = Instant::now();
+        let load_payload = format_snapshot_load_payload(vmstate_abs, mem_abs, true);
+        fc_api_expect(&sock_path, "PUT", "/snapshot/load", Some(&load_payload), 204)?;
+        let api_load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
+
+        wait_for_guest_http_health(
+            &cfg.guest_ip,
+            cfg.port,
+            &mut child,
+            Duration::from_millis(1),
+            Duration::from_secs(5),
+        )?;
+        let ready_ms = restore_start.elapsed().as_secs_f64() * 1000.0;
+
+        let (rand_hdr, rand_body) = http_raw_request_addr(
+            &cfg.guest_ip,
+            cfg.port,
+            "GET",
+            "/random",
+            &[],
+            None,
+            Duration::from_secs(5),
+        )?;
+        let rand_str = String::from_utf8_lossy(&rand_body);
+        if parse_http_status_code(&rand_hdr) != 200 {
+            return Err(format!("Clone {label} GET /random failed: {rand_hdr:?} {rand_str:?}"));
+        }
+        let hex = extract_json_str(&rand_str, "hex")
+            .filter(|h| is_lower_hex_len(h, 32))
+            .ok_or_else(|| format!("Clone {label} invalid /random hex: {rand_str:?}"))?
+            .to_string();
+
+        let (hash_hdr, hash_body) = http_raw_request_addr(
+            &cfg.guest_ip,
+            cfg.port,
+            "POST",
+            "/fn/hash",
+            b"snapshot clone test",
+            None,
+            Duration::from_secs(5),
+        )?;
+        let hash_str = String::from_utf8_lossy(&hash_body);
+        if parse_http_status_code(&hash_hdr) != 200 || !hash_str.contains("\"guest\":\"hash-wasm\"") {
+            return Err(format!(
+                "Clone {label} POST /fn/hash failed: {hash_hdr:?} {hash_str:?}"
+            ));
+        }
+        let token = extract_json_str(&hash_str, "token")
+            .filter(|t| is_lower_hex_len(t, 16))
+            .ok_or_else(|| format!("Clone {label} invalid /fn/hash token: {hash_str:?}"))?
+            .to_string();
+
+        let (wasi_hdr, wasi_body) = http_raw_request_addr(
+            &cfg.guest_ip,
+            cfg.port,
+            "POST",
+            "/fn/wasi-echo",
+            b"hello snapshot wasi",
+            None,
+            Duration::from_secs(5),
+        )?;
+        let wasi_str = String::from_utf8_lossy(&wasi_body);
+        if parse_http_status_code(&wasi_hdr) != 200
+            || !wasi_str.contains("\"abi\":\"wasi_snapshot_preview1\"")
+            || !wasi_str.contains("\"upper\":\"HELLO SNAPSHOT WASI\"")
+        {
+            return Err(format!(
+                "Clone {label} POST /fn/wasi-echo failed: {wasi_hdr:?} {wasi_str:?}"
+            ));
+        }
+
+        let (m_hdr, m_body) = http_raw_request_addr(
+            &cfg.guest_ip,
+            cfg.port,
+            "GET",
+            "/metrics",
+            &[],
+            None,
+            Duration::from_secs(5),
+        )?;
+        let m_str = String::from_utf8_lossy(&m_body);
+        if parse_http_status_code(&m_hdr) != 200 {
+            return Err(format!("Clone {label} GET /metrics failed: {m_hdr:?} {m_str:?}"));
+        }
+        let reqs = extract_json_u64(&m_str, "requests_served")
+            .ok_or_else(|| format!("Clone {label} missing requests_served in metrics: {m_str:?}"))?;
+        let dma_bounce = extract_json_u64(&m_str, "dma_bounce_copies").unwrap_or(u64::MAX);
+        if dma_bounce != 0 {
+            return Err(format!(
+                "Clone {label} expected dma_bounce_copies == 0, got {dma_bounce}: {m_str:?}"
+            ));
+        }
+
+        let (sh_hdr, sh_body) = http_raw_request_addr(
+            &cfg.guest_ip,
+            cfg.port,
+            "POST",
+            "/shutdown",
+            &[],
+            None,
+            Duration::from_secs(5),
+        )?;
+        let sh_str = String::from_utf8_lossy(&sh_body);
+        if parse_http_status_code(&sh_hdr) != 200 || !sh_str.contains("\"status\":\"shutting_down\"") {
+            return Err(format!(
+                "Clone {label} unexpected POST /shutdown response: {sh_hdr:?} {sh_str:?}"
+            ));
+        }
+
+        let mut raw_child = child
+            .take()
+            .ok_or_else(|| format!("Clone {label} missing Firecracker child handle"))?;
+        let exit_start = Instant::now();
+        let exit_status = loop {
+            match raw_child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if exit_start.elapsed() >= Duration::from_millis(3000) {
+                        let _ = raw_child.kill();
+                        let _ = raw_child.wait();
+                        return Err(format!(
+                            "Clone {label} did not self-exit cleanly within 3000 ms after POST /shutdown"
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => {
+                    let _ = raw_child.kill();
+                    let _ = raw_child.wait();
+                    return Err(format!("Clone {label} error polling exit status: {err}"));
+                }
+            }
+        };
+        let vm_exit_code = exit_status.code();
+        if vm_exit_code != Some(0) {
+            return Err(format!(
+                "Clone {label} expected vm_exit=0 on POST /shutdown, got {exit_status:?}"
+            ));
+        }
+
+        let total_ms = restore_start.elapsed().as_secs_f64() * 1000.0;
+        Ok(CloneVerifyResult {
+            label,
+            api_load_ms,
+            ready_ms,
+            total_ms,
+            hex,
+            token,
+            reqs,
+            vm_exit_code,
+        })
+    })();
+
+    drop(child);
+    let fc_out = stdout_drain.join().unwrap_or_default();
+    let fc_err = stderr_drain.join().unwrap_or_default();
+
+    clone_res.map_err(|e| format!("{e}\nClone {label} stdout:\n{fc_out}\nstderr:\n{fc_err}"))
+}
+
+fn run_snapshot_test(root: &Path, cfg: &SnapshotRunConfig) {
+    let vmm_cfg = cfg.vmm_config();
+    let fc_bin = preflight_or_exit(&vmm_cfg)
+        .expect("Firecracker binary path missing after preflight");
+
+    let snap = create_firecracker_snapshot(root, cfg, &fc_bin).unwrap_or_else(|e| {
+        eprintln!("[ember-snapshot] Step 1 (snapshot-create) failed: {e}");
+        std::process::exit(1);
+    });
+    let vmstate_abs = canonical_path_string(&snap.vmstate_path);
+    let mem_abs = canonical_path_string(&snap.mem_path);
+
+    let clone_a = run_snapshot_clone("A", "fc-clone-a.sock", cfg, &fc_bin, &vmstate_abs, &mem_abs)
+        .unwrap_or_else(|e| {
+            eprintln!("[ember-snapshot] Step 2 (Clone A restore) failed: {e}");
+            std::process::exit(1);
+        });
+    let clone_b = run_snapshot_clone("B", "fc-clone-b.sock", cfg, &fc_bin, &vmstate_abs, &mem_abs)
+        .unwrap_or_else(|e| {
+            eprintln!("[ember-snapshot] Step 3 (Clone B restore) failed: {e}");
+            std::process::exit(1);
+        });
+
+    assert_ne!(
+        clone_a.hex, clone_b.hex,
+        "RNG entropy replayed across snapshot clones (hex_a == hex_b == {})",
+        clone_a.hex
+    );
+    assert_ne!(
+        clone_a.token, clone_b.token,
+        "hash-wasm token replayed across snapshot clones (token_a == token_b == {})",
+        clone_a.token
+    );
+    assert_eq!(
+        clone_a.reqs, clone_b.reqs,
+        "CoW memory isolation violation: clone_a.reqs ({}) != clone_b.reqs ({})",
+        clone_a.reqs, clone_b.reqs
+    );
+
+    let avg_ready_ms = (clone_a.ready_ms + clone_b.ready_ms) / 2.0;
+    let speedup = if avg_ready_ms > 0.0 {
+        snap.cold_boot_ms / avg_ready_ms
+    } else {
+        0.0
+    };
+
+    println!("\n=== Phase 15 Firecracker Snapshot & Restore Summary (AWS Firecracker KVM) ===");
+    println!(
+        "Snapshot files:  vmstate={:.1} KiB ({}B), mem={:.1} MiB ({}B), initfs={}B",
+        snap.vmstate_bytes as f64 / 1024.0,
+        snap.vmstate_bytes,
+        snap.mem_bytes as f64 / (1024.0 * 1024.0),
+        snap.mem_bytes,
+        snap.initfs_bytes
+    );
+    println!(
+        "{:<16} {:>12} {:>12} {:>10} {:>8}  {}",
+        "Instance", "API Load(ms)", "Ready(ms)", "Total(ms)", "Reqs", "VM Exit"
+    );
+    println!(
+        "{:<16} {:>12} {:>12.2} {:>10} {:>8}  source paused+killed",
+        "Cold Boot", "-", snap.cold_boot_ms, "-", 1
+    );
+    for c in [&clone_a, &clone_b] {
+        println!(
+            "{:<16} {:>12.2} {:>12.2} {:>10.2} {:>8}  code={} (0 kills)",
+            format!("Clone {}", c.label),
+            c.api_load_ms,
+            c.ready_ms,
+            c.total_ms,
+            c.reqs,
+            c.vm_exit_code.unwrap_or(-1)
+        );
+    }
+    println!(
+        "Speedup factor:  {speedup:.2}x (cold={:.2} ms -> avg clone ready={avg_ready_ms:.2} ms)",
+        snap.cold_boot_ms
+    );
+    println!(
+        "RNG divergence:  PASS (hex_a={} != hex_b={}, token_a={} != token_b={})",
+        clone_a.hex, clone_b.hex, clone_a.token, clone_b.token
+    );
+    println!(
+        "CoW isolation:   PASS (clone_a.reqs={} == clone_b.reqs={}, dma_bounce_copies=0)",
+        clone_a.reqs, clone_b.reqs
+    );
+    println!("WASI Preview 1:  PASS (POST /fn/wasi-echo verified on Clone A & Clone B)");
+    println!(
+        "\nPASS: Firecracker Full snapshot + repeatable CoW cloning + clone-safe virtio-rng + WASI Preview 1 verified (0 kills)!"
+    );
+}
+
 fn next_arg_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
     *i += 1;
     args.get(*i)
@@ -3799,12 +4675,14 @@ fn next_arg_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str 
         .unwrap_or_else(|| panic!("missing value for {flag}"))
 }
 
-fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
-    if raw_args.first().map(String::as_str) == Some("unikernel") {
-        raw_args.remove(0);
-    }
+fn parse_cli(raw_args: Vec<String>) -> Subcommand {
+    let args = if raw_args.first().map(String::as_str) == Some("unikernel") {
+        raw_args[1..].to_vec()
+    } else {
+        raw_args
+    };
 
-    if raw_args.iter().any(|a| a == "-h" || a == "--help" || a == "help") {
+    if args.iter().any(|a| a == "-h" || a == "--help" || a == "help") {
         println!(
             "cargo-unikernel — Ember microVM build, benchmark, and packaging CLI\n\n\
              Subcommands:\n\
@@ -3822,9 +4700,19 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
                invoke          [<fn_name> | --list] [-d|--data <text>] [-q|--query <k=v>] [--vmm qemu|firecracker] [--tap tap0] [--guest-ip ip] [--guest-gw ip] [--firecracker-bin path] [--no-build] [-v|--verbose]\n\
                test-invoke     [--vmm qemu|firecracker] [--tap tap0] [--guest-ip ip] [--guest-gw ip] [--firecracker-bin path] [--no-build] [--assets dir]\n\
                serve-ephemeral [--port 8080] [--vmm qemu|firecracker] [--tap tap0] [--guest-ip ip] [--guest-gw ip] [--firecracker-bin path] [--no-build] [--assets dir] [--verbose]\n\
-               test-gateway    [--vmm qemu|firecracker] [--tap tap0] [--guest-ip ip] [--guest-gw ip] [--firecracker-bin path] [--no-build] [--assets dir]"
+               test-gateway    [--vmm qemu|firecracker] [--tap tap0] [--guest-ip ip] [--guest-gw ip] [--firecracker-bin path] [--no-build] [--assets dir]\n\
+               snapshot-create [--out dist/snapshot] [--tap tap0] [--ip 172.16.0.2] [--gw 172.16.0.1] [--port 80] [--firecracker-bin path] [--no-build] [--assets dir]\n\
+               test-snapshot   [--dir dist/snapshot] [--tap tap0] [--ip 172.16.0.2] [--gw 172.16.0.1] [--port 80] [--firecracker-bin path] [--no-build] [--assets dir]"
         );
         std::process::exit(0);
+    }
+
+    parse_cli_args(args)
+}
+
+fn parse_cli_args(mut raw_args: Vec<String>) -> Subcommand {
+    if raw_args.first().map(String::as_str) == Some("unikernel") {
+        raw_args.remove(0);
     }
 
     // Legacy flag fallback + default `run` when invoked with no subcommand.
@@ -3832,7 +4720,8 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
         Some(
             cmd @ ("build" | "build-guest" | "run" | "bench" | "package" | "test-guard-page"
             | "test-wx" | "test-idle" | "test-config" | "test-shutdown" | "test-timeouts"
-            | "invoke" | "test-invoke" | "serve-ephemeral" | "test-gateway"),
+            | "invoke" | "test-invoke" | "serve-ephemeral" | "test-gateway"
+            | "snapshot-create" | "test-snapshot"),
         ) => (cmd, &raw_args[1..]),
         Some("--elf-only") => ("build", &raw_args[1..]),
         Some("--bench") => ("bench", &raw_args[1..]),
@@ -3850,12 +4739,13 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
     let mut fn_name: Option<String> = None;
     let mut data: Option<String> = None;
     let mut query: Option<String> = None;
-    let mut port = DEFAULT_PORT;
+    let mut port_override: Option<u16> = None;
     let mut guest_ip: Option<String> = None;
     let mut guest_gw: Option<String> = None;
     let mut guest_port: Option<u16> = None;
     let mut assets = PathBuf::from(DEFAULT_ASSETS);
-    let mut out = PathBuf::from(DEFAULT_DIST);
+    let mut out_override: Option<PathBuf> = None;
+    let mut dir_override: Option<PathBuf> = None;
     let mut requests = DEFAULT_BENCH_REQUESTS;
     let mut concurrency = DEFAULT_BENCH_CONCURRENCY;
     let mut vmm = VmmBackend::Qemu;
@@ -3889,15 +4779,17 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
                 query = Some(next_arg_value(rest, &mut i, "--query").to_string());
             }
             "--port" => {
-                port = next_arg_value(rest, &mut i, "--port")
-                    .parse()
-                    .expect("invalid --port");
+                port_override = Some(
+                    next_arg_value(rest, &mut i, "--port")
+                        .parse()
+                        .expect("invalid --port"),
+                );
             }
-            "--guest-ip" => {
-                guest_ip = Some(next_arg_value(rest, &mut i, "--guest-ip").to_string());
+            flag @ ("--ip" | "--guest-ip") => {
+                guest_ip = Some(next_arg_value(rest, &mut i, flag).to_string());
             }
-            "--guest-gw" => {
-                guest_gw = Some(next_arg_value(rest, &mut i, "--guest-gw").to_string());
+            flag @ ("--gw" | "--guest-gw") => {
+                guest_gw = Some(next_arg_value(rest, &mut i, flag).to_string());
             }
             "--guest-port" => {
                 guest_port = Some(
@@ -3910,7 +4802,10 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
                 assets = PathBuf::from(next_arg_value(rest, &mut i, "--assets"));
             }
             "--out" => {
-                out = PathBuf::from(next_arg_value(rest, &mut i, "--out"));
+                out_override = Some(PathBuf::from(next_arg_value(rest, &mut i, "--out")));
+            }
+            "--dir" => {
+                dir_override = Some(PathBuf::from(next_arg_value(rest, &mut i, "--dir")));
             }
             "--requests" => {
                 requests = next_arg_value(rest, &mut i, "--requests")
@@ -3929,6 +4824,11 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
         }
         i += 1;
     }
+
+    let port = port_override.unwrap_or(DEFAULT_PORT);
+    let out = out_override
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_DIST));
 
     match cmd_name {
         "build" => Subcommand::Build { release, selftest },
@@ -4008,6 +4908,26 @@ fn parse_cli(mut raw_args: Vec<String>) -> Subcommand {
             tap,
             guest_ip,
             guest_gw,
+            firecracker_bin,
+        },
+        "snapshot-create" => Subcommand::SnapshotCreate {
+            out: out_override.unwrap_or_else(|| PathBuf::from(DEFAULT_SNAPSHOT_DIR)),
+            tap,
+            guest_ip: guest_ip.unwrap_or_else(|| DEFAULT_FC_IP.to_string()),
+            guest_gw: guest_gw.unwrap_or_else(|| DEFAULT_FC_GW.to_string()),
+            port: port_override.unwrap_or(DEFAULT_FC_PORT),
+            no_build,
+            assets,
+            firecracker_bin,
+        },
+        "test-snapshot" => Subcommand::TestSnapshot {
+            dir: dir_override.unwrap_or_else(|| PathBuf::from(DEFAULT_SNAPSHOT_DIR)),
+            tap,
+            guest_ip: guest_ip.unwrap_or_else(|| DEFAULT_FC_IP.to_string()),
+            guest_gw: guest_gw.unwrap_or_else(|| DEFAULT_FC_GW.to_string()),
+            port: port_override.unwrap_or(DEFAULT_FC_PORT),
+            no_build,
+            assets,
             firecracker_bin,
         },
         _ => unreachable!(),
@@ -4220,5 +5140,157 @@ fn main() {
             let cfg = EphemeralVmmConfig::from_cli(vmm, tap, guest_ip, guest_gw, firecracker_bin);
             run_gateway_test(&root, &assets_dir, no_build, &cfg);
         }
+        Subcommand::SnapshotCreate {
+            out,
+            tap,
+            guest_ip,
+            guest_gw,
+            port,
+            no_build,
+            assets,
+            firecracker_bin,
+        } => {
+            let cfg = SnapshotRunConfig {
+                dir: resolve_path(&root, &out),
+                tap,
+                guest_ip,
+                guest_gw,
+                port,
+                no_build,
+                assets_dir: resolve_path(&root, &assets),
+                firecracker_bin,
+            };
+            run_snapshot_create(&root, &cfg);
+        }
+        Subcommand::TestSnapshot {
+            dir,
+            tap,
+            guest_ip,
+            guest_gw,
+            port,
+            no_build,
+            assets,
+            firecracker_bin,
+        } => {
+            let cfg = SnapshotRunConfig {
+                dir: resolve_path(&root, &dir),
+                tap,
+                guest_ip,
+                guest_gw,
+                port,
+                no_build,
+                assets_dir: resolve_path(&root, &assets),
+                firecracker_bin,
+            };
+            run_snapshot_test(&root, &cfg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_firecracker_api_responses() {
+        let r204 = decode_http_response_bytes(
+            b"HTTP/1.1 204 No Content\r\nServer: Firecracker API\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(r204, (204, String::new()));
+
+        let r200 = decode_http_response_bytes(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"id\":\"ember\"}",
+        )
+        .unwrap();
+        assert_eq!(r200, (200, "{\"id\":\"ember\"}".to_string()));
+
+        let r400 = decode_http_response_bytes(
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 28\r\n\r\n{\"fault_message\":\"bad json\"}",
+        )
+        .unwrap();
+        assert_eq!(r400, (400, "{\"fault_message\":\"bad json\"}".to_string()));
+    }
+
+    #[test]
+    fn formats_snapshot_json_payloads() {
+        let create_json = format_snapshot_create_payload("/tmp/snap/vmstate.snap", "/tmp/snap/mem.snap");
+        assert_eq!(
+            create_json,
+            "{\"snapshot_type\":\"Full\",\"snapshot_path\":\"/tmp/snap/vmstate.snap\",\"mem_file_path\":\"/tmp/snap/mem.snap\"}"
+        );
+
+        let load_json =
+            format_snapshot_load_payload("/tmp/snap/vmstate.snap", "/tmp/snap/mem.snap", true);
+        assert_eq!(
+            load_json,
+            "{\"snapshot_path\":\"/tmp/snap/vmstate.snap\",\"mem_backend\":{\"backend_path\":\"/tmp/snap/mem.snap\",\"backend_type\":\"File\"},\"resume_vm\":true}"
+        );
+    }
+
+    #[test]
+    fn parses_snapshot_cli_subcommands() {
+        let def_create = parse_cli_args(vec!["snapshot-create".into()]);
+        assert_eq!(
+            def_create,
+            Subcommand::SnapshotCreate {
+                out: PathBuf::from("dist/snapshot"),
+                tap: "tap0".into(),
+                guest_ip: "172.16.0.2".into(),
+                guest_gw: "172.16.0.1".into(),
+                port: 80,
+                no_build: false,
+                assets: PathBuf::from("assets"),
+                firecracker_bin: None,
+            }
+        );
+
+        let custom_create = parse_cli_args(vec![
+            "snapshot-create".into(),
+            "--out".into(),
+            "tmp/snap".into(),
+            "--tap".into(),
+            "tap1".into(),
+            "--ip".into(),
+            "172.16.1.2".into(),
+            "--gw".into(),
+            "172.16.1.1".into(),
+            "--port".into(),
+            "8081".into(),
+            "--no-build".into(),
+        ]);
+        assert_eq!(
+            custom_create,
+            Subcommand::SnapshotCreate {
+                out: PathBuf::from("tmp/snap"),
+                tap: "tap1".into(),
+                guest_ip: "172.16.1.2".into(),
+                guest_gw: "172.16.1.1".into(),
+                port: 8081,
+                no_build: true,
+                assets: PathBuf::from("assets"),
+                firecracker_bin: None,
+            }
+        );
+
+        let custom_test = parse_cli_args(vec![
+            "test-snapshot".into(),
+            "--dir".into(),
+            "tmp/snap".into(),
+            "--no-build".into(),
+        ]);
+        assert_eq!(
+            custom_test,
+            Subcommand::TestSnapshot {
+                dir: PathBuf::from("tmp/snap"),
+                tap: "tap0".into(),
+                guest_ip: "172.16.0.2".into(),
+                guest_gw: "172.16.0.1".into(),
+                port: 80,
+                no_build: true,
+                assets: PathBuf::from("assets"),
+                firecracker_bin: None,
+            }
+        );
     }
 }
