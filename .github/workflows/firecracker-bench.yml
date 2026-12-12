@@ -98,6 +98,22 @@ jobs:
           curl -fsS --noproxy '*' "http://172.16.0.2/wasm?a=19&b=23"; echo
           echo "-- POST /fn/hash --"
           curl -fsS --noproxy '*' -X POST -d "ember firecracker kvm" http://172.16.0.2/fn/hash; echo
+          echo "-- GET /fn/wasi-echo?hello=firecracker --"
+          WASI_GET=$(curl -fsS --noproxy '*' "http://172.16.0.2/fn/wasi-echo?hello=firecracker") || { echo "ERROR: GET /fn/wasi-echo failed"; sudo kill "$FC_PID" 2>/dev/null || true; exit 1; }
+          echo "$WASI_GET"
+          if ! printf '%s\n' "$WASI_GET" | grep -qF '"abi":"wasi_snapshot_preview1"' || ! printf '%s\n' "$WASI_GET" | grep -qF '"arg1":"hello=firecracker"'; then
+            echo "ERROR: unexpected GET /fn/wasi-echo response: $WASI_GET"
+            sudo kill "$FC_PID" 2>/dev/null || true
+            exit 1
+          fi
+          echo "-- POST /fn/wasi-echo --"
+          WASI_POST=$(curl -fsS --noproxy '*' -X POST -d "hello firecracker wasi" http://172.16.0.2/fn/wasi-echo) || { echo "ERROR: POST /fn/wasi-echo failed"; sudo kill "$FC_PID" 2>/dev/null || true; exit 1; }
+          echo "$WASI_POST"
+          if ! printf '%s\n' "$WASI_POST" | grep -qF '"stdin_bytes":22' || ! printf '%s\n' "$WASI_POST" | grep -qF '"upper":"HELLO FIRECRACKER WASI"'; then
+            echo "ERROR: unexpected POST /fn/wasi-echo response: $WASI_POST"
+            sudo kill "$FC_PID" 2>/dev/null || true
+            exit 1
+          fi
           echo "-- /wasm/trap (expect 429) --"
           curl -i -s --noproxy '*' http://172.16.0.2/wasm/trap | head -n 6; echo
 
@@ -146,3 +162,9 @@ jobs:
           sudo ./target/debug/cargo-unikernel test-invoke --vmm firecracker --no-build
           sudo ./target/debug/cargo-unikernel test-gateway --vmm firecracker --no-build
           sudo ./target/debug/cargo-unikernel invoke hash --vmm firecracker --data "Ember Firecracker ephemeral sandbox" --no-build
+          WASI_INVOKE_OUT=$(sudo ./target/debug/cargo-unikernel invoke wasi-echo --vmm firecracker --data "hello firecracker wasi" --no-build)
+          echo "$WASI_INVOKE_OUT"
+          if ! printf '%s\n' "$WASI_INVOKE_OUT" | grep -qF '"abi":"wasi_snapshot_preview1"' || ! printf '%s\n' "$WASI_INVOKE_OUT" | grep -qF '"upper":"HELLO FIRECRACKER WASI"'; then
+            echo "ERROR: unexpected ephemeral WASI Firecracker output: $WASI_INVOKE_OUT"
+            exit 1
+          fi
