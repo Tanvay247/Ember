@@ -2333,6 +2333,9 @@ fn run_shutdown_test(
         wait_for_qemu_self_exit(&mut panic_child, Duration::from_millis(3000), "panic=1");
     let panic_log = panic_reader_handle.join().unwrap_or_default();
 
+    // Restore the production release ELF so subsequent `--no-build` runs never boot `panic-test`.
+    let _ = build_kernel_inner(root, true, &[], true);
+
     assert!(
         panic_exit.success(),
         "QEMU exited with non-zero status on panic=1: {panic_exit:?}"
@@ -2942,6 +2945,15 @@ fn boot_ephemeral_vm(
     Ok((vm, boot_ms))
 }
 
+fn format_log_tail(log: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = log.lines().collect();
+    if lines.is_empty() {
+        return String::from("<empty>");
+    }
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
 fn shutdown_running_vm(
     mut vm: RunningEphemeralVm,
 ) -> Result<(Option<i32>, bool, String, f64), String> {
@@ -2997,14 +3009,17 @@ fn shutdown_running_vm(
         serial_log.push_str(&stderr_drained);
     }
 
-    let (shutdown_hdr, shutdown_body_bytes) =
-        shutdown_resp.map_err(|e| format!("POST /shutdown failed: {e}"))?;
+    let (shutdown_hdr, shutdown_body_bytes) = shutdown_resp.map_err(|e| {
+        let tail = format_log_tail(&serial_log, 40);
+        format!("POST /shutdown failed: {e}\n=== VMM/Serial Log Tail (last 40 lines) ===\n{tail}")
+    })?;
     let shutdown_body = String::from_utf8_lossy(&shutdown_body_bytes);
     if !shutdown_hdr.starts_with("HTTP/1.1 200 OK")
         || !shutdown_body.contains("\"status\":\"shutting_down\"")
     {
+        let tail = format_log_tail(&serial_log, 40);
         return Err(format!(
-            "unexpected POST /shutdown response: hdr={shutdown_hdr:?} body={shutdown_body:?}"
+            "unexpected POST /shutdown response: hdr={shutdown_hdr:?} body={shutdown_body:?}\n=== VMM/Serial Log Tail (last 40 lines) ===\n{tail}"
         ));
     }
 
@@ -3012,7 +3027,13 @@ fn shutdown_running_vm(
 }
 
 fn shutdown_idle_vm(vm: RunningEphemeralVm) -> Result<(Option<i32>, bool), String> {
-    let (vm_exit_code, used_fallback_kill, _serial, _shutdown_ms) = shutdown_running_vm(vm)?;
+    let (vm_exit_code, used_fallback_kill, serial_log, _shutdown_ms) = shutdown_running_vm(vm)?;
+    if used_fallback_kill || vm_exit_code != Some(0) {
+        let tail = format_log_tail(&serial_log, 40);
+        eprintln!(
+            "[ember] WARNING: idle VM exited abnormally (fallback_kill={used_fallback_kill}, exit={vm_exit_code:?})\n=== VMM/Serial Log Tail (last 40 lines) ===\n{tail}"
+        );
+    }
     Ok((vm_exit_code, used_fallback_kill))
 }
 
@@ -3159,6 +3180,12 @@ fn run_invoke(
                 for line in res.serial_log.lines() {
                     eprintln!("{line}");
                 }
+            } else if res.used_fallback_kill || res.vm_exit_code != Some(0) {
+                eprintln!(
+                    "=== {} VMM/Serial Log Tail (last 40 lines) ===\n{}",
+                    cfg.vmm.display_name(),
+                    format_log_tail(&res.serial_log, 40)
+                );
             }
             if !(200..300).contains(&res.status_code)
                 || res.used_fallback_kill
@@ -3232,6 +3259,17 @@ fn run_invoke_test(root: &Path, assets_dir: &Path, no_build: bool, cfg: &Ephemer
         .unwrap_or_else(|e| panic!("test-invoke case {} ({}) failed: {e}", idx + 1, case.label));
 
         let body_text = String::from_utf8_lossy(&res.body);
+        if res.used_fallback_kill
+            || res.vm_exit_code != Some(0)
+            || res.status_code != case.expected_status
+        {
+            eprintln!(
+                "=== test-invoke Case {} ('{}') VMM/Serial Log Tail (last 40 lines) ===\n{}",
+                idx + 1,
+                case.label,
+                format_log_tail(&res.serial_log, 40)
+            );
+        }
         assert!(
             !res.used_fallback_kill && res.vm_exit_code == Some(0),
             "case {} ({}) required fallback kill or failed self-exit (fallback_kill={}, exit={:?})",
@@ -4173,6 +4211,15 @@ fn handle_gateway_connection(
                     req.method, req.target
                 );
             }
+            if res.used_fallback_kill || res.vm_exit_code != Some(0) {
+                eprintln!(
+                    "=== {} Gateway VMM/Serial Log Tail (last 40 lines, {} {}) ===\n{}",
+                    gateway_cfg.vmm.vmm.display_name(),
+                    req.method,
+                    req.target,
+                    format_log_tail(&res.serial_log, 40)
+                );
+            }
 
             let mut headers = vec![
                 ("X-Ember-Isolated", "true".to_string()),
@@ -4750,203 +4797,224 @@ fn run_sandbox_test(root: &Path, assets_dir: &Path, no_build: bool, cfg: &Epheme
         });
     };
 
-    // Case 1a: Auth enforcement — missing token -> 401 Unauthorized.
-    let (hdr, body_bytes) = http_raw_request(gw_port, "POST", "/run", b"ignored")
-        .expect("Case 1a missing token request failed");
-    let body = String::from_utf8_lossy(&body_bytes);
-    assert_eq!(parse_http_status_code(&hdr), 401, "Case 1a expected 401: {hdr:?} {body:?}");
-    assert!(body.contains("\"unauthorized\""), "Case 1a expected unauthorized: {body:?}");
-    push_record(&mut records, "1a. POST /run (no auth)", &hdr);
-
-    // Case 1b: Auth enforcement — wrong token -> 401 Unauthorized.
-    let (hdr, body_bytes) = http_raw_request_with_headers(
-        gw_port,
-        "POST",
-        "/run",
-        &[("Authorization", "Bearer wrong")],
-        b"ignored",
-    )
-    .expect("Case 1b wrong token request failed");
-    let body = String::from_utf8_lossy(&body_bytes);
-    assert_eq!(parse_http_status_code(&hdr), 401, "Case 1b expected 401: {hdr:?} {body:?}");
-    assert!(body.contains("\"unauthorized\""), "Case 1b expected unauthorized: {body:?}");
-    push_record(&mut records, "1b. POST /run (bad auth)", &hdr);
-
-    // Case 1c: Health probe stays open without auth -> 200 OK.
-    let (hdr, body_bytes) = http_raw_request(gw_port, "GET", "/gateway/health", &[])
-        .expect("Case 1c health request failed");
-    let body = String::from_utf8_lossy(&body_bytes);
-    assert_eq!(parse_http_status_code(&hdr), 200, "Case 1c expected 200: {hdr:?} {body:?}");
-    assert!(body.contains("\"ephemeral-gateway\""), "Case 1c expected ephemeral-gateway: {body:?}");
-    push_record(&mut records, "1c. GET /gateway/health", &hdr);
-
-    // Case 2: Invalid WASM magic rejected -> 400 Bad Request.
-    let (hdr, body_bytes) = http_raw_request_with_headers(
-        gw_port,
-        "POST",
-        "/run",
-        &[auth_header],
-        b"not a wasm module",
-    )
-    .expect("Case 2 invalid wasm request failed");
-    let body = String::from_utf8_lossy(&body_bytes);
-    assert_eq!(parse_http_status_code(&hdr), 400, "Case 2 expected 400: {hdr:?} {body:?}");
-    assert!(
-        body.contains("invalid_wasm_magic"),
-        "Case 2 expected invalid_wasm_magic: {body:?}"
-    );
-    push_record(&mut records, "2. POST /run (bad wasm)", &hdr);
-
-    // Case 3: Dynamic #![no_std] WASM upload (hash.wasm) with X-Ember-Input.
-    let (hdr, body_bytes) = http_raw_request_with_headers(
-        gw_port,
-        "POST",
-        "/run",
-        &[auth_header, ("X-Ember-Input", "dynamic sandbox test")],
-        &hash_wasm_bytes,
-    )
-    .expect("Case 3 dynamic hash.wasm request failed");
-    let body = String::from_utf8_lossy(&body_bytes);
-    assert_eq!(parse_http_status_code(&hdr), 200, "Case 3 expected 200: {hdr:?} {body:?}");
-    assert_eq!(parse_header_value(&hdr, "x-ember-dynamic"), Some("true"));
-    assert_eq!(parse_header_value(&hdr, "x-ember-isolated"), Some("true"));
-    assert_eq!(parse_header_value(&hdr, "x-ember-vm-exit"), Some("0"));
-    assert!(body.contains("\"guest\":\"hash-wasm\""), "Case 3 body={body:?}");
-    assert_eq!(extract_json_u64(&body, "bytes"), Some(20), "Case 3 body={body:?}");
-    assert_eq!(extract_json_u64(&body, "words"), Some(3), "Case 3 body={body:?}");
-    push_record(&mut records, "3. POST /run (hash.wasm)", &hdr);
-
-    // Case 4: Dynamic Rust std WASI upload (wasi-echo.wasm) with X-Ember-Input.
-    let (hdr, body_bytes) = http_raw_request_with_headers(
-        gw_port,
-        "POST",
-        "/run",
-        &[auth_header, ("X-Ember-Input", "hello dynamic wasi")],
-        &wasi_wasm_bytes,
-    )
-    .expect("Case 4 dynamic wasi-echo.wasm request failed");
-    let body = String::from_utf8_lossy(&body_bytes);
-    assert_eq!(parse_http_status_code(&hdr), 200, "Case 4 expected 200: {hdr:?} {body:?}");
-    assert_eq!(parse_header_value(&hdr, "x-ember-dynamic"), Some("true"));
-    assert_eq!(parse_header_value(&hdr, "x-ember-isolated"), Some("true"));
-    assert_eq!(parse_header_value(&hdr, "x-ember-vm-exit"), Some("0"));
-    assert!(
-        body.contains("\"abi\":\"wasi_snapshot_preview1\""),
-        "Case 4 body={body:?}"
-    );
-    assert!(
-        body.contains("\"upper\":\"HELLO DYNAMIC WASI\""),
-        "Case 4 body={body:?}"
-    );
-    push_record(&mut records, "4. POST /run (wasi-echo)", &hdr);
-
-    // Case 5: Wait briefly for single-use warm pool replenishment, then hit POST /fn/hash.
-    let warm_deadline = Instant::now() + Duration::from_millis(2000);
-    let mut last_metrics = String::new();
-    let mut warm_ready = false;
-    while Instant::now() < warm_deadline {
-        if let Ok((m_hdr, m_body)) = http_raw_request(gw_port, "GET", "/gateway/metrics", &[]) {
-            if parse_http_status_code(&m_hdr) == 200 {
-                let text = String::from_utf8_lossy(&m_body).into_owned();
-                if extract_json_u64(&text, "warm_pool_ready").unwrap_or(0) >= 1 {
-                    warm_ready = true;
-                    break;
-                }
-                last_metrics = text;
-            }
+    let cases_res: Result<String, String> = (|| {
+        // Case 1a: Auth enforcement — missing token -> 401 Unauthorized.
+        let (hdr, body_bytes) = http_raw_request(gw_port, "POST", "/run", b"ignored")
+            .map_err(|e| format!("Case 1a missing token request failed: {e}"))?;
+        let body = String::from_utf8_lossy(&body_bytes);
+        if parse_http_status_code(&hdr) != 401 || !body.contains("\"unauthorized\"") {
+            return Err(format!("Case 1a expected 401 unauthorized: {hdr:?} {body:?}"));
         }
-        std::thread::sleep(Duration::from_millis(15));
-    }
-    assert!(
-        warm_ready,
-        "Case 5 timed out waiting up to 2000ms for warm_pool_ready >= 1 (last metrics: {last_metrics:?})"
-    );
+        push_record(&mut records, "1a. POST /run (no auth)", &hdr);
 
-    let (hdr, body_bytes) = http_raw_request_with_headers(
-        gw_port,
-        "POST",
-        "/fn/hash",
-        &[auth_header],
-        b"warm pool check",
-    )
-    .expect("Case 5 warm pool POST /fn/hash failed");
-    let body = String::from_utf8_lossy(&body_bytes);
-    assert_eq!(parse_http_status_code(&hdr), 200, "Case 5 expected 200: {hdr:?} {body:?}");
-    assert_eq!(parse_header_value(&hdr, "x-ember-warm-hit"), Some("true"));
-    assert_eq!(parse_header_value(&hdr, "x-ember-vm-exit"), Some("0"));
-    let boot_ms_val: f64 = parse_header_value(&hdr, "x-ember-boot-ms")
-        .unwrap_or("999.0")
-        .parse()
-        .unwrap_or(999.0);
-    assert!(
-        boot_ms_val <= 0.05,
-        "Case 5 expected near-zero warm-hit boot latency, got {boot_ms_val}"
-    );
-    assert!(body.contains("\"guest\":\"hash-wasm\""), "Case 5 body={body:?}");
-    assert_eq!(extract_json_u64(&body, "bytes"), Some(15), "Case 5 body={body:?}");
-    assert_eq!(extract_json_u64(&body, "words"), Some(3), "Case 5 body={body:?}");
-    push_record(&mut records, "5. POST /fn/hash (warm)", &hdr);
+        // Case 1b: Auth enforcement — wrong token -> 401 Unauthorized.
+        let (hdr, body_bytes) = http_raw_request_with_headers(
+            gw_port,
+            "POST",
+            "/run",
+            &[("Authorization", "Bearer wrong")],
+            b"ignored",
+        )
+        .map_err(|e| format!("Case 1b wrong token request failed: {e}"))?;
+        let body = String::from_utf8_lossy(&body_bytes);
+        if parse_http_status_code(&hdr) != 401 || !body.contains("\"unauthorized\"") {
+            return Err(format!("Case 1b expected 401 unauthorized: {hdr:?} {body:?}"));
+        }
+        push_record(&mut records, "1b. POST /run (bad auth)", &hdr);
 
-    // Case 6: Verify gateway metrics & clean zero-zombie SIGTERM shutdown.
-    let (hdr, body_bytes) = http_raw_request(gw_port, "GET", "/gateway/metrics", &[])
-        .expect("Case 6 GET /gateway/metrics failed");
-    let metrics_body = String::from_utf8_lossy(&body_bytes).into_owned();
-    assert_eq!(
-        parse_http_status_code(&hdr),
-        200,
-        "Case 6 expected 200: {hdr:?} {metrics_body:?}"
-    );
-    assert_eq!(
-        extract_json_u64(&metrics_body, "dynamic_runs"),
-        Some(2),
-        "Case 6 metrics={metrics_body:?}"
-    );
-    assert!(
-        extract_json_u64(&metrics_body, "warm_pool_hits").unwrap_or(0) >= 1,
-        "Case 6 expected warm_pool_hits >= 1: {metrics_body:?}"
-    );
-    assert!(
-        extract_json_u64(&metrics_body, "auth_rejections").unwrap_or(0) >= 2,
-        "Case 6 expected auth_rejections >= 2: {metrics_body:?}"
-    );
-    assert_eq!(
-        extract_json_u64(&metrics_body, "vm_fallback_kills_total"),
-        Some(0),
-        "Case 6 expected zero fallback kills: {metrics_body:?}"
-    );
-    push_record(&mut records, "6. GET /gateway/metrics", &hdr);
+        // Case 1c: Health probe stays open without auth -> 200 OK.
+        let (hdr, body_bytes) = http_raw_request(gw_port, "GET", "/gateway/health", &[])
+            .map_err(|e| format!("Case 1c health request failed: {e}"))?;
+        let body = String::from_utf8_lossy(&body_bytes);
+        if parse_http_status_code(&hdr) != 200 || !body.contains("\"ephemeral-gateway\"") {
+            return Err(format!(
+                "Case 1c expected 200 ephemeral-gateway: {hdr:?} {body:?}"
+            ));
+        }
+        push_record(&mut records, "1c. GET /gateway/health", &hdr);
+
+        // Case 2: Invalid WASM magic rejected -> 400 Bad Request.
+        let (hdr, body_bytes) = http_raw_request_with_headers(
+            gw_port,
+            "POST",
+            "/run",
+            &[auth_header],
+            b"not a wasm module",
+        )
+        .map_err(|e| format!("Case 2 invalid wasm request failed: {e}"))?;
+        let body = String::from_utf8_lossy(&body_bytes);
+        if parse_http_status_code(&hdr) != 400 || !body.contains("invalid_wasm_magic") {
+            return Err(format!(
+                "Case 2 expected 400 invalid_wasm_magic: {hdr:?} {body:?}"
+            ));
+        }
+        push_record(&mut records, "2. POST /run (bad wasm)", &hdr);
+
+        // Case 3: Dynamic #![no_std] WASM upload (hash.wasm) with X-Ember-Input.
+        let (hdr, body_bytes) = http_raw_request_with_headers(
+            gw_port,
+            "POST",
+            "/run",
+            &[auth_header, ("X-Ember-Input", "dynamic sandbox test")],
+            &hash_wasm_bytes,
+        )
+        .map_err(|e| format!("Case 3 dynamic hash.wasm request failed: {e}"))?;
+        let body = String::from_utf8_lossy(&body_bytes);
+        if parse_http_status_code(&hdr) != 200
+            || parse_header_value(&hdr, "x-ember-dynamic") != Some("true")
+            || parse_header_value(&hdr, "x-ember-isolated") != Some("true")
+            || parse_header_value(&hdr, "x-ember-vm-exit") != Some("0")
+            || !body.contains("\"guest\":\"hash-wasm\"")
+            || extract_json_u64(&body, "bytes") != Some(20)
+            || extract_json_u64(&body, "words") != Some(3)
+        {
+            return Err(format!("Case 3 failed: hdr={hdr:?} body={body:?}"));
+        }
+        push_record(&mut records, "3. POST /run (hash.wasm)", &hdr);
+
+        // Case 4: Dynamic Rust std WASI upload (wasi-echo.wasm) with X-Ember-Input.
+        let (hdr, body_bytes) = http_raw_request_with_headers(
+            gw_port,
+            "POST",
+            "/run",
+            &[auth_header, ("X-Ember-Input", "hello dynamic wasi")],
+            &wasi_wasm_bytes,
+        )
+        .map_err(|e| format!("Case 4 dynamic wasi-echo.wasm request failed: {e}"))?;
+        let body = String::from_utf8_lossy(&body_bytes);
+        if parse_http_status_code(&hdr) != 200
+            || parse_header_value(&hdr, "x-ember-dynamic") != Some("true")
+            || parse_header_value(&hdr, "x-ember-isolated") != Some("true")
+            || parse_header_value(&hdr, "x-ember-vm-exit") != Some("0")
+            || !body.contains("\"abi\":\"wasi_snapshot_preview1\"")
+            || !body.contains("\"upper\":\"HELLO DYNAMIC WASI\"")
+        {
+            return Err(format!("Case 4 failed: hdr={hdr:?} body={body:?}"));
+        }
+        push_record(&mut records, "4. POST /run (wasi-echo)", &hdr);
+
+        // Case 5: Wait briefly for single-use warm pool replenishment, then hit POST /fn/hash.
+        let warm_deadline = Instant::now() + Duration::from_millis(2000);
+        let mut last_metrics = String::new();
+        let mut warm_ready = false;
+        while Instant::now() < warm_deadline {
+            if let Ok((m_hdr, m_body)) = http_raw_request(gw_port, "GET", "/gateway/metrics", &[]) {
+                if parse_http_status_code(&m_hdr) == 200 {
+                    let text = String::from_utf8_lossy(&m_body).into_owned();
+                    if extract_json_u64(&text, "warm_pool_ready").unwrap_or(0) >= 1 {
+                        warm_ready = true;
+                        break;
+                    }
+                    last_metrics = text;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if !warm_ready {
+            return Err(format!(
+                "Case 5 timed out waiting up to 2000ms for warm_pool_ready >= 1 (last metrics: {last_metrics:?})"
+            ));
+        }
+
+        let (hdr, body_bytes) = http_raw_request_with_headers(
+            gw_port,
+            "POST",
+            "/fn/hash",
+            &[auth_header],
+            b"warm pool check",
+        )
+        .map_err(|e| format!("Case 5 warm pool POST /fn/hash failed: {e}"))?;
+        let body = String::from_utf8_lossy(&body_bytes);
+        let boot_ms_val: f64 = parse_header_value(&hdr, "x-ember-boot-ms")
+            .unwrap_or("999.0")
+            .parse()
+            .unwrap_or(999.0);
+        if parse_http_status_code(&hdr) != 200
+            || parse_header_value(&hdr, "x-ember-warm-hit") != Some("true")
+            || parse_header_value(&hdr, "x-ember-vm-exit") != Some("0")
+            || boot_ms_val > 0.05
+            || !body.contains("\"guest\":\"hash-wasm\"")
+            || extract_json_u64(&body, "bytes") != Some(15)
+            || extract_json_u64(&body, "words") != Some(3)
+        {
+            return Err(format!("Case 5 failed: hdr={hdr:?} body={body:?}"));
+        }
+        push_record(&mut records, "5. POST /fn/hash (warm)", &hdr);
+
+        // Case 6: Verify gateway metrics & clean zero-zombie SIGTERM shutdown.
+        let (hdr, body_bytes) = http_raw_request(gw_port, "GET", "/gateway/metrics", &[])
+            .map_err(|e| format!("Case 6 GET /gateway/metrics failed: {e}"))?;
+        let metrics_body = String::from_utf8_lossy(&body_bytes).into_owned();
+        if parse_http_status_code(&hdr) != 200
+            || extract_json_u64(&metrics_body, "dynamic_runs") != Some(2)
+            || extract_json_u64(&metrics_body, "warm_pool_hits").unwrap_or(0) < 1
+            || extract_json_u64(&metrics_body, "auth_rejections").unwrap_or(0) < 2
+            || extract_json_u64(&metrics_body, "vm_fallback_kills_total") != Some(0)
+        {
+            return Err(format!("Case 6 failed: hdr={hdr:?} metrics={metrics_body:?}"));
+        }
+        push_record(&mut records, "6. GET /gateway/metrics", &hdr);
+        Ok(metrics_body)
+    })();
 
     let gw_pid = gw_guard.as_mut().expect("missing gateway child").id();
     let pre_children = list_child_pids(gw_pid);
-    assert!(
-        unix_signal::send_sigterm(gw_pid),
-        "failed sending SIGTERM to serve-ephemeral pid={gw_pid}"
-    );
+    let _ = unix_signal::send_sigterm(gw_pid);
     let stop_deadline = Instant::now() + Duration::from_secs(5);
-    let exit_status = loop {
+    let mut exit_status_opt = None;
+    loop {
         let child = gw_guard.as_mut().expect("missing gateway child");
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => {
+                exit_status_opt = Some(status);
+                break;
+            }
             Ok(None) => {
-                assert!(
-                    Instant::now() < stop_deadline,
-                    "serve-ephemeral pid={gw_pid} did not exit cleanly within 5s of SIGTERM"
-                );
+                if Instant::now() >= stop_deadline {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(err) => panic!("failed waiting on serve-ephemeral exit: {err}"),
+            Err(_) => break,
+        }
+    }
+    if exit_status_opt.is_none() {
+        if let Some(mut c) = gw_guard.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    } else {
+        let _ = gw_guard.take();
+    }
+    let gw_stdout = stdout_drain.join().unwrap_or_default();
+    let gw_stderr = stderr_drain.join().unwrap_or_default();
+
+    let metrics_body = match cases_res {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!(
+                "=== test-sandbox Gateway Stdout Tail (last 40 lines) ===\n{}",
+                format_log_tail(&gw_stdout, 40)
+            );
+            eprintln!(
+                "=== test-sandbox Gateway Stderr/VMM Tail (last 40 lines) ===\n{}",
+                format_log_tail(&gw_stderr, 40)
+            );
+            panic!("test-sandbox failed: {err}");
         }
     };
-    let _ = gw_guard.take();
-    let _ = stdout_drain.join();
-    let gw_stderr = stderr_drain.join().unwrap_or_default();
+
+    let exit_status = exit_status_opt.unwrap_or_else(|| {
+        eprintln!(
+            "=== test-sandbox Gateway Stderr/VMM Tail (last 40 lines) ===\n{}",
+            format_log_tail(&gw_stderr, 40)
+        );
+        panic!("serve-ephemeral pid={gw_pid} did not exit cleanly within 5s of SIGTERM");
+    });
     assert!(
-        exit_status.success(),
-        "serve-ephemeral exited abnormally ({exit_status}): stderr={gw_stderr:?}"
-    );
-    assert!(
-        !gw_stderr.contains("WARNING: fallback child.kill()"),
-        "serve-ephemeral used fallback kill: {gw_stderr:?}"
+        exit_status.success() && !gw_stderr.contains("WARNING: fallback child.kill()"),
+        "serve-ephemeral exit={exit_status}\n=== Gateway Stderr Tail (last 40 lines) ===\n{}",
+        format_log_tail(&gw_stderr, 40)
     );
 
     let post_children = list_child_pids(gw_pid);
@@ -5467,7 +5535,13 @@ fn create_firecracker_snapshot(
     let fc_out = stdout_drain.join().unwrap_or_default();
     let fc_err = stderr_drain.join().unwrap_or_default();
 
-    let cold_boot_ms = step_res.map_err(|e| format!("{e}\nstdout:\n{fc_out}\nstderr:\n{fc_err}"))?;
+    let cold_boot_ms = step_res.map_err(|e| {
+        format!(
+            "{e}\n=== Firecracker stdout (last 40 lines) ===\n{}\n=== Firecracker stderr (last 40 lines) ===\n{}",
+            format_log_tail(&fc_out, 40),
+            format_log_tail(&fc_err, 40)
+        )
+    })?;
     let vmstate_bytes = fs::metadata(&vmstate_path)
         .map_err(|e| format!("missing snapshot vmstate file {}: {e}", vmstate_path.display()))?
         .len();
@@ -5748,7 +5822,13 @@ fn run_snapshot_clone(
     let fc_out = stdout_drain.join().unwrap_or_default();
     let fc_err = stderr_drain.join().unwrap_or_default();
 
-    clone_res.map_err(|e| format!("{e}\nClone {label} stdout:\n{fc_out}\nstderr:\n{fc_err}"))
+    clone_res.map_err(|e| {
+        format!(
+            "{e}\n=== Clone {label} stdout (last 40 lines) ===\n{}\n=== Clone {label} stderr (last 40 lines) ===\n{}",
+            format_log_tail(&fc_out, 40),
+            format_log_tail(&fc_err, 40)
+        )
+    })
 }
 
 fn run_snapshot_test(root: &Path, cfg: &SnapshotRunConfig) {

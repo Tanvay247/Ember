@@ -42,8 +42,27 @@ struct TimerEntry {
 }
 
 #[inline]
-fn read_tsc() -> u64 {
+pub fn read_tsc() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// Returns `true` when running under the KVM hypervisor (`CPUID[0x4000_0000] == "KVMKVMKVM\0\0\0"`).
+pub fn is_kvm() -> bool {
+    use core::arch::x86_64::__cpuid;
+
+    let leaf1 = __cpuid(1);
+    if (leaf1.ecx & (1 << 31)) == 0 {
+        return false;
+    }
+    let hv_info = __cpuid(0x4000_0000);
+    hv_info.ebx == u32::from_le_bytes(*b"KVMK")
+        && hv_info.ecx == u32::from_le_bytes(*b"VMKV")
+        && hv_info.edx == u32::from_le_bytes(*b"M\0\0\0")
+}
+
+/// Returns calibrated (or default pre-init) TSC ticks per microsecond.
+pub fn ticks_per_us() -> u64 {
+    TICKS_PER_US.load(Ordering::Relaxed).max(1)
 }
 
 fn read_kvm_pvclock_ticks_per_us() -> Option<u64> {
@@ -99,24 +118,18 @@ fn detect_ticks_per_us() -> (u64, &'static str) {
     use core::arch::x86_64::__cpuid;
 
     // CPUID leaf 0x4000_0000 / 0x4000_0010 & pvclock MSR 0x4b564d01: KVM paravirt timing.
-    let leaf1 = __cpuid(1);
-    if (leaf1.ecx & (1 << 31)) != 0 {
+    if is_kvm() {
         let hv_info = __cpuid(0x4000_0000);
-        if hv_info.ebx == u32::from_le_bytes(*b"KVMK")
-            && hv_info.ecx == u32::from_le_bytes(*b"VMKV")
-            && hv_info.edx == u32::from_le_bytes(*b"M\0\0\0")
-        {
-            if hv_info.eax >= 0x4000_0010 {
-                let kvm_timing = __cpuid(0x4000_0010);
-                let tsc_khz = kvm_timing.eax as u64;
-                if tsc_khz > 0 {
-                    return (((tsc_khz + 500) / 1000).max(1), "kvm-0x40000010");
-                }
+        if hv_info.eax >= 0x4000_0010 {
+            let kvm_timing = __cpuid(0x4000_0010);
+            let tsc_khz = kvm_timing.eax as u64;
+            if tsc_khz > 0 {
+                return (((tsc_khz + 500) / 1000).max(1), "kvm-0x40000010");
             }
-            if hv_info.eax >= 0x4000_0001 {
-                if let Some(ticks) = read_kvm_pvclock_ticks_per_us() {
-                    return (ticks, "kvm-pvclock");
-                }
+        }
+        if hv_info.eax >= 0x4000_0001 {
+            if let Some(ticks) = read_kvm_pvclock_ticks_per_us() {
+                return (ticks, "kvm-pvclock");
             }
         }
     }
