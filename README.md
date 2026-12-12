@@ -6,6 +6,49 @@
 
 Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and runtime directly into one minimal, single-address-space executable (`#![no_std]`, `#![no_main]`) with no user-space process switching overhead, no BIOS firmware, and no legacy PC hardware baggage. Hypervisors boot Ember directly via the **x86/HVM Direct Boot (PVH) ELF ABI** (a lightweight startup protocol where the hypervisor loads the kernel ELF straight into memory at `0x100000` and jumps directly to our entry point).
 
+> **`1011.7 KiB` PVH ELF** · **`26.66–33.32 ms` Firecracker KVM Boot (`9.304 ms` QEMU TCG)** · **`0` DMA Bounce Copies (`14,984` shares)** · **`0.627 ms` Lazy WASM Compile** · **`1,022 req/s` Firecracker KVM (`10,694 req/s` QEMU TCG)**
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart TB
+    subgraph Control["Host & Control Plane (cargo-unikernel CLI)"]
+        direction LR
+        CLI["invoke CLI & serve-ephemeral Gateway<br/>Per-request VM isolation, /gateway/health & /gateway/metrics"]
+        VMM["--vmm qemu (macOS/Linux TCG dev)<br/>--vmm firecracker (Linux/KVM prod, single-TAP lock)"]
+        CLI --> VMM
+    end
+
+    subgraph Boot["MicroVM Boot & Memory Isolation"]
+        direction LR
+        PVH["Direct x86_64 PVH ELF (1011.7 KiB)"]
+        SEC["W^X (EFER.NXE + CR0.WP)<br/>+ 4 KiB Stack Guard Page (#PF IST)"]
+        CLK["Zero-Wait kvm-pvclock TSC<br/>(2445 ticks/us via MSR 0x4b564d01)"]
+        PVH --> SEC --> CLK
+    end
+
+    subgraph Runtime["Zero-Copy I/O & Async Runtime"]
+        direction LR
+        VIO["VirtIO-MMIO<br/>(virtio-net, virtio-blk, virtio-rng)"]
+        POOL["68 KiB Zero-Copy PacketPool<br/>(dma_bounce_copies = 0)"]
+        IRQ["LAPIC / IOAPIC IRQs<br/>+ Tickless sti; hlt Sleep"]
+        HTTP["Cooperative Async Executor<br/>4-Worker HTTP/1.1 Server<br/>(Slowloris 408 + Idle Timeouts)"]
+        VIO --> POOL --> IRQ --> HTTP
+    end
+
+    subgraph Wasm["Sandboxed Multi-Function WASM (wasmi)"]
+        direction LR
+        FS["EMBERFS1 Read-Only InitFS<br/>(6 files, 10.5 KiB)"]
+        MODS["/fn/handler · /fn/hash · /fn/config<br/>(100k Fuel Cap · 128 KiB Mem Cap)"]
+        ABI["Host ABI: ember_read_asset (blocks .wasm -2),<br/>ember_query_param, ember_random_bytes"]
+        FS --> MODS --> ABI
+    end
+
+    Control --> Boot --> Runtime --> Wasm
+```
+
 ---
 
 ## Try It Yourself (For New Users)
@@ -316,34 +359,34 @@ Run from the repository root:
 
 ## Verified AWS Firecracker v1.18.0 (Linux/KVM) Benchmarks
 
-Run via GitHub Actions [`Firecracker KVM Benchmark`](file:///Users/tanvayturankar/Desktop/Ember/.github/workflows/firecracker-bench.yml) (`workflow_dispatch`) on `ubuntu-24.04` `x86_64` `/dev/kvm`:
+Run via GitHub Actions [`Firecracker KVM Benchmark`](file:///Users/tanvayturankar/Desktop/Ember/.github/workflows/firecracker-bench.yml) (`workflow_dispatch`) on `ubuntu-24.04` `x86_64` `/dev/kvm` (`1 vCPU`, `128 MiB` RAM, VirtIO-MMIO Modern v2, host `tap0` `172.16.0.1/24` -> guest `172.16.0.2/24`):
 
-* **Environment:** AWS Firecracker v1.18.0 (`1 vCPU`, `128 MiB` RAM, VirtIO-MMIO Modern v2, host `tap0` `172.16.0.1/24` -> guest `172.16.0.2/24`).
-* **End-to-End Boot (`v1.0.0`):** **`68.9 ms`** host wall-clock boot-to-HTTP-ready.
-* **All 6 Endpoints Verified:** `GET /health` (`200`), `GET /random` (`200`), `GET /fn` (`200`), `GET /wasm?a=19&b=23` (`200`), `POST /fn/hash` (`200`), and `GET /wasm/trap` (`429` out-of-fuel protection).
-* **Static HTTP Throughput (`GET /`, `wrk -t4 -c4 -d5s --latency`):** **`1,203 req/s`** (`0` errors).
-* **Sandboxed Rust-WASM Throughput (`GET /wasm?a=19&b=23`, `wrk -t4 -c4 -d5s --latency`):** **`568 req/s`** (`0` errors).
-* **Zero-Copy DMA & Pool Integrity (`/metrics` after load):** **`0` DMA bounce copies** (`dma_bounce_copies = 0`).
+| Benchmark / Check | Verified Stage 6A Result | Details |
+| :--- | :---: | :--- |
+| **Production PVH ELF & InitFS** | **`1011.7 KiB`** (`< 1 MiB`) | `initfs.img`: `6` files (`10.5 KiB`, `3` WASM functions) |
+| **TSC Clock Calibration** | **`2445 ticks/us`** (`2.445 GHz`) | `source=kvm-pvclock` via zero-wait `MSR_KVM_SYSTEM_TIME_NEW` (`0x4b564d01`) |
+| **Guest Cold-Start (`boot_ready_us`)** | **`26.66–33.32 ms`** | Host wall-clock `71.08–72.23 ms` on warm `tap0` |
+| **WASM Lazy Compile (`wasm_compile_us`)** | **`0.627 ms`** (`627 µs`) | Compiled once on first request and cached |
+| **Static HTTP (`GET /`, `wrk -t4 -c4 -d5s`)** | **`1,022.02 req/s`** | `p50=4.08 ms`, `p99=4.60 ms`, `0` errors |
+| **Sandboxed WASM (`GET /wasm`, `wrk -t4 -c4 -d5s`)** | **`453.92 req/s`** | `p50=8.76 ms`, `p99=9.66 ms`, `0` errors |
+| **Ephemeral `test-invoke --vmm firecracker`** | **`4/4 PASS`** (`0` kills) | `88.5–127.8 ms` total (`boot=54.3–80.4 ms`, `exec=1.4–8.1 ms`, `vm_exit=0`) |
+| **Ephemeral `test-gateway --vmm firecracker`** | **`6/6 PASS`** (`3/3` isolated VMs) | `94.4–109.6 ms` total (`vm_exit=0`, `0` fallback kills, `POST /shutdown -> 403`) |
+| **Zero-Copy DMA & Timeout Telemetry** | **`0` bounce copies** / **`0` timeouts** | `14,984` zero-copy shares & `http_timeouts = 0` across `7,402` requests; local QEMU TCG `bench`: `9.304 ms` cold-start, `10,694.3 req/s`; `test-timeouts`: `4/4` Slowloris reclaimed in `305.9 ms` (`408`), keep-alive idle closed in `601.2 ms` |
 
-### Verified Phase 13 Ephemeral Firecracker KVM Results (`v1.1.0`)
+### Real Hardware Debugging Stories
 
-Across the Phase 13C CI verification run (`ubuntu-24.04` `/dev/kvm`, AWS Firecracker `v1.18.0`), **`8/8` isolated Firecracker microVMs** booted, answered HTTP traffic, and self-exited cleanly (`vm_exit=0`, `0` fallback kills):
+Hardening Ember on real **AWS Firecracker v1.18.0 (`/dev/kvm`)** and adversarial local tests surfaced five real hypervisor and systems bugs (alongside `StrictMmioTransport` §3.1.1 status splitting and 8259 PIC masking):
 
-| Check | Result | Boot | Exec | Shutdown | Total | Exit / Guard |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `test-invoke --vmm firecracker` | **4/4 PASS** (`0` kills) | `67.7–84.2 ms` | `1.7–7.2 ms` | `28.0–28.6 ms` | `102.3–120.0 ms` | `vm_exit=0` across all 4 runs |
-| `test-gateway --vmm firecracker` | **6/6 PASS** (`3/3` isolated VMs, `0` kills) | `69.0–79.1 ms` | `1.7–6.5 ms` | `28.5–33.2 ms` | `105.8–109.4 ms` | `vm_exit=0` + `POST /shutdown -> 403` guard |
-| `invoke hash --vmm firecracker` | **`200 OK`** (`hash-wasm` JSON) | `82.7 ms` | `7.6 ms` | `33.8 ms` | `124.2 ms` | `vm_exit=0` |
-
-### Real AWS Firecracker Compatibility Engineering
-
-Booting and serving HTTP/WASM directly on Firecracker v1.18.0 KVM uncovered and resolved five real hypervisor compatibility requirements while keeping QEMU `-M microvm` 100% compatible:
-
-1. **PVH `ESP = 0` Entry Trampoline ([`kernel/src/boot.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/boot.rs), [`kernel/linker.ld`](file:///Users/tanvayturankar/Desktop/Ember/kernel/linker.ld)):** Firecracker strictly honors the Xen PVH ABI by entering `_pvh_start` with `ESP = 0`. Initializing `ESP` to `BOOT_STACK` right after 8-byte-aligned `.bss` zeroing (before `push 0x08; push eax; retf`) and loading selector `0x10` into `SS`/`DS`/`ES` in `_start64` prevents unmapped MMIO stack faults at `0xfffffff8`.
-2. **VirtIO §3.1.1 State Machine & Feature Negotiation ([`kernel/src/virtio.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/virtio.rs)):** `StrictMmioTransport` splits `0x0 -> 0x3` into `0x0 -> 0x1 (ACKNOWLEDGE) -> 0x3 (ACKNOWLEDGE | DRIVER)` required by Firecracker's strict Modern MMIO transport, and masks `RING_EVENT_IDX` + host offloads (`NET_SAFE_FEATURES`) for reliable VirtIO-MMIO notifications.
-3. **8259 PIC + xAPIC Interrupt Routing ([`kernel/src/apic.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/apic.rs)):** Masks legacy 8259 PIC IMRs (`0x21`/`0xA1 = 0xFF`) so KVM `irqfd` delivers `virtio-net` GSIs cleanly via LAPIC + IOAPIC (`vec = 0x30`).
-4. **`TAP` Partial Checksum Completion ([`kernel/src/net.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/net.rs)):** Firecracker's `tap0` backend delivers incoming packets with `TUN_F_CSUM` (`VIRTIO_NET_HDR_F_NEEDS_CSUM`). `complete_virtio_partial_checksum()` finalizes TCP/UDP checksums in-place before `smoltcp` parses frames.
-5. **68 KiB Non-`MRG_RXBUF` RX Slots ([`kernel/src/packet_pool.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/packet_pool.rs)):** When `VIRTIO_NET_F_MRG_RXBUF` is not negotiated, Firecracker requires single-descriptor RX buffers of at least `65,562` bytes (`MAX_BUFFER_SIZE`); sizing RX DMA slots to `68 KiB` (`17 * 4096 = 69,632` B) while keeping TX slots at `2048` B preserves zero bounce copies (`dma_bounce_copies == 0`).
+1. **Firecracker PVH `ESP=0` Triple-Fault ([`kernel/src/boot.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/boot.rs), [`kernel/linker.ld`](file:///Users/tanvayturankar/Desktop/Ember/kernel/linker.ld)):**
+   Firecracker enters `_pvh_start` with `ESP=0` (unlike QEMU), causing the first `push`/`retf` to wrap into unmapped `0xfffffff8` MMIO space and triple-fault before serial init; fixed by initializing `esp` to `BOOT_STACK` before the 64-bit far jump and 8-byte aligning `__bss_end` for `rep stosd`.
+2. **Firecracker Non-`MRG_RXBUF` 68 KiB RX DMA Slots ([`kernel/src/packet_pool.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/packet_pool.rs)):**
+   When `VIRTIO_NET_F_MRG_RXBUF` is not negotiated, Firecracker's TAP backend requires RX descriptors >= `65,562` bytes or drops packets with `no_rx_avail_buffer`; sized RX DMA slots to `69,632` bytes (`68 KiB`) and zeroed only TX pools + RX header cache lines instead of `2.2 MiB` of slack to keep QEMU TCG cold-start under `10 ms` (`9.304 ms`).
+3. **Linux `TUN_F_CSUM` Partial Checksums ([`kernel/src/net.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/net.rs)):**
+   Linux TAP delivers frames flagged `VIRTIO_NET_HDR_F_NEEDS_CSUM` with only pseudo-header partial checksums, which `smoltcp` silently dropped; added `complete_virtio_partial_checksum()` to finalize TCP/UDP one's-complement checksums in place before parsing.
+4. **KVM TSC Calibration via `kvm-pvclock` ([`kernel/src/time.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/time.rs)):**
+   When Firecracker KVM omitted CPUID `0x4000_0010`/`0x15`/`0x16`, falling back to `1000 ticks/us` inflated guest `boot_ready_us` by `2.45×` (`~134 ms` vs true `~30 ms`); fixed with zero-wait `MSR_KVM_SYSTEM_TIME_NEW` (`0x4b564d01`) reads (`2445 ticks/us`, `source=kvm-pvclock`) cleanly disabled immediately afterward.
+5. **Slowloris Pool Exhaustion ([`kernel/src/net.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/net.rs), [`kernel/src/http.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/http.rs)):**
+   4 stalled partial HTTP requests could pin all 4 async worker tasks indefinitely; added waker-driven `AsyncTcpSocket::read_until_deadline()` + `time::register_timer()` deadlines returning `408 Request Timeout` (`305.9 ms`) and silent keep-alive idle closure (`601.2 ms`) without breaking `sti; hlt` idle residency.
 
 ---
 
