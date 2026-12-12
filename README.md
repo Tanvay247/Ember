@@ -312,6 +312,16 @@ Run via GitHub Actions [`Firecracker KVM Benchmark`](file:///Users/tanvayturanka
 * **Sandboxed Rust-WASM Throughput (`GET /wasm?a=19&b=23`, `wrk -t4 -c4 -d5s --latency`):** **`568 req/s`** (`0` errors).
 * **Zero-Copy DMA & Pool Integrity (`/metrics` after load):** **`0` DMA bounce copies** (`dma_bounce_copies = 0`).
 
+### Verified Phase 13 Ephemeral Firecracker KVM Results (`v1.1.0`)
+
+Across the Phase 13C CI verification run (`ubuntu-24.04` `/dev/kvm`, AWS Firecracker `v1.18.0`), **`8/8` isolated Firecracker microVMs** booted, answered HTTP traffic, and self-exited cleanly (`vm_exit=0`, `0` fallback kills):
+
+| Check | Result | Boot | Exec | Shutdown | Total | Exit / Guard |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `test-invoke --vmm firecracker` | **4/4 PASS** (`0` kills) | `67.7–84.2 ms` | `1.7–7.2 ms` | `28.0–28.6 ms` | `102.3–120.0 ms` | `vm_exit=0` across all 4 runs |
+| `test-gateway --vmm firecracker` | **6/6 PASS** (`3/3` isolated VMs, `0` kills) | `69.0–79.1 ms` | `1.7–6.5 ms` | `28.5–33.2 ms` | `105.8–109.4 ms` | `vm_exit=0` + `POST /shutdown -> 403` guard |
+| `invoke hash --vmm firecracker` | **`200 OK`** (`hash-wasm` JSON) | `82.7 ms` | `7.6 ms` | `33.8 ms` | `124.2 ms` | `vm_exit=0` |
+
 ### Real AWS Firecracker Compatibility Engineering
 
 Booting and serving HTTP/WASM directly on Firecracker v1.18.0 KVM uncovered and resolved five real hypervisor compatibility requirements while keeping QEMU `-M microvm` 100% compatible:
@@ -413,12 +423,14 @@ PASS: Tickless sti;hlt idle sleep verified (99.3% guest halted, host CPU 0.7%, i
 - [x] **Phase 12 — Multi-Function WASM Platform (`/fn/<name>`):** [`kernel/src/wasm.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/wasm.rs) dynamic `EMBERFS1` `*.wasm` registry sharing one `wasmi::Engine` + host `Linker` (lazy compile-once per module), [`guests/hash-wasm/`](file:///Users/tanvayturankar/Desktop/Ember/guests/hash-wasm) (`assets/hash.wasm` 64-bit FNV-1a, word count, 8-byte `ember_random_bytes` token), `GET /fn`, `GET /fn/<name>`, `POST /fn/<name>`, `404` unknown function handling, backward-compatible `/wasm` routes, and `wasm_functions` / `ember_wasm_functions` telemetry (`999.7 KiB` ELF, `9.161 ms` cold-start)
 - [x] **Real AWS Firecracker Linux/KVM Verification:** Live `Firecracker v1.18.0` `/dev/kvm` execution automated via [`Firecracker KVM Benchmark`](file:///Users/tanvayturankar/Desktop/Ember/.github/workflows/firecracker-bench.yml) (`workflow_dispatch`) verifying `68.9 ms` end-to-end boot, all 6 endpoints, `1,203 req/s` static HTTP (`GET /`), `568 req/s` Rust-WASM (`GET /wasm`), and `0` DMA bounce copies
 
-## v1.1.0 (In Progress)
+## v1.1.0 — Phase 13 (13A, 13B, 13C) Verified on macOS QEMU & AWS Firecracker KVM
 
-- [x] **Phase 13A — Ephemeral One-Shot MicroVM Runner (`cargo run -- invoke`):** Auto-assigns an ephemeral host port, boots a fresh QEMU `-M microvm` instance with `reboot=k panic=1 ember.shutdown=1`, executes `GET /fn`, `GET /fn/<name>[?<query>]`, or `POST /fn/<name>`, tears down gracefully via `POST /shutdown` even on HTTP `404`/`500` errors (with `test-invoke` proving 4/4 runs self-exit with code `0` and zero `child.kill()` calls), writes raw function output to `stdout`, and logs lifecycle telemetry to `stderr`.
-- [x] **Phase 13B — Ephemeral MicroVM Sandbox Gateway (`cargo run -- serve-ephemeral`):** Concurrent host HTTP/1.1 gateway that handles `/gateway/health` and `/gateway/metrics` locally, blocks external `POST /shutdown` (`403 Forbidden`), boots an isolated per-request microVM on a distinct ephemeral port for workload routes (`/fn/*`, `/wasm*`, `/random`, `/health`, `/static/*`), attaches `X-Ember-Isolated`/`X-Ember-*-Ms`/`X-Ember-Vm-Exit` headers, guarantees clean self-exit (`0` fallback kills), and passes the 6-case `cargo run -- test-gateway` suite.
-- [x] **Phase 13C — AWS Firecracker Backend (`--vmm qemu|firecracker`):** Extends `invoke`, `serve-ephemeral`, `test-invoke`, and `test-gateway` with `--vmm firecracker` (plus `--tap`, `--guest-ip`, `--guest-gw`, `--firecracker-bin`), friendly host preflight checks for OS/`/dev/kvm`/`firecracker`/`tap`, temporary Firecracker JSON generation with RAII cleanup, HTTP readiness + `POST /shutdown` self-exit against `<guest_ip>:80`, single-TAP concurrency locking in `serve-ephemeral`, `X-Ember-Vmm` telemetry, and live KVM CI verification in [`.github/workflows/firecracker-bench.yml`](file:///Users/tanvayturankar/Desktop/Ember/.github/workflows/firecracker-bench.yml).
+- [x] **Phase 13 (13A, 13B, 13C) — Ephemeral MicroVM Runner, Gateway & Firecracker Backend:** **Verified on macOS QEMU & AWS Firecracker KVM** (`8/8` Firecracker KVM VMs self-exited cleanly with `vm_exit=0` and `0` fallback kills).
+  - **Phase 13A (`cargo run -- invoke`):** Auto-assigns an ephemeral host port, boots a fresh microVM with `reboot=k panic=1 ember.shutdown=1`, executes `GET /fn`, `GET /fn/<name>[?<query>]`, or `POST /fn/<name>`, tears down gracefully via `POST /shutdown` even on HTTP `404`/`500` errors (`test-invoke` 4/4 PASS), writes raw function output to `stdout`, and logs lifecycle telemetry to `stderr`.
+  - **Phase 13B (`cargo run -- serve-ephemeral`):** Concurrent host HTTP/1.1 gateway handling `/gateway/health` and `/gateway/metrics` locally, blocking external `POST /shutdown` (`403 Forbidden`), booting an isolated microVM per request for workload routes (`/fn/*`, `/wasm*`, `/random`, `/health`, `/static/*`), attaching `X-Ember-Isolated`/`X-Ember-Vmm`/`X-Ember-*-Ms`/`X-Ember-Vm-Exit` headers, and passing `test-gateway` (6/6 PASS).
+  - **Phase 13C (`--vmm qemu|firecracker`):** Extends `invoke`, `serve-ephemeral`, `test-invoke`, and `test-gateway` with `--vmm firecracker` (plus `--tap`, `--guest-ip`, `--guest-gw`, `--firecracker-bin`), friendly host preflight checks for OS/`/dev/kvm`/`firecracker`/`tap`, temporary Firecracker JSON generation with RAII cleanup, HTTP readiness + `POST /shutdown` self-exit against `<guest_ip>:80`, single-TAP concurrency locking in `serve-ephemeral`, and live KVM CI verification in [`.github/workflows/firecracker-bench.yml`](file:///Users/tanvayturankar/Desktop/Ember/.github/workflows/firecracker-bench.yml).
 
 ## Next Milestones
 
+- [ ] **Phase 14 — Richer WASM Host ABI & WASI:** Expand the `"ember"` host ABI and add WASI preview primitives (`fd_write`, `clock_time_get`, `random_get`, env/args) for standard WebAssembly workloads
 - [ ] **OCI Push Integration:** Automate building and pushing `dist/Containerfile` artifacts directly to OCI container registries
