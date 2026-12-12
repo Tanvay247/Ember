@@ -142,9 +142,7 @@ jobs:
 
       - name: Verify Ephemeral Firecracker Runner & Gateway (Phase 13C)
         run: |
-          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
-            sudo setfacl -m "u:$(id -un):rw" /dev/kvm 2>/dev/null || sudo chmod 666 /dev/kvm
-          fi
-          cargo run -- test-invoke --vmm firecracker --no-build
-          cargo run -- test-gateway --vmm firecracker --no-build
-          cargo run -- invoke hash --vmm firecracker --data "Ember Firecracker ephemeral sandbox" --no-build
+          cargo build
+          sudo ./target/debug/cargo-unikernel test-invoke --vmm firecracker --no-build
+          sudo ./target/debug/cargo-unikernel test-gateway --vmm firecracker --no-build
+          sudo ./target/debug/cargo-unikernel invoke hash --vmm firecracker --data "Ember Firecracker ephemeral sandbox" --no-build
