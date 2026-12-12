@@ -470,6 +470,7 @@ fn build_kernel_inner(
 fn build_single_wasm_guest(
     root: &Path,
     crate_dir: &str,
+    target: &str,
     artifact_stem: &str,
     asset_name: &str,
     log_to_stderr: bool,
@@ -478,7 +479,7 @@ fn build_single_wasm_guest(
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let status = Command::new(cargo)
         .current_dir(&guest_dir)
-        .args(["build", "--release", "--target", "wasm32-unknown-unknown"])
+        .args(["build", "--release", "--target", target])
         .status()
         .unwrap_or_else(|e| panic!("failed to invoke cargo build for {crate_dir} guest: {e}"));
     if !status.success() {
@@ -487,7 +488,7 @@ fn build_single_wasm_guest(
 
     let built_wasm = guest_dir
         .join("target")
-        .join("wasm32-unknown-unknown")
+        .join(target)
         .join("release")
         .join(format!("{artifact_stem}.wasm"));
     let dst_wasm = root.join("assets").join(asset_name);
@@ -506,13 +507,13 @@ fn build_single_wasm_guest(
         .len();
     if log_to_stderr {
         eprintln!(
-            "WASM guest ready (wasm32-unknown-unknown): {} ({} bytes)",
+            "WASM guest ready ({target}): {} ({} bytes)",
             dst_wasm.display(),
             size
         );
     } else {
         println!(
-            "WASM guest ready (wasm32-unknown-unknown): {} ({} bytes)",
+            "WASM guest ready ({target}): {} ({} bytes)",
             dst_wasm.display(),
             size
         );
@@ -525,11 +526,38 @@ fn build_wasm_guest(root: &Path) -> PathBuf {
 }
 
 fn build_wasm_guest_inner(root: &Path, log_to_stderr: bool) -> PathBuf {
-    let handler =
-        build_single_wasm_guest(root, "hello-wasm", "hello_wasm", "handler.wasm", log_to_stderr);
-    let _hash = build_single_wasm_guest(root, "hash-wasm", "hash_wasm", "hash.wasm", log_to_stderr);
-    let _config =
-        build_single_wasm_guest(root, "config-wasm", "config_wasm", "config.wasm", log_to_stderr);
+    let handler = build_single_wasm_guest(
+        root,
+        "hello-wasm",
+        "wasm32-unknown-unknown",
+        "hello_wasm",
+        "handler.wasm",
+        log_to_stderr,
+    );
+    let _hash = build_single_wasm_guest(
+        root,
+        "hash-wasm",
+        "wasm32-unknown-unknown",
+        "hash_wasm",
+        "hash.wasm",
+        log_to_stderr,
+    );
+    let _config = build_single_wasm_guest(
+        root,
+        "config-wasm",
+        "wasm32-unknown-unknown",
+        "config_wasm",
+        "config.wasm",
+        log_to_stderr,
+    );
+    let _wasi = build_single_wasm_guest(
+        root,
+        "wasi-echo",
+        "wasm32-wasip1",
+        "wasi-echo",
+        "wasi-echo.wasm",
+        log_to_stderr,
+    );
     handler
 }
 
@@ -1146,6 +1174,10 @@ fn run_benchmark(
         .expect("GET /fn/config?asset=/handler.wasm failed");
     let fn_config_post_resp =
         http_post(port, "/fn/config", b"/about.txt").expect("POST /fn/config failed");
+    let fn_wasi_get_resp =
+        http_get(port, "/fn/wasi-echo?hello=wasi").expect("GET /fn/wasi-echo?hello=wasi failed");
+    let fn_wasi_post_resp = http_post(port, "/fn/wasi-echo", b"hello standard rust wasi")
+        .expect("POST /fn/wasi-echo failed");
     let fn_missing_resp = http_get(port, "/fn/missing").expect("GET /fn/missing failed");
     let wasm_trap_resp = http_get(port, "/wasm/trap").expect("GET /wasm/trap failed");
     let post_trap_health = http_get(port, "/health").expect("GET /health after trap failed");
@@ -1232,10 +1264,11 @@ fn run_benchmark(
     let (fn_list_hdr, fn_list_body) = split_response(&fn_list_resp);
     assert!(
         fn_list_hdr.starts_with("HTTP/1.1 200 OK")
-            && fn_list_body.contains("\"count\":3")
+            && fn_list_body.contains("\"count\":4")
             && fn_list_body.contains("\"name\":\"handler\"")
             && fn_list_body.contains("\"name\":\"hash\"")
-            && fn_list_body.contains("\"name\":\"config\""),
+            && fn_list_body.contains("\"name\":\"config\"")
+            && fn_list_body.contains("\"name\":\"wasi-echo\""),
         "unexpected GET /fn response: {fn_list_resp:?}"
     );
     let expected_fnv1a = {
@@ -1296,6 +1329,22 @@ fn run_benchmark(
             && fn_cfg_post_body.contains("\"bytes\":108"),
         "unexpected POST /fn/config response: {fn_config_post_resp:?}"
     );
+    let (fn_wasi_get_hdr, fn_wasi_get_body) = split_response(&fn_wasi_get_resp);
+    assert!(
+        fn_wasi_get_hdr.starts_with("HTTP/1.1 200 OK")
+            && fn_wasi_get_body.contains("\"guest\":\"wasi-echo\"")
+            && fn_wasi_get_body.contains("\"abi\":\"wasi_snapshot_preview1\"")
+            && fn_wasi_get_body.contains("\"arg1\":\"hello=wasi\""),
+        "unexpected GET /fn/wasi-echo?hello=wasi response: {fn_wasi_get_resp:?}"
+    );
+    let (fn_wasi_post_hdr, fn_wasi_post_body) = split_response(&fn_wasi_post_resp);
+    assert!(
+        fn_wasi_post_hdr.starts_with("HTTP/1.1 200 OK")
+            && fn_wasi_post_body.contains("\"guest\":\"wasi-echo\"")
+            && fn_wasi_post_body.contains("\"stdin_bytes\":24")
+            && fn_wasi_post_body.contains("\"upper\":\"HELLO STANDARD RUST WASI\""),
+        "unexpected POST /fn/wasi-echo response: {fn_wasi_post_resp:?}"
+    );
     let (fn_miss_hdr, fn_miss_body) = split_response(&fn_missing_resp);
     assert!(
         fn_miss_hdr.starts_with("HTTP/1.1 404 Not Found")
@@ -1332,8 +1381,8 @@ fn run_benchmark(
             && prom_body.contains("ember_rng_calls_total")
             && prom_body.contains(&expected_prom_initfs)
             && prom_body.contains("ember_wasm_compile_us")
-            && prom_body.contains("ember_wasm_invocations_total 7")
-            && prom_body.contains("ember_wasm_functions 3")
+            && prom_body.contains("ember_wasm_invocations_total 9")
+            && prom_body.contains("ember_wasm_functions 4")
             && prom_body.contains("ember_wasm_traps_total 1")
             && prom_body.contains("ember_http_timeouts_total 0")
             && prom_body.contains("ember_wasm_host_calls_total"),
@@ -1426,6 +1475,11 @@ fn run_benchmark(
         fn_cfg_blk_body.trim(),
         fn_cfg_post_body.trim()
     );
+    println!(
+        "WASI ECHO:    GET /fn/wasi-echo?hello=wasi -> {}, POST /fn/wasi-echo -> {}",
+        fn_wasi_get_body.trim(),
+        fn_wasi_post_body.trim()
+    );
     println!("WASM TRAP:    /wasm/trap -> 429 {trap_body}");
     println!("Metrics:      {metrics_body}");
     println!("\n=== /metrics/prometheus ===\n{}", prom_body.trim());
@@ -1444,9 +1498,9 @@ fn run_benchmark(
         || boot_ready_us == 0
         || wasm_compile_us == 0
         || initfs_files != expected_initfs_files as u64
-        || wasm_invocations < 7
+        || wasm_invocations < 9
         || wasm_host_calls < 2
-        || wasm_functions < 3
+        || wasm_functions < 4
         || wasm_traps < 1
         || virtio_net_irqs == 0
         || rng_bytes_generated < 56
