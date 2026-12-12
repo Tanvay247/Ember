@@ -172,3 +172,7 @@ jobs:
       - name: Verify Firecracker Snapshot & Restore (Phase 15)
         run: |
           sudo -E ./target/debug/cargo-unikernel test-snapshot --no-build
+
+      - name: Verify Dynamic WASM/WASI Sandbox & Warm Pool (Phase 16)
+        run: |
+          sudo -E ./target/debug/cargo-unikernel test-sandbox --vmm firecracker --no-build

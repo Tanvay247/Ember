@@ -16,7 +16,7 @@ Unlike a general-purpose desktop OS, a **unikernel** compiles the kernel and run
 flowchart TB
     subgraph Control["Host & Control Plane (cargo-unikernel CLI)"]
         direction LR
-        CLI["invoke CLI & serve-ephemeral Gateway<br/>Per-request VM isolation, /gateway/health & /gateway/metrics"]
+        CLI["invoke CLI & serve-ephemeral Gateway<br/>Per-request VM isolation, POST /run, warm pool, bearer auth"]
         VMM["--vmm qemu (macOS/Linux TCG dev)<br/>--vmm firecracker (Linux/KVM prod, single-TAP lock)"]
         CLI --> VMM
     end
@@ -88,6 +88,7 @@ This works on Apple Silicon Macs, Intel Macs, and standard Linux laptops using Q
   ```sh
   cargo run -- test-invoke
   cargo run -- test-gateway
+  cargo run -- test-sandbox
   ```
 
 ### 2. Run on Linux + AWS Firecracker (Hardware Virtualization)
@@ -139,7 +140,7 @@ For native cloud microVM speed (without software emulation), you can boot Ember 
 * **Dynamic PVH Command-Line Config & `smoltcp` Networking:** [`kernel/src/config.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/config.rs) parses standard Firecracker/Linux `ip=<client>::<gw>:<netmask>::eth0:off` plus `ember.ip=`, `ember.gw=`, and `ember.port=` flags from the PVH command line (defaulting to `10.0.2.15/24`, `10.0.2.2`, port `80`). `ZeroCopyNetDriver` connects `VirtIONetRaw` + `PacketPool` straight into `smoltcp`, pre-posts all 32 RX DMA slots, reclaims completed TX slots lock-free, tracks RX/TX packet & byte counters (`net::stats()`), and verifies 3/3 live ICMP echo replies with `dma_bounce_copies == 0`.
 * **Cooperative `async/await` Executor, Tickless `sti; hlt` Idle Sleep & Monotonic Timer:** Implements a custom zero-allocation-on-wake intrusive FIFO executor (`Task` nodes linked directly via `RawWakerVTable` and `NonNull<Task>`, with zero external async crates) paired with an `_rdtsc()` monotonic clock (`time::sleep_ms`, `time::poll_timers`, and `executor::yield_now`). After a short adaptive spin window (`64` turns), idle loops arm the tickless one-shot LAPIC timer from `min(time::next_timer_delay_us(), net::poll_delay_us())`, re-check pending IRQs/tasks with `IF=0`, and enter atomic `sti; hlt` sleep (`idle_halts`, `idle_halt_us`) — dropping idle QEMU CPU usage to `< 1%` while keeping burst HTTP throughput at `~12k req/s`.
 * **Observable Async HTTP/1.1 Server (Keep-Alive, Multi-Function WASM `/fn/<name>`, Random, Static Assets, Shutdown & Prometheus):** Logs exact boot-to-ready timing (`[BOOT] Cold-start ready in ...ms`) and runs 4 concurrent async workers on the configured HTTP port. Supports `Connection: keep-alive` and `Connection: close`, zero-allocation static `GET /` and `GET /health` routes, `GET /random` (16-byte hardware RNG hex JSON), `GET /fn` (JSON function registry + per-function telemetry), `GET /fn/<name>` & `POST /fn/<name>` (`404 Not Found` JSON for unknown functions), backward-compatible `GET /wasm`, `POST /wasm`, `GET /wasm/trap` (delegating to `"handler"`), `GET /static/<filename>`, `POST /shutdown` (`403 Forbidden` by default unless `ember.shutdown=1` is passed), `X-Request-Id` tracing on dynamic responses, `GET /metrics` (JSON including `wasm_functions`, `rng_source`, `rng_bytes_generated`, `ip`, `gateway`, `http_port`, `allow_shutdown`, and `panic_reboot`), and `GET /metrics/prometheus` (`text/plain; version=0.0.4`).
-* **`cargo-unikernel` CLI & Firecracker Deployment Bundle (`tools/cargo-unikernel`):** Zero-dependency host CLI supporting `build`, `build-guest`, `run`, `bench`, `package`, `test-guard-page`, `test-wx`, `test-idle`, `test-config`, `test-shutdown`, `test-timeouts`, `invoke`, `test-invoke`, `serve-ephemeral`, `test-gateway`, `snapshot-create`, and `test-snapshot`. Automatically compiles `guests/hello-wasm` (`assets/handler.wasm`), `guests/hash-wasm` (`assets/hash.wasm`), `guests/config-wasm` (`assets/config.wasm`), and `guests/wasi-echo` (`assets/wasi-echo.wasm` on `wasm32-wasip1`), packs `assets/` into `EMBERFS1` (`initfs.img`), boots QEMU `-M microvm` or Firecracker `--vmm firecracker`, verifies tickless `sti; hlt` idle residency, dynamic PVH networking, hardware entropy, `/fn/*` (including WASI `wasi-echo`), Slowloris timeouts, `POST /shutdown`/`panic=1` self-exit, and Firecracker API snapshot/restore cloning (`vmstate.snap` + `mem.snap`), benchmarks 200 concurrent HTTP/1.1 requests + WASM/WASI routes, and packages `dist/`.
+* **`cargo-unikernel` CLI & Firecracker Deployment Bundle (`tools/cargo-unikernel`):** Zero-dependency host CLI supporting `build`, `build-guest`, `run`, `bench`, `package`, `test-guard-page`, `test-wx`, `test-idle`, `test-config`, `test-shutdown`, `test-timeouts`, `invoke`, `test-invoke`, `serve-ephemeral` (with `POST /run` dynamic uploads, `--warm-pool`, `--auth-token`, `--max-concurrency`), `test-gateway`, `test-sandbox`, `snapshot-create`, and `test-snapshot`. Automatically compiles `guests/hello-wasm` (`assets/handler.wasm`), `guests/hash-wasm` (`assets/hash.wasm`), `guests/config-wasm` (`assets/config.wasm`), and `guests/wasi-echo` (`assets/wasi-echo.wasm` on `wasm32-wasip1`), packs `assets/` into `EMBERFS1` (`initfs.img`), boots QEMU `-M microvm` or Firecracker `--vmm firecracker`, verifies tickless `sti; hlt` idle residency, dynamic PVH networking, hardware entropy, `/fn/*` (including WASI `wasi-echo`), dynamic arbitrary `.wasm`/WASI execution (`POST /run`), Slowloris timeouts, `POST /shutdown`/`panic=1` self-exit, and Firecracker API snapshot/restore cloning (`vmstate.snap` + `mem.snap`), benchmarks 200 concurrent HTTP/1.1 requests + WASM/WASI routes, and packages `dist/`.
 
 ---
 
@@ -294,21 +295,23 @@ Run from the repository root:
   ```sh
   cargo run -- test-invoke
   ```
-* **Start the Ephemeral MicroVM HTTP Gateway (`serve-ephemeral` — boots a fresh isolated VM per request and shuts it down cleanly after answering):**
+* **Start the Ephemeral MicroVM HTTP Gateway (`serve-ephemeral` — boots a fresh isolated VM per request, supports dynamic `POST /run` `.wasm`/WASI uploads, single-use `--warm-pool`, `--auth-token`, and `--max-concurrency`):**
   ```sh
-  cargo run -- serve-ephemeral --port 8080 --no-build
+  cargo run -- serve-ephemeral --port 8080 --warm-pool 1 --auth-token my-secret --max-concurrency 4 --no-build
   ```
   From another terminal:
   ```sh
   curl -s http://127.0.0.1:8080/gateway/health
-  curl -i -X POST -d "hello gateway sandbox" http://127.0.0.1:8080/fn/hash
+  curl -i -H "Authorization: Bearer my-secret" -X POST -d "hello gateway sandbox" http://127.0.0.1:8080/fn/hash
+  curl -i -H "Authorization: Bearer my-secret" -H "X-Ember-Input: dynamic hello" --data-binary @assets/wasi-echo.wasm http://127.0.0.1:8080/run
   curl -s http://127.0.0.1:8080/gateway/metrics
   ```
-  Run the automated 6-request gateway verification suite:
+  Run the automated gateway and dynamic sandbox verification suites:
   ```sh
   cargo run -- test-gateway
+  cargo run -- test-sandbox
   ```
-  *(On an `x86_64` Linux host with `/dev/kvm`, `firecracker`, and `tap0`, pass `--vmm firecracker` to `invoke`, `serve-ephemeral`, `test-invoke`, or `test-gateway`—optionally with `--tap`, `--guest-ip`, `--guest-gw`, or `--firecracker-bin`—to boot real AWS Firecracker microVMs instead of QEMU.)*
+  *(On an `x86_64` Linux host with `/dev/kvm`, `firecracker`, and `tap0`, pass `--vmm firecracker` to `invoke`, `serve-ephemeral`, `test-invoke`, `test-gateway`, or `test-sandbox`—optionally with `--tap`, `--guest-ip`, `--guest-gw`, or `--firecracker-bin`—to boot real AWS Firecracker microVMs instead of QEMU.)*
 * **Create and verify AWS Firecracker full memory/vCPU snapshots (Linux/KVM host with `firecracker` and `tap0`):**
   ```sh
   # Boot once, pause via Firecracker Unix API, and emit vmstate.snap + mem.snap + initfs.img
@@ -509,6 +512,7 @@ PASS: Tickless sti;hlt idle sleep verified (99.3% guest halted, host CPU 0.7%, i
 - [x] **Stage 6A — KVM `pvclock` TSC Calibration & HTTP Slowloris/Idle Timeouts:** Adds zero-wait KVM paravirt clock (`MSR_KVM_SYSTEM_TIME_NEW = 0x4b564d01`) calibration in [`kernel/src/time.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/time.rs) (`source=kvm-pvclock` under KVM, `source=fallback` under QEMU TCG), configurable `ember.http_timeout_ms=` (`default 2000 ms`) in [`kernel/src/config.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/config.rs), waker-driven `AsyncTcpSocket::read_until_deadline` / `read_with_timeout` in [`kernel/src/net.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/net.rs), Slowloris `408 Request Timeout` + silent keep-alive idle reclamation + `http_timeouts` / `ember_http_timeouts_total` telemetry in [`kernel/src/http.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/http.rs), and automated verification via `cargo run -- test-timeouts`.
 - [x] **Phase 14B — Minimal WASI Preview 1 (`wasm32-wasip1`) Support:** **Verified on macOS QEMU & AWS Firecracker KVM** (`9/9` isolated Firecracker KVM microVMs exited cleanly with `vm_exit=0` and `0` kills; `invoke wasi-echo --vmm firecracker` `200 OK` in `123.8 ms`). Adds `"wasm32-wasip1"` to [`rust-toolchain.toml`](file:///Users/tanvayturankar/Desktop/Ember/rust-toolchain.toml), implements a zero-external-crate `wasi_snapshot_preview1` shim in [`kernel/src/wasm.rs`](file:///Users/tanvayturankar/Desktop/Ember/kernel/src/wasm.rs) (`fd_write`, `fd_read`, `fd_fdstat_get`, `fd_prestat_get`, `fd_prestat_dir_name`, `fd_close`, `fd_seek`, `args_sizes_get`, `args_get`, `environ_sizes_get`, `environ_get`, `clock_time_get`, `random_get` backed by `virtio-rng`, `proc_exit`, `sched_yield`), auto-detects `_start` WASI modules (`512 KiB` memory cap, `500k` fuel cap) alongside Ember native guests (`128 KiB` / `100k`), adds standard-library [`guests/wasi-echo/`](file:///Users/tanvayturankar/Desktop/Ember/guests/wasi-echo) (`assets/wasi-echo.wasm`, `/fn/wasi-echo`), and achieves `1019.7 KiB` ELF size with `9.145 ms` QEMU TCG cold-start (`10,912.3 req/s`).
 - [x] **Phase 15 — AWS Firecracker Snapshot & Restore (`snapshot-create`, `test-snapshot`):** Implements a zero-dependency Unix-domain socket HTTP/1.1 client (`std::os::unix::net::UnixStream`) in [`tools/cargo-unikernel/src/main.rs`](file:///Users/tanvayturankar/Desktop/Ember/tools/cargo-unikernel/src/main.rs), `snapshot-create` (boots via Firecracker API, stages `initfs.img`, pauses via `PATCH /vm`, writes Full `vmstate.snap` + `mem.snap` + `snapshot-manifest.json`), and `test-snapshot` (restores Clone A and Clone B from the same snapshot, verifying `virtio-rng` entropy divergence, CoW `requests_served` isolation, WASI `/fn/wasi-echo`, `dma_bounce_copies == 0`, and clean `POST /shutdown` `vm_exit=0`), wired into [`.github/workflows/firecracker-bench.yml`](file:///Users/tanvayturankar/Desktop/Ember/.github/workflows/firecracker-bench.yml).
+- [x] **Phase 16 — Dynamic `.wasm`/WASI Sandbox (`POST /run`), Single-Use Warm Pool & Gateway Hardening:** Adds `pack_single_wasm_initfs()` (`/user.wasm` isolation, `512 KiB` limit, `\0asm\x01\0\0\0` validation), `POST /run` (`X-Ember-Input`, query forwarding, `X-Ember-Dynamic: true`), single-use `--warm-pool <N>` pre-warm/replenish (`X-Ember-Warm-Hit: true`), `--auth-token` / `EMBER_AUTH_TOKEN` constant-time Bearer enforcement (`401`), `--max-concurrency <N>` CAS guard (`429`), zero-zombie `SIGINT`/`SIGTERM` teardown, expanded `/gateway/metrics`, and `test-sandbox` (verified on local QEMU and wired into [`.github/workflows/firecracker-bench.yml`](file:///Users/tanvayturankar/Desktop/Ember/.github/workflows/firecracker-bench.yml) without changing the `1019.7 KiB` kernel ELF).
 
 ## Next Milestones
 

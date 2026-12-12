@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -5,8 +6,8 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const SECTOR_SIZE: usize = 512;
@@ -16,6 +17,12 @@ const MAX_INITFS_FILES: usize = 16;
 const DIR_ENTRY_SIZE: usize = 64;
 const DIR_NAME_LEN: usize = 48;
 const DATA_START_OFFSET: usize = 3 * SECTOR_SIZE;
+const MAX_DYNAMIC_WASM_BYTES: usize = 512 * 1024;
+const WASM_MAGIC_HEADER: &[u8; 8] = b"\x00asm\x01\x00\x00\x00";
+const MAX_QEMU_WARM_POOL: usize = 4;
+const MAX_FC_WARM_POOL: usize = 1;
+const DEFAULT_QEMU_MAX_CONCURRENCY: usize = 4;
+const DEFAULT_FC_MAX_CONCURRENCY: usize = 1;
 
 const DEFAULT_PORT: u16 = 8080;
 const DEFAULT_ASSETS: &str = "assets";
@@ -116,8 +123,20 @@ enum Subcommand {
         guest_ip: Option<String>,
         guest_gw: Option<String>,
         firecracker_bin: Option<PathBuf>,
+        warm_pool: usize,
+        auth_token: Option<String>,
+        max_concurrency: Option<usize>,
     },
     TestGateway {
+        no_build: bool,
+        assets: PathBuf,
+        vmm: VmmBackend,
+        tap: String,
+        guest_ip: Option<String>,
+        guest_gw: Option<String>,
+        firecracker_bin: Option<PathBuf>,
+    },
+    TestSandbox {
         no_build: bool,
         assets: PathBuf,
         vmm: VmmBackend,
@@ -588,6 +607,92 @@ fn build_wasm_guest_inner(root: &Path, log_to_stderr: bool) -> PathBuf {
     handler
 }
 
+fn build_initfs_image(files: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
+    if files.len() > MAX_INITFS_FILES {
+        return Err(format!(
+            "too many assets ({}), max is {}",
+            files.len(),
+            MAX_INITFS_FILES
+        ));
+    }
+
+    let mut image = vec![0u8; DATA_START_OFFSET];
+    for (idx, (name, data)) in files.iter().enumerate() {
+        if name.len() >= DIR_NAME_LEN {
+            return Err(format!(
+                "asset filename '{}' exceeds {} bytes",
+                name,
+                DIR_NAME_LEN - 1
+            ));
+        }
+        let offset = image.len();
+        let size = data.len();
+        let padded_len = if size == 0 {
+            0
+        } else {
+            align_up(size, SECTOR_SIZE)
+        };
+        image.extend_from_slice(data);
+        image.resize(offset + padded_len, 0);
+
+        let entry_start = SECTOR_SIZE + idx * DIR_ENTRY_SIZE;
+        image[entry_start..entry_start + name.len()].copy_from_slice(name.as_bytes());
+        image[entry_start + 48..entry_start + 52]
+            .copy_from_slice(&(offset as u32).to_le_bytes());
+        image[entry_start + 52..entry_start + 56]
+            .copy_from_slice(&(size as u32).to_le_bytes());
+        // flags (offset 56..60) = 0 (read-only), reserved (60..64) = 0
+    }
+
+    let total_bytes = image.len() as u32;
+    image[0..8].copy_from_slice(EMBERFS_MAGIC);
+    image[8..12].copy_from_slice(&EMBERFS_VERSION.to_le_bytes());
+    image[12..16].copy_from_slice(&(files.len() as u32).to_le_bytes());
+    image[16..20].copy_from_slice(&total_bytes.to_le_bytes());
+    Ok(image)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct WasmValidationError {
+    status: u16,
+    body_json: String,
+}
+
+fn validate_dynamic_wasm_upload(bytes: &[u8]) -> Result<(), WasmValidationError> {
+    if bytes.is_empty() {
+        return Err(WasmValidationError {
+            status: 400,
+            body_json: "{\"error\":\"empty_wasm_payload\"}\n".to_string(),
+        });
+    }
+    if bytes.len() > MAX_DYNAMIC_WASM_BYTES {
+        return Err(WasmValidationError {
+            status: 413,
+            body_json: format!(
+                "{{\"error\":\"wasm_payload_too_large\",\"max_bytes\":{MAX_DYNAMIC_WASM_BYTES}}}\n"
+            ),
+        });
+    }
+    if bytes.len() < WASM_MAGIC_HEADER.len() || &bytes[..8] != WASM_MAGIC_HEADER {
+        return Err(WasmValidationError {
+            status: 400,
+            body_json: "{\"error\":\"invalid_wasm_magic\"}\n".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Packs an untrusted single-function `EMBERFS1` disk image containing only `/user.wasm`.
+fn pack_single_wasm_initfs(wasm_bytes: &[u8], out_path: &Path) -> Result<(), String> {
+    let image = build_initfs_image(&[("user.wasm", wasm_bytes)])?;
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create output directory {}: {e}", parent.display()))?;
+    }
+    fs::write(out_path, &image)
+        .map_err(|e| format!("failed to write {}: {e}", out_path.display()))
+}
+
 fn pack_initfs(assets_dir: &Path, out_img: &Path) -> Vec<(String, usize)> {
     pack_initfs_inner(assets_dir, out_img, false)
 }
@@ -631,43 +736,15 @@ fn pack_initfs_inner(
     }
 
     files.sort_by(|a, b| a.0.cmp(&b.0));
-    assert!(
-        files.len() <= MAX_INITFS_FILES,
-        "too many assets ({}), max is {}",
-        files.len(),
-        MAX_INITFS_FILES
-    );
-
-    let mut image = vec![0u8; DATA_START_OFFSET];
-    let mut manifest = Vec::with_capacity(files.len());
-
-    for (idx, (name, data)) in files.iter().enumerate() {
-        let offset = image.len();
-        let size = data.len();
-        let padded_len = if size == 0 {
-            0
-        } else {
-            align_up(size, SECTOR_SIZE)
-        };
-        image.extend_from_slice(data);
-        image.resize(offset + padded_len, 0);
-
-        let entry_start = SECTOR_SIZE + idx * DIR_ENTRY_SIZE;
-        image[entry_start..entry_start + name.len()].copy_from_slice(name.as_bytes());
-        image[entry_start + 48..entry_start + 52]
-            .copy_from_slice(&(offset as u32).to_le_bytes());
-        image[entry_start + 52..entry_start + 56]
-            .copy_from_slice(&(size as u32).to_le_bytes());
-        // flags (offset 56..60) = 0 (read-only), reserved (60..64) = 0
-
-        manifest.push((name.clone(), size));
-    }
-
-    let total_bytes = image.len() as u32;
-    image[0..8].copy_from_slice(EMBERFS_MAGIC);
-    image[8..12].copy_from_slice(&EMBERFS_VERSION.to_le_bytes());
-    image[12..16].copy_from_slice(&(files.len() as u32).to_le_bytes());
-    image[16..20].copy_from_slice(&total_bytes.to_le_bytes());
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let image = build_initfs_image(&refs).unwrap_or_else(|e| panic!("{e}"));
+    let manifest: Vec<(String, usize)> = files
+        .into_iter()
+        .map(|(name, data)| (name, data.len()))
+        .collect();
 
     if let Some(parent) = out_img.parent() {
         fs::create_dir_all(parent).expect("failed to create output directory for initfs image");
@@ -800,13 +877,14 @@ fn parse_header_value<'a>(headers: &'a str, target_name: &str) -> Option<&'a str
     })
 }
 
-fn http_send_on_stream_raw_host(
+fn http_send_on_stream_with_headers_raw_host(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
     host: &str,
     port: u16,
     method: &str,
     path: &str,
+    extra_headers: &[(&str, &str)],
     body: &[u8],
     close: bool,
 ) -> Result<(String, Vec<u8>), String> {
@@ -816,14 +894,17 @@ fn http_send_on_stream_raw_host(
     } else {
         format!("{host}:{port}")
     };
-    let req_headers = if body.is_empty() && method == "GET" {
-        format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: {conn}\r\n\r\n")
-    } else {
-        format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
-            body.len()
-        )
-    };
+    let mut req_headers = format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\n");
+    for (name, val) in extra_headers {
+        req_headers.push_str(name);
+        req_headers.push_str(": ");
+        req_headers.push_str(val);
+        req_headers.push_str("\r\n");
+    }
+    if !body.is_empty() || method != "GET" {
+        req_headers.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req_headers.push_str(&format!("Connection: {conn}\r\n\r\n"));
     stream
         .write_all(req_headers.as_bytes())
         .map_err(|e| format!("write headers failed: {e}"))?;
@@ -884,6 +965,29 @@ fn http_send_on_stream_raw_host(
     Ok((headers, body_bytes))
 }
 
+fn http_send_on_stream_raw_host(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    close: bool,
+) -> Result<(String, Vec<u8>), String> {
+    http_send_on_stream_with_headers_raw_host(
+        stream,
+        buf,
+        host,
+        port,
+        method,
+        path,
+        &[],
+        body,
+        close,
+    )
+}
+
 fn http_send_on_stream(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
@@ -900,6 +1004,31 @@ fn http_send_on_stream(
     Ok(combined)
 }
 
+fn http_raw_request_with_headers_addr(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    connect_timeout: Option<Duration>,
+    read_timeout: Duration,
+) -> Result<(String, Vec<u8>), String> {
+    let mut stream = open_tcp_stream(host, port, connect_timeout, read_timeout)?;
+    let mut buf = Vec::new();
+    http_send_on_stream_with_headers_raw_host(
+        &mut stream,
+        &mut buf,
+        host,
+        port,
+        method,
+        path,
+        extra_headers,
+        body,
+        true,
+    )
+}
+
 fn http_raw_request_addr(
     host: &str,
     port: u16,
@@ -909,9 +1038,35 @@ fn http_raw_request_addr(
     connect_timeout: Option<Duration>,
     read_timeout: Duration,
 ) -> Result<(String, Vec<u8>), String> {
-    let mut stream = open_tcp_stream(host, port, connect_timeout, read_timeout)?;
-    let mut buf = Vec::new();
-    http_send_on_stream_raw_host(&mut stream, &mut buf, host, port, method, path, body, true)
+    http_raw_request_with_headers_addr(
+        host,
+        port,
+        method,
+        path,
+        &[],
+        body,
+        connect_timeout,
+        read_timeout,
+    )
+}
+
+fn http_raw_request_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<(String, Vec<u8>), String> {
+    http_raw_request_with_headers_addr(
+        "127.0.0.1",
+        port,
+        method,
+        path,
+        extra_headers,
+        body,
+        None,
+        Duration::from_secs(15),
+    )
 }
 
 fn http_raw_request(
@@ -920,15 +1075,7 @@ fn http_raw_request(
     path: &str,
     body: &[u8],
 ) -> Result<(String, Vec<u8>), String> {
-    http_raw_request_addr(
-        "127.0.0.1",
-        port,
-        method,
-        path,
-        body,
-        None,
-        Duration::from_secs(5),
-    )
+    http_raw_request_with_headers(port, method, path, &[], body)
 }
 
 fn http_request_on_stream(
@@ -1026,18 +1173,14 @@ fn spawn_and_wait_http_ready_with_append(
     spawn_and_wait_http_ready_inner(kernel_elf, initfs_img, port, append, net, true)
 }
 
-fn spawn_and_wait_http_ready_inner(
+fn try_spawn_and_wait_http_ready_inner(
     kernel_elf: &Path,
     initfs_img: &Path,
     port: u16,
     append: &str,
     net: Option<&NetworkSpec>,
     inherit_stderr: bool,
-) -> (
-    std::process::Child,
-    Vec<String>,
-    std::thread::JoinHandle<String>,
-) {
+) -> Result<(std::process::Child, Vec<String>, std::thread::JoinHandle<String>), String> {
     let mut cmd = spawn_qemu_args_with_net(kernel_elf, initfs_img, port, append, net);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1046,7 +1189,9 @@ fn spawn_and_wait_http_ready_inner(
         } else {
             Stdio::null()
         });
-    let mut child = cmd.spawn().expect("failed to launch qemu-system-x86_64");
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to launch qemu-system-x86_64: {e}"))?;
 
     let stdout = child.stdout.take().expect("failed to capture QEMU stdout");
     let mut reader = BufReader::new(stdout);
@@ -1076,7 +1221,7 @@ fn spawn_and_wait_http_ready_inner(
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("error reading QEMU startup output: {err}");
+                return Err(format!("error reading QEMU startup output: {err}"));
             }
         }
     }
@@ -1084,10 +1229,8 @@ fn spawn_and_wait_http_ready_inner(
     if !server_ready {
         let _ = child.kill();
         let _ = child.wait();
-        for l in &startup_log {
-            println!("{l}");
-        }
-        panic!("QEMU exited before HTTP server became ready");
+        let tail = startup_log.join("\n");
+        return Err(format!("QEMU exited before HTTP server became ready:\n{tail}"));
     }
 
     let drain_handle = std::thread::spawn(move || {
@@ -1096,7 +1239,23 @@ fn spawn_and_wait_http_ready_inner(
         drained
     });
 
-    (child, startup_log, drain_handle)
+    Ok((child, startup_log, drain_handle))
+}
+
+fn spawn_and_wait_http_ready_inner(
+    kernel_elf: &Path,
+    initfs_img: &Path,
+    port: u16,
+    append: &str,
+    net: Option<&NetworkSpec>,
+    inherit_stderr: bool,
+) -> (
+    std::process::Child,
+    Vec<String>,
+    std::thread::JoinHandle<String>,
+) {
+    try_spawn_and_wait_http_ready_inner(kernel_elf, initfs_img, port, append, net, inherit_stderr)
+        .unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn run_benchmark(
@@ -2745,30 +2904,25 @@ fn spawn_firecracker_and_wait_http_ready(
     })
 }
 
-fn invoke_ephemeral_vm(
+fn boot_ephemeral_vm(
     kernel_elf: &Path,
     initfs_img: &Path,
     cfg: &EphemeralVmmConfig,
     fc_bin: Option<&Path>,
-    method: &str,
-    route: &str,
-    req_body: &[u8],
     verbose: bool,
-) -> Result<EphemeralInvokeResult, String> {
-    let total_start = Instant::now();
+) -> Result<(RunningEphemeralVm, f64), String> {
     let boot_start = Instant::now();
-
-    let mut vm = match cfg.vmm {
+    let vm = match cfg.vmm {
         VmmBackend::Qemu => {
             let port = alloc_ephemeral_port();
-            let (child, startup_lines, stdout_drain) = spawn_and_wait_http_ready_inner(
+            let (child, startup_lines, stdout_drain) = try_spawn_and_wait_http_ready_inner(
                 kernel_elf,
                 initfs_img,
                 port,
                 "console=ttyS0 reboot=k panic=1 ember.shutdown=1",
                 None,
                 verbose,
-            );
+            )?;
             RunningEphemeralVm {
                 child,
                 host: "127.0.0.1".to_string(),
@@ -2785,20 +2939,12 @@ fn invoke_ephemeral_vm(
         }
     };
     let boot_ms = boot_start.elapsed().as_secs_f64() * 1000.0;
+    Ok((vm, boot_ms))
+}
 
-    let exec_start = Instant::now();
-    let exec_resp = http_raw_request_addr(
-        &vm.host,
-        vm.port,
-        method,
-        route,
-        req_body,
-        None,
-        Duration::from_secs(5),
-    );
-    let exec_ms = exec_start.elapsed().as_secs_f64() * 1000.0;
-
-    // Always tear down the microVM cleanly, even if the guest invocation returned 404/500 or erred.
+fn shutdown_running_vm(
+    mut vm: RunningEphemeralVm,
+) -> Result<(Option<i32>, bool, String, f64), String> {
     let shutdown_start = Instant::now();
     let shutdown_resp = http_raw_request_addr(
         &vm.host,
@@ -2862,12 +3008,43 @@ fn invoke_ephemeral_vm(
         ));
     }
 
+    Ok((vm_exit_code, used_fallback_kill, serial_log, shutdown_ms))
+}
+
+fn shutdown_idle_vm(vm: RunningEphemeralVm) -> Result<(Option<i32>, bool), String> {
+    let (vm_exit_code, used_fallback_kill, _serial, _shutdown_ms) = shutdown_running_vm(vm)?;
+    Ok((vm_exit_code, used_fallback_kill))
+}
+
+fn execute_and_shutdown_vm(
+    vm: RunningEphemeralVm,
+    boot_ms: f64,
+    method: &str,
+    route: &str,
+    req_body: &[u8],
+) -> Result<EphemeralInvokeResult, String> {
+    let req_phase_start = Instant::now();
+    let exec_start = Instant::now();
+    let exec_resp = http_raw_request_addr(
+        &vm.host,
+        vm.port,
+        method,
+        route,
+        req_body,
+        None,
+        Duration::from_secs(10),
+    );
+    let exec_ms = exec_start.elapsed().as_secs_f64() * 1000.0;
+
+    // Always tear down the microVM cleanly, even if the guest invocation returned 404/500 or erred.
+    let (vm_exit_code, used_fallback_kill, serial_log, shutdown_ms) = shutdown_running_vm(vm)?;
+
     let (hdr, body) = exec_resp?;
     let status_code = parse_http_status_code(&hdr);
     let content_type = parse_header_value(&hdr, "content-type")
         .unwrap_or("application/json")
         .to_string();
-    let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+    let total_ms = boot_ms + req_phase_start.elapsed().as_secs_f64() * 1000.0;
 
     Ok(EphemeralInvokeResult {
         route: route.to_string(),
@@ -2882,6 +3059,20 @@ fn invoke_ephemeral_vm(
         used_fallback_kill,
         serial_log,
     })
+}
+
+fn invoke_ephemeral_vm(
+    kernel_elf: &Path,
+    initfs_img: &Path,
+    cfg: &EphemeralVmmConfig,
+    fc_bin: Option<&Path>,
+    method: &str,
+    route: &str,
+    req_body: &[u8],
+    verbose: bool,
+) -> Result<EphemeralInvokeResult, String> {
+    let (vm, boot_ms) = boot_ephemeral_vm(kernel_elf, initfs_img, cfg, fc_bin, verbose)?;
+    execute_and_shutdown_vm(vm, boot_ms, method, route, req_body)
 }
 
 fn build_invoke_route(fn_name: Option<&str>, list: bool, query: Option<&str>) -> String {
@@ -3114,6 +3305,86 @@ fn run_invoke_test(root: &Path, assets_dir: &Path, no_build: bool, cfg: &Ephemer
     );
 }
 
+#[cfg(unix)]
+mod unix_signal {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+
+    static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn on_signal(_sig: i32) {
+        STOP_REQUESTED.store(true, Ordering::Relaxed);
+    }
+
+    extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    pub fn install() {
+        STOP_REQUESTED.store(false, Ordering::Relaxed);
+        unsafe {
+            signal(SIGINT, on_signal);
+            signal(SIGTERM, on_signal);
+        }
+    }
+
+    pub fn stop_requested() -> bool {
+        STOP_REQUESTED.load(Ordering::Relaxed)
+    }
+
+    pub fn send_sigterm(pid: u32) -> bool {
+        unsafe { kill(pid as i32, SIGTERM) == 0 }
+    }
+}
+
+#[cfg(not(unix))]
+mod unix_signal {
+    pub fn install() {}
+    pub fn stop_requested() -> bool {
+        false
+    }
+    pub fn send_sigterm(_pid: u32) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, Debug)]
+struct GatewayConfig {
+    vmm: EphemeralVmmConfig,
+    warm_pool: usize,
+    auth_token: Option<String>,
+    max_concurrency: usize,
+}
+
+impl GatewayConfig {
+    fn from_options(
+        vmm: EphemeralVmmConfig,
+        requested_warm_pool: usize,
+        auth_token: Option<String>,
+        requested_concurrency: Option<usize>,
+    ) -> Self {
+        let cap = match vmm.vmm {
+            VmmBackend::Firecracker => MAX_FC_WARM_POOL,
+            VmmBackend::Qemu => MAX_QEMU_WARM_POOL,
+        };
+        let warm_pool = requested_warm_pool.min(cap);
+        let default_concurrency = match vmm.vmm {
+            VmmBackend::Firecracker => DEFAULT_FC_MAX_CONCURRENCY,
+            VmmBackend::Qemu => DEFAULT_QEMU_MAX_CONCURRENCY,
+        };
+        let max_concurrency = requested_concurrency.unwrap_or(default_concurrency).max(1);
+        Self {
+            vmm,
+            warm_pool,
+            auth_token: auth_token.filter(|s| !s.is_empty()),
+            max_concurrency,
+        }
+    }
+}
+
 struct GatewayMetrics {
     requests_total: AtomicU64,
     vm_boots_total: AtomicU64,
@@ -3121,10 +3392,18 @@ struct GatewayMetrics {
     vm_fallback_kills_total: AtomicU64,
     total_boot_us: AtomicU64,
     total_exec_total_us: AtomicU64,
+    dynamic_runs: AtomicU64,
+    warm_pool_target: AtomicUsize,
+    warm_pool_ready: AtomicUsize,
+    warm_pool_hits: AtomicU64,
+    warm_pool_misses: AtomicU64,
+    auth_rejections: AtomicU64,
+    concurrency_rejections: AtomicU64,
+    in_flight: AtomicUsize,
 }
 
 impl GatewayMetrics {
-    fn new() -> Self {
+    fn new(warm_pool_target: usize) -> Self {
         Self {
             requests_total: AtomicU64::new(0),
             vm_boots_total: AtomicU64::new(0),
@@ -3132,6 +3411,14 @@ impl GatewayMetrics {
             vm_fallback_kills_total: AtomicU64::new(0),
             total_boot_us: AtomicU64::new(0),
             total_exec_total_us: AtomicU64::new(0),
+            dynamic_runs: AtomicU64::new(0),
+            warm_pool_target: AtomicUsize::new(warm_pool_target),
+            warm_pool_ready: AtomicUsize::new(0),
+            warm_pool_hits: AtomicU64::new(0),
+            warm_pool_misses: AtomicU64::new(0),
+            auth_rejections: AtomicU64::new(0),
+            concurrency_rejections: AtomicU64::new(0),
+            in_flight: AtomicUsize::new(0),
         }
     }
 
@@ -3156,6 +3443,13 @@ impl GatewayMetrics {
         let vm_fallback_kills_total = self.vm_fallback_kills_total.load(Ordering::Relaxed);
         let total_boot_us = self.total_boot_us.load(Ordering::Relaxed);
         let total_exec_total_us = self.total_exec_total_us.load(Ordering::Relaxed);
+        let dynamic_runs = self.dynamic_runs.load(Ordering::Relaxed);
+        let warm_pool_target = self.warm_pool_target.load(Ordering::Relaxed);
+        let warm_pool_ready = self.warm_pool_ready.load(Ordering::Relaxed);
+        let warm_pool_hits = self.warm_pool_hits.load(Ordering::Relaxed);
+        let warm_pool_misses = self.warm_pool_misses.load(Ordering::Relaxed);
+        let auth_rejections = self.auth_rejections.load(Ordering::Relaxed);
+        let concurrency_rejections = self.concurrency_rejections.load(Ordering::Relaxed);
 
         let (avg_boot_ms, avg_total_ms) = if vm_boots_total > 0 {
             (
@@ -3167,8 +3461,307 @@ impl GatewayMetrics {
         };
 
         format!(
-            "{{\"requests_total\":{requests_total},\"vm_boots_total\":{vm_boots_total},\"vm_clean_exits_total\":{vm_clean_exits_total},\"vm_fallback_kills_total\":{vm_fallback_kills_total},\"avg_boot_ms\":{avg_boot_ms:.2},\"avg_total_ms\":{avg_total_ms:.2}}}\n"
+            "{{\"requests_total\":{requests_total},\"vm_boots_total\":{vm_boots_total},\"vm_clean_exits_total\":{vm_clean_exits_total},\"vm_fallback_kills_total\":{vm_fallback_kills_total},\"avg_boot_ms\":{avg_boot_ms:.2},\"avg_total_ms\":{avg_total_ms:.2},\"dynamic_runs\":{dynamic_runs},\"warm_pool_target\":{warm_pool_target},\"warm_pool_ready\":{warm_pool_ready},\"warm_pool_hits\":{warm_pool_hits},\"warm_pool_misses\":{warm_pool_misses},\"auth_rejections\":{auth_rejections},\"concurrency_rejections\":{concurrency_rejections}}}\n"
         )
+    }
+}
+
+struct InFlightGuard<'a>(&'a AtomicUsize);
+
+impl<'a> InFlightGuard<'a> {
+    fn try_acquire(counter: &'a AtomicUsize, limit: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(counter)),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+struct WarmPoolState {
+    queue: VecDeque<RunningEphemeralVm>,
+    stopping: bool,
+    fc_busy: bool,
+}
+
+struct FcBusyGuard<'a> {
+    pool: &'a WarmPool,
+    active: bool,
+}
+
+impl<'a> FcBusyGuard<'a> {
+    fn new(pool: &'a WarmPool, active: bool) -> Self {
+        Self { pool, active }
+    }
+}
+
+impl Drop for FcBusyGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.fc_busy = false;
+            self.pool.cv.notify_all();
+        }
+    }
+}
+
+struct WarmPool {
+    kernel_elf: PathBuf,
+    initfs_img: PathBuf,
+    cfg: EphemeralVmmConfig,
+    fc_bin: Option<PathBuf>,
+    target: usize,
+    verbose: bool,
+    metrics: Arc<GatewayMetrics>,
+    state: Mutex<WarmPoolState>,
+    cv: Condvar,
+    replenisher: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl WarmPool {
+    fn new(
+        kernel_elf: PathBuf,
+        initfs_img: PathBuf,
+        cfg: EphemeralVmmConfig,
+        fc_bin: Option<PathBuf>,
+        target: usize,
+        verbose: bool,
+        metrics: Arc<GatewayMetrics>,
+    ) -> Arc<Self> {
+        let pool = Arc::new(Self {
+            kernel_elf,
+            initfs_img,
+            cfg,
+            fc_bin,
+            target,
+            verbose,
+            metrics,
+            state: Mutex::new(WarmPoolState {
+                queue: VecDeque::with_capacity(target),
+                stopping: false,
+                fc_busy: false,
+            }),
+            cv: Condvar::new(),
+            replenisher: Mutex::new(None),
+        });
+
+        if target > 0 {
+            let pool_bg = Arc::clone(&pool);
+            let handle = std::thread::spawn(move || pool_bg.replenisher_loop());
+            *pool.replenisher.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        }
+
+        pool
+    }
+
+    fn replenisher_loop(&self) {
+        let is_fc = self.cfg.vmm == VmmBackend::Firecracker;
+        loop {
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                while !st.stopping
+                    && (st.queue.len() >= self.target || (is_fc && st.fc_busy))
+                {
+                    st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                if st.stopping {
+                    break;
+                }
+                if is_fc {
+                    st.fc_busy = true;
+                }
+            }
+
+            let fc_guard = FcBusyGuard::new(self, is_fc);
+            let booted = boot_ephemeral_vm(
+                &self.kernel_elf,
+                &self.initfs_img,
+                &self.cfg,
+                self.fc_bin.as_deref(),
+                self.verbose,
+            );
+
+            match booted {
+                Ok((vm, _boot_ms)) => {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if !st.stopping && st.queue.len() < self.target {
+                        st.queue.push_back(vm);
+                        self.metrics
+                            .warm_pool_ready
+                            .store(st.queue.len(), Ordering::Relaxed);
+                        drop(st);
+                        drop(fc_guard);
+                    } else {
+                        drop(st);
+                        let _ = shutdown_idle_vm(vm);
+                        drop(fc_guard);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[ember-gateway] warm pool replenish error: {err}");
+                    drop(fc_guard);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+
+    fn run_prebundled_vm(
+        &self,
+        method: &str,
+        route: &str,
+        req_body: &[u8],
+    ) -> Result<(EphemeralInvokeResult, bool), String> {
+        let is_fc = self.cfg.vmm == VmmBackend::Firecracker;
+        let popped = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if is_fc {
+                while !st.stopping && st.fc_busy {
+                    st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                if st.stopping {
+                    return Err("gateway shutting down".to_string());
+                }
+                st.fc_busy = true;
+            }
+            let vm = st.queue.pop_front();
+            self.metrics
+                .warm_pool_ready
+                .store(st.queue.len(), Ordering::Relaxed);
+            vm
+        };
+
+        let _fc_guard = FcBusyGuard::new(self, is_fc);
+
+        let (result, is_warm_hit) = if let Some(vm) = popped {
+            self.metrics.warm_pool_hits.fetch_add(1, Ordering::Relaxed);
+            let res = execute_and_shutdown_vm(vm, 0.0, method, route, req_body)?;
+            (res, true)
+        } else {
+            if self.target > 0 {
+                self.metrics.warm_pool_misses.fetch_add(1, Ordering::Relaxed);
+            }
+            let (vm, boot_ms) = boot_ephemeral_vm(
+                &self.kernel_elf,
+                &self.initfs_img,
+                &self.cfg,
+                self.fc_bin.as_deref(),
+                self.verbose,
+            )?;
+            let res = execute_and_shutdown_vm(vm, boot_ms, method, route, req_body)?;
+            (res, false)
+        };
+
+        drop(_fc_guard);
+        if self.target > 0 {
+            self.cv.notify_all();
+        }
+        Ok((result, is_warm_hit))
+    }
+
+    fn run_dynamic_vm(
+        &self,
+        custom_initfs_img: &Path,
+        method: &str,
+        route: &str,
+        req_body: &[u8],
+    ) -> Result<EphemeralInvokeResult, String> {
+        let is_fc = self.cfg.vmm == VmmBackend::Firecracker;
+        let evicted = if is_fc {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !st.stopping && st.fc_busy {
+                st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            if st.stopping {
+                return Err("gateway shutting down".to_string());
+            }
+            st.fc_busy = true;
+            let drained: Vec<RunningEphemeralVm> = st.queue.drain(..).collect();
+            self.metrics.warm_pool_ready.store(0, Ordering::Relaxed);
+            drained
+        } else {
+            Vec::new()
+        };
+
+        let _fc_guard = FcBusyGuard::new(self, is_fc);
+        for idle_vm in evicted {
+            if let Ok((_code, used_kill)) = shutdown_idle_vm(idle_vm) {
+                if used_kill {
+                    self.metrics
+                        .vm_fallback_kills_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let (vm, boot_ms) = boot_ephemeral_vm(
+            &self.kernel_elf,
+            custom_initfs_img,
+            &self.cfg,
+            self.fc_bin.as_deref(),
+            self.verbose,
+        )?;
+        let res = execute_and_shutdown_vm(vm, boot_ms, method, route, req_body)?;
+
+        drop(_fc_guard);
+        if self.target > 0 {
+            self.cv.notify_all();
+        }
+        Ok(res)
+    }
+
+    fn begin_stop(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.stopping = true;
+        self.cv.notify_all();
+    }
+
+    fn stop_and_drain(&self) {
+        self.begin_stop();
+        let handle = self
+            .replenisher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+        let leftover: Vec<RunningEphemeralVm> = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.metrics.warm_pool_ready.store(0, Ordering::Relaxed);
+            st.queue.drain(..).collect()
+        };
+        for vm in leftover {
+            if let Ok((_code, used_kill)) = shutdown_idle_vm(vm) {
+                if used_kill {
+                    self.metrics
+                        .vm_fallback_kills_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for WarmPool {
+    fn drop(&mut self) {
+        self.stop_and_drain();
     }
 }
 
@@ -3176,6 +3769,9 @@ struct ParsedHttpRequest {
     method: String,
     target: String,
     path: String,
+    query: String,
+    authorization: Option<String>,
+    ember_input: Option<String>,
     body: Vec<u8>,
 }
 
@@ -3188,7 +3784,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, (u16, 
         .map_err(|e| (500, format!("socket timeout error: {e}")))?;
 
     let mut buf = Vec::with_capacity(2048);
-    let mut chunk = [0u8; 2048];
+    let mut chunk = [0u8; 4096];
     let header_end = loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos + 4;
@@ -3223,10 +3819,25 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, (u16, 
         .next()
         .ok_or_else(|| (400, "missing HTTP version".to_string()))?;
 
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.clone(), String::new()),
+    };
+
     let content_len = parse_content_length(&headers_str).unwrap_or(0);
-    if content_len > 1024 * 1024 {
+    if path == "/run" && method == "POST" {
+        if content_len > MAX_DYNAMIC_WASM_BYTES {
+            return Err((
+                413,
+                format!(
+                    "{{\"error\":\"wasm_payload_too_large\",\"max_bytes\":{MAX_DYNAMIC_WASM_BYTES}}}\n"
+                ),
+            ));
+        }
+    } else if content_len > 1024 * 1024 {
         return Err((400, "request body too large".to_string()));
     }
+
     let needed = header_end + content_len;
     while buf.len() < needed {
         let n = stream
@@ -3238,17 +3849,17 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, (u16, 
         buf.extend_from_slice(&chunk[..n]);
     }
 
-    let path = target
-        .split_once('?')
-        .map(|(p, _)| p)
-        .unwrap_or(&target)
-        .to_string();
+    let authorization = parse_header_value(&headers_str, "authorization").map(str::to_string);
+    let ember_input = parse_header_value(&headers_str, "x-ember-input").map(str::to_string);
     let body = buf[header_end..needed].to_vec();
 
     Ok(ParsedHttpRequest {
         method,
         target,
         path,
+        query,
+        authorization,
+        ember_input,
         body,
     })
 }
@@ -3257,9 +3868,11 @@ fn http_reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        413 => "Payload Too Large",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
@@ -3294,7 +3907,59 @@ fn write_http_response(
     let _ = stream.flush();
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let ab = *a.get(i).unwrap_or(&0);
+        let bb = *b.get(i).unwrap_or(&0);
+        diff |= usize::from(ab ^ bb);
+    }
+    diff == 0
+}
+
+fn extract_bearer_token(header_val: &str) -> Option<&str> {
+    let trimmed = header_val.trim();
+    let (scheme, rest) = trimmed.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        let token = rest.trim();
+        if !token.is_empty() {
+            return Some(token);
+        }
+    }
+    None
+}
+
+fn is_authorized(auth_header: Option<&str>, expected_token: Option<&str>) -> bool {
+    match expected_token {
+        None => true,
+        Some(expected) => auth_header
+            .and_then(extract_bearer_token)
+            .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes())),
+    }
+}
+
+fn build_dynamic_user_dispatch<'a>(
+    ember_input: Option<&'a str>,
+    query: &str,
+) -> (&'static str, String, &'a [u8]) {
+    let q_suffix = if query.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", query.trim_start_matches('?'))
+    };
+    match ember_input {
+        Some(input) => ("POST", format!("/fn/user{q_suffix}"), input.as_bytes()),
+        None if !query.is_empty() => ("GET", format!("/fn/user{q_suffix}"), &[]),
+        None => ("POST", "/fn/user".to_string(), &[]),
+    }
+}
+
 fn classify_workload_route(method: &str, path: &str) -> Result<(), u16> {
+    if path == "/run" {
+        return if method == "POST" { Ok(()) } else { Err(405) };
+    }
+
     let is_get_only = matches!(path, "/fn" | "/wasm/trap" | "/random" | "/health")
         || path.strip_prefix("/static/").is_some_and(|rest| !rest.is_empty());
     if is_get_only {
@@ -3318,16 +3983,17 @@ fn classify_workload_route(method: &str, path: &str) -> Result<(), u16> {
 
 fn handle_gateway_connection(
     mut stream: TcpStream,
-    kernel_elf: &Path,
-    initfs_img: &Path,
-    cfg: &EphemeralVmmConfig,
-    fc_bin: Option<&Path>,
-    vm_lock: Option<&Mutex<()>>,
+    gateway_cfg: &GatewayConfig,
+    warm_pool: &WarmPool,
     verbose: bool,
     metrics: &GatewayMetrics,
 ) {
     let req = match read_http_request(&mut stream) {
         Ok(req) => req,
+        Err((413, raw_json)) => {
+            write_http_response(&mut stream, 413, "application/json", &[], raw_json.as_bytes());
+            return;
+        }
         Err((status, msg)) => {
             let body = format!("{{\"error\":\"bad_request\",\"reason\":\"{msg}\"}}\n");
             write_http_response(&mut stream, status, "application/json", &[], body.as_bytes());
@@ -3349,7 +4015,7 @@ fn handle_gateway_connection(
             }
             let body = format!(
                 "{{\"status\":\"ok\",\"mode\":\"ephemeral-gateway\",\"vmm\":\"{}\",\"vm_isolation\":\"per-request\"}}\n",
-                cfg.vmm.as_str()
+                gateway_cfg.vmm.vmm.as_str()
             );
             write_http_response(&mut stream, 200, "application/json", &[], body.as_bytes());
             return;
@@ -3383,6 +4049,18 @@ fn handle_gateway_connection(
         _ => {}
     }
 
+    if !is_authorized(req.authorization.as_deref(), gateway_cfg.auth_token.as_deref()) {
+        metrics.auth_rejections.fetch_add(1, Ordering::Relaxed);
+        write_http_response(
+            &mut stream,
+            401,
+            "application/json",
+            &[],
+            b"{\"error\":\"unauthorized\"}\n",
+        );
+        return;
+    }
+
     if let Err(err_status) = classify_workload_route(&req.method, &req.path) {
         let body = if err_status == 405 {
             format!(
@@ -3402,24 +4080,59 @@ fn handle_gateway_connection(
         return;
     }
 
-    let vm_res = {
-        // A single TAP device (e.g. tap0) can attach to only one Firecracker VM at a time;
-        // QEMU runs stay fully concurrent across distinct ephemeral localhost ports.
-        let _tap_guard = vm_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-        invoke_ephemeral_vm(
-            kernel_elf,
-            initfs_img,
-            cfg,
-            fc_bin,
-            &req.method,
-            &req.target,
-            &req.body,
-            verbose,
-        )
+    if req.path == "/run" {
+        if let Err(val_err) = validate_dynamic_wasm_upload(&req.body) {
+            write_http_response(
+                &mut stream,
+                val_err.status,
+                "application/json",
+                &[],
+                val_err.body_json.as_bytes(),
+            );
+            return;
+        }
+    }
+
+    let Some(_inflight_guard) =
+        InFlightGuard::try_acquire(&metrics.in_flight, gateway_cfg.max_concurrency)
+    else {
+        metrics
+            .concurrency_rejections
+            .fetch_add(1, Ordering::Relaxed);
+        write_http_response(
+            &mut stream,
+            429,
+            "application/json",
+            &[],
+            b"{\"error\":\"concurrency_limit_exceeded\"}\n",
+        );
+        return;
     };
 
-    match vm_res {
-        Ok(res) => {
+    let is_dynamic = req.path == "/run";
+    let vm_outcome: Result<(EphemeralInvokeResult, bool), String> = if is_dynamic {
+        static INITFS_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = INITFS_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let temp_initfs = std::env::temp_dir().join(format!("ember-initfs-{pid}-{seq}.img"));
+        match pack_single_wasm_initfs(&req.body, &temp_initfs) {
+            Ok(()) => {
+                let _initfs_guard = TempFileGuard(temp_initfs);
+                let (guest_method, guest_route, guest_body) =
+                    build_dynamic_user_dispatch(req.ember_input.as_deref(), &req.query);
+                metrics.dynamic_runs.fetch_add(1, Ordering::Relaxed);
+                warm_pool
+                    .run_dynamic_vm(&_initfs_guard.0, guest_method, &guest_route, guest_body)
+                    .map(|res| (res, false))
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        warm_pool.run_prebundled_vm(&req.method, &req.target, &req.body)
+    };
+
+    match vm_outcome {
+        Ok((res, is_warm_hit)) => {
             let clean_exit = res.vm_exit_code == Some(0) && !res.used_fallback_kill;
             metrics.record_vm_run(res.boot_ms, res.total_ms, clean_exit, res.used_fallback_kill);
 
@@ -3427,17 +4140,33 @@ fn handle_gateway_connection(
                 .vm_exit_code
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "signal".to_string());
-            eprintln!(
-                "[ember-gateway] vmm={} {} {} -> {} (boot={:.1}ms exec={:.1}ms shutdown={:.1}ms total={:.1}ms vm_exit={vm_exit})",
-                cfg.vmm.as_str(),
-                req.method,
-                req.target,
-                res.status_code,
-                res.boot_ms,
-                res.exec_ms,
-                res.shutdown_ms,
-                res.total_ms
-            );
+            if verbose || is_dynamic || is_warm_hit {
+                eprintln!(
+                    "[ember-gateway] vmm={} {} {} -> {} (dynamic={} warm_hit={} boot={:.1}ms exec={:.1}ms shutdown={:.1}ms total={:.1}ms vm_exit={vm_exit})",
+                    gateway_cfg.vmm.vmm.as_str(),
+                    req.method,
+                    req.target,
+                    res.status_code,
+                    is_dynamic,
+                    is_warm_hit,
+                    res.boot_ms,
+                    res.exec_ms,
+                    res.shutdown_ms,
+                    res.total_ms
+                );
+            } else {
+                eprintln!(
+                    "[ember-gateway] vmm={} {} {} -> {} (boot={:.1}ms exec={:.1}ms shutdown={:.1}ms total={:.1}ms vm_exit={vm_exit})",
+                    gateway_cfg.vmm.vmm.as_str(),
+                    req.method,
+                    req.target,
+                    res.status_code,
+                    res.boot_ms,
+                    res.exec_ms,
+                    res.shutdown_ms,
+                    res.total_ms
+                );
+            }
             if res.used_fallback_kill {
                 eprintln!(
                     "[ember-gateway] WARNING: fallback child.kill() required for {} {}",
@@ -3445,22 +4174,30 @@ fn handle_gateway_connection(
                 );
             }
 
-            let headers = [
+            let mut headers = vec![
                 ("X-Ember-Isolated", "true".to_string()),
-                ("X-Ember-Vmm", cfg.vmm.as_str().to_string()),
+                ("X-Ember-Vmm", gateway_cfg.vmm.vmm.as_str().to_string()),
                 ("X-Ember-Boot-Ms", format!("{:.2}", res.boot_ms)),
                 ("X-Ember-Exec-Ms", format!("{:.2}", res.exec_ms)),
                 ("X-Ember-Shutdown-Ms", format!("{:.2}", res.shutdown_ms)),
                 ("X-Ember-Total-Ms", format!("{:.2}", res.total_ms)),
                 ("X-Ember-Vm-Exit", vm_exit),
             ];
+            if is_dynamic {
+                headers.push(("X-Ember-Dynamic", "true".to_string()));
+            } else {
+                headers.push((
+                    "X-Ember-Warm-Hit",
+                    if is_warm_hit { "true" } else { "false" }.to_string(),
+                ));
+            }
             write_http_response(&mut stream, res.status_code, &res.content_type, &headers, &res.body);
         }
         Err(err) => {
             metrics.record_vm_run(0.0, 0.0, false, true);
             eprintln!(
                 "[ember-gateway] vmm={} {} {} -> 502 error: {err}",
-                cfg.vmm.as_str(),
+                gateway_cfg.vmm.vmm.as_str(),
                 req.method,
                 req.target
             );
@@ -3474,52 +4211,48 @@ fn serve_gateway_loop(
     listener: TcpListener,
     kernel_elf: PathBuf,
     initfs_img: PathBuf,
-    cfg: EphemeralVmmConfig,
+    gateway_cfg: GatewayConfig,
     fc_bin: Option<PathBuf>,
     verbose: bool,
     metrics: Arc<GatewayMetrics>,
     stop_flag: Option<Arc<AtomicBool>>,
+    watch_unix_signals: bool,
 ) {
-    if stop_flag.is_some() {
+    if stop_flag.is_some() || watch_unix_signals {
         listener
             .set_nonblocking(true)
             .expect("failed to set non-blocking gateway listener");
     }
 
-    let vm_lock: Option<Arc<Mutex<()>>> = match cfg.vmm {
-        VmmBackend::Firecracker => Some(Arc::new(Mutex::new(()))),
-        VmmBackend::Qemu => None,
-    };
+    let warm_pool = WarmPool::new(
+        kernel_elf,
+        initfs_img,
+        gateway_cfg.vmm.clone(),
+        fc_bin,
+        gateway_cfg.warm_pool,
+        verbose,
+        Arc::clone(&metrics),
+    );
+    let gw_cfg = Arc::new(gateway_cfg);
 
     let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
     loop {
-        if stop_flag
+        let should_stop = stop_flag
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Acquire))
-        {
+            || (watch_unix_signals && unix_signal::stop_requested());
+        if should_stop {
             break;
         }
 
         match listener.accept() {
             Ok((stream, _addr)) => {
                 workers.retain(|h| !h.is_finished());
-                let elf = kernel_elf.clone();
-                let img = initfs_img.clone();
-                let cfg_clone = cfg.clone();
-                let fc_clone = fc_bin.clone();
-                let lock_clone = vm_lock.clone();
+                let cfg_ref = Arc::clone(&gw_cfg);
+                let pool_ref = Arc::clone(&warm_pool);
                 let metrics_ref = Arc::clone(&metrics);
                 workers.push(std::thread::spawn(move || {
-                    handle_gateway_connection(
-                        stream,
-                        &elf,
-                        &img,
-                        &cfg_clone,
-                        fc_clone.as_deref(),
-                        lock_clone.as_deref(),
-                        verbose,
-                        &metrics_ref,
-                    );
+                    handle_gateway_connection(stream, &cfg_ref, &pool_ref, verbose, &metrics_ref);
                 }));
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -3532,9 +4265,11 @@ fn serve_gateway_loop(
         }
     }
 
+    warm_pool.begin_stop();
     for worker in workers {
         let _ = worker.join();
     }
+    warm_pool.stop_and_drain();
 }
 
 fn run_serve_ephemeral(
@@ -3544,33 +4279,63 @@ fn run_serve_ephemeral(
     no_build: bool,
     verbose: bool,
     cfg: &EphemeralVmmConfig,
+    requested_warm_pool: usize,
+    auth_token: Option<String>,
+    requested_concurrency: Option<usize>,
 ) {
     let fc_bin = preflight_or_exit(cfg);
+    let gateway_cfg = GatewayConfig::from_options(
+        cfg.clone(),
+        requested_warm_pool,
+        auth_token,
+        requested_concurrency,
+    );
+    if gateway_cfg.warm_pool < requested_warm_pool {
+        eprintln!(
+            "[ember-gateway] {} warm pool capped at {} (requested {})",
+            cfg.vmm.as_str(),
+            gateway_cfg.warm_pool,
+            requested_warm_pool
+        );
+    }
+
     let (kernel_elf, initfs_img) =
         ensure_ephemeral_artifacts(root, assets_dir, no_build, false);
     let listener = TcpListener::bind(("127.0.0.1", port))
         .unwrap_or_else(|e| panic!("failed to bind gateway on 127.0.0.1:{port}: {e}"));
 
+    unix_signal::install();
+
+    let auth_mode = if gateway_cfg.auth_token.is_some() {
+        "bearer"
+    } else {
+        "none"
+    };
     println!(
-        "\n[ember-gateway] Listening on http://127.0.0.1:{port} (vmm={}, per-request isolated microVMs, Ctrl+C to stop)\n\
+        "\n[ember-gateway] Listening on http://127.0.0.1:{port} (vmm={}, warm_pool={}, auth={}, max_concurrency={}, Ctrl+C to stop)\n\
          Try:\n\
            curl -s http://127.0.0.1:{port}/gateway/health\n\
            curl -s http://127.0.0.1:{port}/gateway/metrics\n\
            curl -s http://127.0.0.1:{port}/fn\n\
-           curl -i -X POST -d \"hello gateway sandbox\" http://127.0.0.1:{port}/fn/hash",
-        cfg.vmm.as_str()
+           curl -i -X POST -d \"hello gateway sandbox\" http://127.0.0.1:{port}/fn/hash\n\
+           curl -i -X POST -H 'X-Ember-Input: dynamic hello' --data-binary @assets/hash.wasm http://127.0.0.1:{port}/run",
+        cfg.vmm.as_str(),
+        gateway_cfg.warm_pool,
+        auth_mode,
+        gateway_cfg.max_concurrency
     );
 
-    let metrics = Arc::new(GatewayMetrics::new());
+    let metrics = Arc::new(GatewayMetrics::new(gateway_cfg.warm_pool));
     serve_gateway_loop(
         listener,
         kernel_elf,
         initfs_img,
-        cfg.clone(),
+        gateway_cfg,
         fc_bin,
         verbose,
         metrics,
         None,
+        true,
     );
 }
 
@@ -3584,17 +4349,27 @@ fn run_gateway_test(root: &Path, assets_dir: &Path, no_build: bool, cfg: &Epheme
         .expect("failed to query gateway test port")
         .port();
 
+    let gateway_cfg = GatewayConfig::from_options(cfg.clone(), 0, None, None);
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let metrics = Arc::new(GatewayMetrics::new());
+    let metrics = Arc::new(GatewayMetrics::new(0));
     let server_handle = {
         let elf = kernel_elf.clone();
         let img = initfs_img.clone();
-        let cfg_clone = cfg.clone();
         let fc_clone = fc_bin.clone();
         let stop = Arc::clone(&stop_flag);
         let m = Arc::clone(&metrics);
         std::thread::spawn(move || {
-            serve_gateway_loop(listener, elf, img, cfg_clone, fc_clone, false, m, Some(stop));
+            serve_gateway_loop(
+                listener,
+                elf,
+                img,
+                gateway_cfg,
+                fc_clone,
+                false,
+                m,
+                Some(stop),
+                false,
+            );
         })
     };
 
@@ -3816,6 +4591,406 @@ fn run_gateway_test(root: &Path, assets_dir: &Path, no_build: bool, cfg: &Epheme
     }
     println!(
         "\nPASS: Ephemeral microVM gateway verified (3/3 isolated VMs self-exited cleanly with 0 fallback kills)!"
+    );
+}
+
+fn list_child_pids(parent_pid: u32) -> Vec<u32> {
+    let Ok(out) = Command::new("ps").args(["-eo", "pid=,ppid="]).output() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut children = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(pid_s), Some(ppid_s)) = (parts.next(), parts.next()) {
+            if let (Ok(pid), Ok(ppid)) = (pid_s.parse::<u32>(), ppid_s.parse::<u32>()) {
+                if ppid == parent_pid {
+                    children.push(pid);
+                }
+            }
+        }
+    }
+    children
+}
+
+fn is_pid_alive(target_pid: u32) -> bool {
+    let Ok(out) = Command::new("ps").args(["-eo", "pid="]).output() else {
+        return false;
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .any(|pid| pid == target_pid)
+}
+
+fn run_sandbox_test(root: &Path, assets_dir: &Path, no_build: bool, cfg: &EphemeralVmmConfig) {
+    let _fc_bin = preflight_or_exit(cfg);
+    let (_kernel_elf, _initfs_img) = ensure_ephemeral_artifacts(root, assets_dir, no_build, false);
+
+    let hash_wasm_path = assets_dir.join("hash.wasm");
+    let wasi_wasm_path = assets_dir.join("wasi-echo.wasm");
+    let hash_wasm_bytes = fs::read(&hash_wasm_path)
+        .unwrap_or_else(|e| panic!("failed reading {}: {e}", hash_wasm_path.display()));
+    let wasi_wasm_bytes = fs::read(&wasi_wasm_path)
+        .unwrap_or_else(|e| panic!("failed reading {}: {e}", wasi_wasm_path.display()));
+
+    let gw_port = alloc_ephemeral_port();
+    let exe = std::env::current_exe().expect("failed resolving current executable path");
+    let max_conc = if cfg.vmm == VmmBackend::Firecracker {
+        "1"
+    } else {
+        "2"
+    };
+
+    let mut cmd = Command::new(&exe);
+    cmd.current_dir(root)
+        .arg("serve-ephemeral")
+        .arg("--port")
+        .arg(gw_port.to_string())
+        .arg("--warm-pool")
+        .arg("1")
+        .arg("--auth-token")
+        .arg("ember-phase16-secret")
+        .arg("--max-concurrency")
+        .arg(max_conc)
+        .arg("--vmm")
+        .arg(cfg.vmm.as_str())
+        .arg("--tap")
+        .arg(&cfg.tap)
+        .arg("--guest-ip")
+        .arg(&cfg.guest_ip)
+        .arg("--guest-gw")
+        .arg(&cfg.guest_gw)
+        .arg("--assets")
+        .arg(assets_dir)
+        .arg("--no-build")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(fc) = &cfg.firecracker_bin {
+        cmd.arg("--firecracker-bin").arg(fc);
+    }
+
+    let mut gw_child = cmd
+        .spawn()
+        .unwrap_or_else(|e| panic!("failed spawning serve-ephemeral subprocess: {e}"));
+    let stdout_drain = spawn_pipe_drain_thread(
+        gw_child
+            .stdout
+            .take()
+            .expect("failed capturing gateway stdout"),
+    );
+    let stderr_drain = spawn_pipe_drain_thread(
+        gw_child
+            .stderr
+            .take()
+            .expect("failed capturing gateway stderr"),
+    );
+    let mut gw_guard = ChildKillGuard::new(gw_child);
+
+    let startup_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(child) = gw_guard.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let out = stdout_drain.join().unwrap_or_default();
+                    let err = stderr_drain.join().unwrap_or_default();
+                    panic!(
+                        "serve-ephemeral exited unexpectedly ({status}) before /gateway/health was ready:\nstdout:\n{out}\nstderr:\n{err}"
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => panic!("failed polling gateway process: {err}"),
+            }
+        }
+        if let Ok((hdr, _)) = http_raw_request(gw_port, "GET", "/gateway/health", &[]) {
+            if parse_http_status_code(&hdr) == 200 {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < startup_deadline,
+            "serve-ephemeral failed to respond on /gateway/health within 10s"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    struct SandboxRecord {
+        label: String,
+        status: u16,
+        dynamic: String,
+        warm_hit: String,
+        boot_ms: String,
+        total_ms: String,
+        vm_exit: String,
+    }
+
+    let mut records: Vec<SandboxRecord> = Vec::new();
+    let auth_header = ("Authorization", "Bearer ember-phase16-secret");
+
+    let push_record = |records: &mut Vec<SandboxRecord>, label: &str, hdr: &str| {
+        records.push(SandboxRecord {
+            label: label.to_string(),
+            status: parse_http_status_code(hdr),
+            dynamic: parse_header_value(hdr, "x-ember-dynamic")
+                .unwrap_or("-")
+                .to_string(),
+            warm_hit: parse_header_value(hdr, "x-ember-warm-hit")
+                .unwrap_or("-")
+                .to_string(),
+            boot_ms: parse_header_value(hdr, "x-ember-boot-ms")
+                .unwrap_or("-")
+                .to_string(),
+            total_ms: parse_header_value(hdr, "x-ember-total-ms")
+                .unwrap_or("-")
+                .to_string(),
+            vm_exit: parse_header_value(hdr, "x-ember-vm-exit")
+                .unwrap_or("-")
+                .to_string(),
+        });
+    };
+
+    // Case 1a: Auth enforcement — missing token -> 401 Unauthorized.
+    let (hdr, body_bytes) = http_raw_request(gw_port, "POST", "/run", b"ignored")
+        .expect("Case 1a missing token request failed");
+    let body = String::from_utf8_lossy(&body_bytes);
+    assert_eq!(parse_http_status_code(&hdr), 401, "Case 1a expected 401: {hdr:?} {body:?}");
+    assert!(body.contains("\"unauthorized\""), "Case 1a expected unauthorized: {body:?}");
+    push_record(&mut records, "1a. POST /run (no auth)", &hdr);
+
+    // Case 1b: Auth enforcement — wrong token -> 401 Unauthorized.
+    let (hdr, body_bytes) = http_raw_request_with_headers(
+        gw_port,
+        "POST",
+        "/run",
+        &[("Authorization", "Bearer wrong")],
+        b"ignored",
+    )
+    .expect("Case 1b wrong token request failed");
+    let body = String::from_utf8_lossy(&body_bytes);
+    assert_eq!(parse_http_status_code(&hdr), 401, "Case 1b expected 401: {hdr:?} {body:?}");
+    assert!(body.contains("\"unauthorized\""), "Case 1b expected unauthorized: {body:?}");
+    push_record(&mut records, "1b. POST /run (bad auth)", &hdr);
+
+    // Case 1c: Health probe stays open without auth -> 200 OK.
+    let (hdr, body_bytes) = http_raw_request(gw_port, "GET", "/gateway/health", &[])
+        .expect("Case 1c health request failed");
+    let body = String::from_utf8_lossy(&body_bytes);
+    assert_eq!(parse_http_status_code(&hdr), 200, "Case 1c expected 200: {hdr:?} {body:?}");
+    assert!(body.contains("\"ephemeral-gateway\""), "Case 1c expected ephemeral-gateway: {body:?}");
+    push_record(&mut records, "1c. GET /gateway/health", &hdr);
+
+    // Case 2: Invalid WASM magic rejected -> 400 Bad Request.
+    let (hdr, body_bytes) = http_raw_request_with_headers(
+        gw_port,
+        "POST",
+        "/run",
+        &[auth_header],
+        b"not a wasm module",
+    )
+    .expect("Case 2 invalid wasm request failed");
+    let body = String::from_utf8_lossy(&body_bytes);
+    assert_eq!(parse_http_status_code(&hdr), 400, "Case 2 expected 400: {hdr:?} {body:?}");
+    assert!(
+        body.contains("invalid_wasm_magic"),
+        "Case 2 expected invalid_wasm_magic: {body:?}"
+    );
+    push_record(&mut records, "2. POST /run (bad wasm)", &hdr);
+
+    // Case 3: Dynamic #![no_std] WASM upload (hash.wasm) with X-Ember-Input.
+    let (hdr, body_bytes) = http_raw_request_with_headers(
+        gw_port,
+        "POST",
+        "/run",
+        &[auth_header, ("X-Ember-Input", "dynamic sandbox test")],
+        &hash_wasm_bytes,
+    )
+    .expect("Case 3 dynamic hash.wasm request failed");
+    let body = String::from_utf8_lossy(&body_bytes);
+    assert_eq!(parse_http_status_code(&hdr), 200, "Case 3 expected 200: {hdr:?} {body:?}");
+    assert_eq!(parse_header_value(&hdr, "x-ember-dynamic"), Some("true"));
+    assert_eq!(parse_header_value(&hdr, "x-ember-isolated"), Some("true"));
+    assert_eq!(parse_header_value(&hdr, "x-ember-vm-exit"), Some("0"));
+    assert!(body.contains("\"guest\":\"hash-wasm\""), "Case 3 body={body:?}");
+    assert_eq!(extract_json_u64(&body, "bytes"), Some(20), "Case 3 body={body:?}");
+    assert_eq!(extract_json_u64(&body, "words"), Some(3), "Case 3 body={body:?}");
+    push_record(&mut records, "3. POST /run (hash.wasm)", &hdr);
+
+    // Case 4: Dynamic Rust std WASI upload (wasi-echo.wasm) with X-Ember-Input.
+    let (hdr, body_bytes) = http_raw_request_with_headers(
+        gw_port,
+        "POST",
+        "/run",
+        &[auth_header, ("X-Ember-Input", "hello dynamic wasi")],
+        &wasi_wasm_bytes,
+    )
+    .expect("Case 4 dynamic wasi-echo.wasm request failed");
+    let body = String::from_utf8_lossy(&body_bytes);
+    assert_eq!(parse_http_status_code(&hdr), 200, "Case 4 expected 200: {hdr:?} {body:?}");
+    assert_eq!(parse_header_value(&hdr, "x-ember-dynamic"), Some("true"));
+    assert_eq!(parse_header_value(&hdr, "x-ember-isolated"), Some("true"));
+    assert_eq!(parse_header_value(&hdr, "x-ember-vm-exit"), Some("0"));
+    assert!(
+        body.contains("\"abi\":\"wasi_snapshot_preview1\""),
+        "Case 4 body={body:?}"
+    );
+    assert!(
+        body.contains("\"upper\":\"HELLO DYNAMIC WASI\""),
+        "Case 4 body={body:?}"
+    );
+    push_record(&mut records, "4. POST /run (wasi-echo)", &hdr);
+
+    // Case 5: Wait briefly for single-use warm pool replenishment, then hit POST /fn/hash.
+    let warm_deadline = Instant::now() + Duration::from_millis(2000);
+    let mut last_metrics = String::new();
+    let mut warm_ready = false;
+    while Instant::now() < warm_deadline {
+        if let Ok((m_hdr, m_body)) = http_raw_request(gw_port, "GET", "/gateway/metrics", &[]) {
+            if parse_http_status_code(&m_hdr) == 200 {
+                let text = String::from_utf8_lossy(&m_body).into_owned();
+                if extract_json_u64(&text, "warm_pool_ready").unwrap_or(0) >= 1 {
+                    warm_ready = true;
+                    break;
+                }
+                last_metrics = text;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        warm_ready,
+        "Case 5 timed out waiting up to 2000ms for warm_pool_ready >= 1 (last metrics: {last_metrics:?})"
+    );
+
+    let (hdr, body_bytes) = http_raw_request_with_headers(
+        gw_port,
+        "POST",
+        "/fn/hash",
+        &[auth_header],
+        b"warm pool check",
+    )
+    .expect("Case 5 warm pool POST /fn/hash failed");
+    let body = String::from_utf8_lossy(&body_bytes);
+    assert_eq!(parse_http_status_code(&hdr), 200, "Case 5 expected 200: {hdr:?} {body:?}");
+    assert_eq!(parse_header_value(&hdr, "x-ember-warm-hit"), Some("true"));
+    assert_eq!(parse_header_value(&hdr, "x-ember-vm-exit"), Some("0"));
+    let boot_ms_val: f64 = parse_header_value(&hdr, "x-ember-boot-ms")
+        .unwrap_or("999.0")
+        .parse()
+        .unwrap_or(999.0);
+    assert!(
+        boot_ms_val <= 0.05,
+        "Case 5 expected near-zero warm-hit boot latency, got {boot_ms_val}"
+    );
+    assert!(body.contains("\"guest\":\"hash-wasm\""), "Case 5 body={body:?}");
+    assert_eq!(extract_json_u64(&body, "bytes"), Some(15), "Case 5 body={body:?}");
+    assert_eq!(extract_json_u64(&body, "words"), Some(3), "Case 5 body={body:?}");
+    push_record(&mut records, "5. POST /fn/hash (warm)", &hdr);
+
+    // Case 6: Verify gateway metrics & clean zero-zombie SIGTERM shutdown.
+    let (hdr, body_bytes) = http_raw_request(gw_port, "GET", "/gateway/metrics", &[])
+        .expect("Case 6 GET /gateway/metrics failed");
+    let metrics_body = String::from_utf8_lossy(&body_bytes).into_owned();
+    assert_eq!(
+        parse_http_status_code(&hdr),
+        200,
+        "Case 6 expected 200: {hdr:?} {metrics_body:?}"
+    );
+    assert_eq!(
+        extract_json_u64(&metrics_body, "dynamic_runs"),
+        Some(2),
+        "Case 6 metrics={metrics_body:?}"
+    );
+    assert!(
+        extract_json_u64(&metrics_body, "warm_pool_hits").unwrap_or(0) >= 1,
+        "Case 6 expected warm_pool_hits >= 1: {metrics_body:?}"
+    );
+    assert!(
+        extract_json_u64(&metrics_body, "auth_rejections").unwrap_or(0) >= 2,
+        "Case 6 expected auth_rejections >= 2: {metrics_body:?}"
+    );
+    assert_eq!(
+        extract_json_u64(&metrics_body, "vm_fallback_kills_total"),
+        Some(0),
+        "Case 6 expected zero fallback kills: {metrics_body:?}"
+    );
+    push_record(&mut records, "6. GET /gateway/metrics", &hdr);
+
+    let gw_pid = gw_guard.as_mut().expect("missing gateway child").id();
+    let pre_children = list_child_pids(gw_pid);
+    assert!(
+        unix_signal::send_sigterm(gw_pid),
+        "failed sending SIGTERM to serve-ephemeral pid={gw_pid}"
+    );
+    let stop_deadline = Instant::now() + Duration::from_secs(5);
+    let exit_status = loop {
+        let child = gw_guard.as_mut().expect("missing gateway child");
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                assert!(
+                    Instant::now() < stop_deadline,
+                    "serve-ephemeral pid={gw_pid} did not exit cleanly within 5s of SIGTERM"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("failed waiting on serve-ephemeral exit: {err}"),
+        }
+    };
+    let _ = gw_guard.take();
+    let _ = stdout_drain.join();
+    let gw_stderr = stderr_drain.join().unwrap_or_default();
+    assert!(
+        exit_status.success(),
+        "serve-ephemeral exited abnormally ({exit_status}): stderr={gw_stderr:?}"
+    );
+    assert!(
+        !gw_stderr.contains("WARNING: fallback child.kill()"),
+        "serve-ephemeral used fallback kill: {gw_stderr:?}"
+    );
+
+    let post_children = list_child_pids(gw_pid);
+    assert!(
+        post_children.is_empty(),
+        "found leftover child processes after serve-ephemeral exit: {post_children:?}"
+    );
+    for child_pid in pre_children {
+        assert!(
+            !is_pid_alive(child_pid),
+            "found orphaned child VM process pid={child_pid} after gateway exit"
+        );
+    }
+
+    let dyn_runs = extract_json_u64(&metrics_body, "dynamic_runs").unwrap_or(0);
+    let warm_hits = extract_json_u64(&metrics_body, "warm_pool_hits").unwrap_or(0);
+    let auth_rej = extract_json_u64(&metrics_body, "auth_rejections").unwrap_or(0);
+    let kills = extract_json_u64(&metrics_body, "vm_fallback_kills_total").unwrap_or(0);
+
+    println!(
+        "\n=== Phase 16 Dynamic Sandbox & Warm Pool Summary ({}) ===",
+        cfg.vmm.display_name()
+    );
+    println!(
+        "{:<26} {:<7} {:<8} {:<8} {:>9} {:>9}  {}",
+        "Case", "Status", "Dynamic", "WarmHit", "Boot(ms)", "Total(ms)", "VM Exit"
+    );
+    for rec in &records {
+        println!(
+            "{:<26} {:<7} {:<8} {:<8} {:>9} {:>9}  {}",
+            rec.label,
+            rec.status,
+            rec.dynamic,
+            rec.warm_hit,
+            rec.boot_ms,
+            rec.total_ms,
+            rec.vm_exit
+        );
+    }
+    println!(
+        "Metrics: dynamic_runs={dyn_runs}, warm_pool_hits={warm_hits}, auth_rejections={auth_rej}, vm_fallback_kills_total={kills}, zombie_children=0"
+    );
+    println!(
+        "\nPASS: Phase 16 dynamic WASM/WASI sandbox (POST /run), single-use warm pool, bearer auth, and zero-zombie teardown verified!"
     );
 }
 
@@ -4699,8 +5874,9 @@ fn parse_cli(raw_args: Vec<String>) -> Subcommand {
                test-timeouts   [--port 8080] [--assets dir]                                     Verify Slowloris 408 and keep-alive idle timeouts\n\
                invoke          [<fn_name> | --list] [-d|--data <text>] [-q|--query <k=v>] [--vmm qemu|firecracker] [--tap tap0] [--guest-ip ip] [--guest-gw ip] [--firecracker-bin path] [--no-build] [-v|--verbose]\n\
                test-invoke     [--vmm qemu|firecracker] [--tap tap0] [--guest-ip ip] [--guest-gw ip] [--firecracker-bin path] [--no-build] [--assets dir]\n\
-               serve-ephemeral [--port 8080] [--vmm qemu|firecracker] [--tap tap0] [--guest-ip ip] [--guest-gw ip] [--firecracker-bin path] [--no-build] [--assets dir] [--verbose]\n\
+               serve-ephemeral [--port 8080] [--warm-pool 0] [--auth-token tok] [--max-concurrency N] [--vmm qemu|firecracker] [--tap tap0] [--guest-ip ip] [--guest-gw ip] [--firecracker-bin path] [--no-build] [--assets dir] [--verbose]\n\
                test-gateway    [--vmm qemu|firecracker] [--tap tap0] [--guest-ip ip] [--guest-gw ip] [--firecracker-bin path] [--no-build] [--assets dir]\n\
+               test-sandbox    [--vmm qemu|firecracker] [--tap tap0] [--guest-ip ip] [--guest-gw ip] [--firecracker-bin path] [--no-build] [--assets dir]\n\
                snapshot-create [--out dist/snapshot] [--tap tap0] [--ip 172.16.0.2] [--gw 172.16.0.1] [--port 80] [--firecracker-bin path] [--no-build] [--assets dir]\n\
                test-snapshot   [--dir dist/snapshot] [--tap tap0] [--ip 172.16.0.2] [--gw 172.16.0.1] [--port 80] [--firecracker-bin path] [--no-build] [--assets dir]"
         );
@@ -4720,7 +5896,7 @@ fn parse_cli_args(mut raw_args: Vec<String>) -> Subcommand {
         Some(
             cmd @ ("build" | "build-guest" | "run" | "bench" | "package" | "test-guard-page"
             | "test-wx" | "test-idle" | "test-config" | "test-shutdown" | "test-timeouts"
-            | "invoke" | "test-invoke" | "serve-ephemeral" | "test-gateway"
+            | "invoke" | "test-invoke" | "serve-ephemeral" | "test-gateway" | "test-sandbox"
             | "snapshot-create" | "test-snapshot"),
         ) => (cmd, &raw_args[1..]),
         Some("--elf-only") => ("build", &raw_args[1..]),
@@ -4751,6 +5927,9 @@ fn parse_cli_args(mut raw_args: Vec<String>) -> Subcommand {
     let mut vmm = VmmBackend::Qemu;
     let mut tap = String::from("tap0");
     let mut firecracker_bin: Option<PathBuf> = None;
+    let mut warm_pool: usize = 0;
+    let mut auth_token: Option<String> = None;
+    let mut max_concurrency: Option<usize> = None;
 
     let mut i = 0;
     while i < rest.len() {
@@ -4771,6 +5950,23 @@ fn parse_cli_args(mut raw_args: Vec<String>) -> Subcommand {
             "--firecracker-bin" => {
                 firecracker_bin =
                     Some(PathBuf::from(next_arg_value(rest, &mut i, "--firecracker-bin")));
+            }
+            "--warm-pool" => {
+                warm_pool = next_arg_value(rest, &mut i, "--warm-pool")
+                    .parse()
+                    .expect("invalid --warm-pool");
+            }
+            "--auth-token" => {
+                let tok = next_arg_value(rest, &mut i, "--auth-token");
+                assert!(!tok.is_empty(), "--auth-token cannot be empty");
+                auth_token = Some(tok.to_string());
+            }
+            "--max-concurrency" => {
+                let val: usize = next_arg_value(rest, &mut i, "--max-concurrency")
+                    .parse()
+                    .expect("invalid --max-concurrency");
+                assert!(val >= 1, "--max-concurrency must be >= 1");
+                max_concurrency = Some(val);
             }
             "-d" | "--data" => {
                 data = Some(next_arg_value(rest, &mut i, "--data").to_string());
@@ -4900,8 +6096,20 @@ fn parse_cli_args(mut raw_args: Vec<String>) -> Subcommand {
             guest_ip,
             guest_gw,
             firecracker_bin,
+            warm_pool,
+            auth_token,
+            max_concurrency,
         },
         "test-gateway" => Subcommand::TestGateway {
+            no_build,
+            assets,
+            vmm,
+            tap,
+            guest_ip,
+            guest_gw,
+            firecracker_bin,
+        },
+        "test-sandbox" => Subcommand::TestSandbox {
             no_build,
             assets,
             vmm,
@@ -5122,10 +6330,28 @@ fn main() {
             guest_ip,
             guest_gw,
             firecracker_bin,
+            warm_pool,
+            auth_token,
+            max_concurrency,
         } => {
             let assets_dir = resolve_path(&root, &assets);
             let cfg = EphemeralVmmConfig::from_cli(vmm, tap, guest_ip, guest_gw, firecracker_bin);
-            run_serve_ephemeral(&root, &assets_dir, port, no_build, verbose, &cfg);
+            let effective_auth = auth_token.or_else(|| {
+                std::env::var("EMBER_AUTH_TOKEN")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+            });
+            run_serve_ephemeral(
+                &root,
+                &assets_dir,
+                port,
+                no_build,
+                verbose,
+                &cfg,
+                warm_pool,
+                effective_auth,
+                max_concurrency,
+            );
         }
         Subcommand::TestGateway {
             no_build,
@@ -5139,6 +6365,19 @@ fn main() {
             let assets_dir = resolve_path(&root, &assets);
             let cfg = EphemeralVmmConfig::from_cli(vmm, tap, guest_ip, guest_gw, firecracker_bin);
             run_gateway_test(&root, &assets_dir, no_build, &cfg);
+        }
+        Subcommand::TestSandbox {
+            no_build,
+            assets,
+            vmm,
+            tap,
+            guest_ip,
+            guest_gw,
+            firecracker_bin,
+        } => {
+            let assets_dir = resolve_path(&root, &assets);
+            let cfg = EphemeralVmmConfig::from_cli(vmm, tap, guest_ip, guest_gw, firecracker_bin);
+            run_sandbox_test(&root, &assets_dir, no_build, &cfg);
         }
         Subcommand::SnapshotCreate {
             out,
@@ -5289,6 +6528,143 @@ mod tests {
                 port: 80,
                 no_build: true,
                 assets: PathBuf::from("assets"),
+                firecracker_bin: None,
+            }
+        );
+    }
+
+    #[test]
+    fn packs_single_wasm_initfs_with_only_user_wasm() {
+        let img_path = std::env::temp_dir().join(format!(
+            "ember-unit-single-initfs-{}.img",
+            std::process::id()
+        ));
+        let _guard = TempFileGuard(img_path.clone());
+        let wasm_sample = b"\x00asm\x01\x00\x00\x00\x01\x02\x03\x04";
+        pack_single_wasm_initfs(wasm_sample, &img_path).unwrap();
+
+        let raw = fs::read(&img_path).unwrap();
+        assert_eq!(&raw[0..8], EMBERFS_MAGIC);
+        assert_eq!(read_u32_le(&raw[8..12]), EMBERFS_VERSION);
+        assert_eq!(read_u32_le(&raw[12..16]), 1);
+        assert_eq!(read_u32_le(&raw[16..20]) as usize, raw.len());
+        assert_eq!(raw.len() % SECTOR_SIZE, 0);
+
+        let entry0 = &raw[SECTOR_SIZE..SECTOR_SIZE + DIR_ENTRY_SIZE];
+        let mut expected_name = [0u8; DIR_NAME_LEN];
+        expected_name[..9].copy_from_slice(b"user.wasm");
+        assert_eq!(&entry0[0..DIR_NAME_LEN], &expected_name);
+        assert_eq!(read_u32_le(&entry0[48..52]) as usize, DATA_START_OFFSET);
+        assert_eq!(read_u32_le(&entry0[52..56]) as usize, wasm_sample.len());
+        assert_eq!(&raw[DATA_START_OFFSET..DATA_START_OFFSET + wasm_sample.len()], wasm_sample);
+
+        // Second directory entry slot must remain completely zeroed (no host asset leakage).
+        let entry1 = &raw[SECTOR_SIZE + DIR_ENTRY_SIZE..SECTOR_SIZE + 2 * DIR_ENTRY_SIZE];
+        assert!(entry1.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn validates_dynamic_wasm_upload_payloads() {
+        let empty = validate_dynamic_wasm_upload(b"").unwrap_err();
+        assert_eq!(empty.status, 400);
+        assert!(empty.body_json.contains("empty_wasm_payload"));
+
+        let bad_magic = validate_dynamic_wasm_upload(b"not a wasm module").unwrap_err();
+        assert_eq!(bad_magic.status, 400);
+        assert!(bad_magic.body_json.contains("invalid_wasm_magic"));
+
+        let short_magic = validate_dynamic_wasm_upload(b"\x00asm\x01\x00\x00").unwrap_err();
+        assert_eq!(short_magic.status, 400);
+        assert!(short_magic.body_json.contains("invalid_wasm_magic"));
+
+        let mut oversized = vec![0u8; MAX_DYNAMIC_WASM_BYTES + 1];
+        oversized[..8].copy_from_slice(WASM_MAGIC_HEADER);
+        let too_large = validate_dynamic_wasm_upload(&oversized).unwrap_err();
+        assert_eq!(too_large.status, 413);
+        assert!(too_large.body_json.contains("wasm_payload_too_large"));
+        assert!(too_large.body_json.contains("524288"));
+
+        assert!(validate_dynamic_wasm_upload(WASM_MAGIC_HEADER).is_ok());
+        assert!(validate_dynamic_wasm_upload(&oversized[..MAX_DYNAMIC_WASM_BYTES]).is_ok());
+    }
+
+    #[test]
+    fn verifies_bearer_auth_and_phase16_cli_parsing() {
+        assert_eq!(extract_bearer_token("Bearer secret123"), Some("secret123"));
+        assert_eq!(extract_bearer_token("bearer secret123"), Some("secret123"));
+        assert_eq!(extract_bearer_token("Basic secret123"), None);
+        assert_eq!(extract_bearer_token("Bearer   "), None);
+
+        assert!(is_authorized(Some("Bearer tok"), Some("tok")));
+        assert!(!is_authorized(Some("Bearer wrong"), Some("tok")));
+        assert!(!is_authorized(None, Some("tok")));
+        assert!(is_authorized(None, None));
+
+        assert_eq!(
+            build_dynamic_user_dispatch(Some("payload"), ""),
+            ("POST", "/fn/user".to_string(), &b"payload"[..])
+        );
+        assert_eq!(
+            build_dynamic_user_dispatch(None, "a=1&b=2"),
+            ("GET", "/fn/user?a=1&b=2".to_string(), &b""[..])
+        );
+        assert_eq!(
+            build_dynamic_user_dispatch(None, ""),
+            ("POST", "/fn/user".to_string(), &b""[..])
+        );
+
+        let guard = AtomicUsize::new(0);
+        let g1 = InFlightGuard::try_acquire(&guard, 2).expect("slot 1");
+        let g2 = InFlightGuard::try_acquire(&guard, 2).expect("slot 2");
+        assert!(InFlightGuard::try_acquire(&guard, 2).is_none());
+        drop(g1);
+        let _g3 = InFlightGuard::try_acquire(&guard, 2).expect("reclaimed slot");
+        drop(g2);
+
+        let gw_cmd = parse_cli_args(vec![
+            "serve-ephemeral".into(),
+            "--warm-pool".into(),
+            "2".into(),
+            "--auth-token".into(),
+            "secret".into(),
+            "--max-concurrency".into(),
+            "3".into(),
+        ]);
+        assert_eq!(
+            gw_cmd,
+            Subcommand::ServeEphemeral {
+                port: 8080,
+                no_build: false,
+                verbose: false,
+                assets: PathBuf::from("assets"),
+                vmm: VmmBackend::Qemu,
+                tap: "tap0".into(),
+                guest_ip: None,
+                guest_gw: None,
+                firecracker_bin: None,
+                warm_pool: 2,
+                auth_token: Some("secret".into()),
+                max_concurrency: Some(3),
+            }
+        );
+
+        let sb_cmd = parse_cli_args(vec![
+            "test-sandbox".into(),
+            "--vmm".into(),
+            "firecracker".into(),
+            "--tap".into(),
+            "tap1".into(),
+            "--no-build".into(),
+        ]);
+        assert_eq!(
+            sb_cmd,
+            Subcommand::TestSandbox {
+                no_build: true,
+                assets: PathBuf::from("assets"),
+                vmm: VmmBackend::Firecracker,
+                tap: "tap1".into(),
+                guest_ip: None,
+                guest_gw: None,
                 firecracker_bin: None,
             }
         );
