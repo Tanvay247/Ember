@@ -524,6 +524,8 @@ fn build_wasm_guest_inner(root: &Path, log_to_stderr: bool) -> PathBuf {
     let handler =
         build_single_wasm_guest(root, "hello-wasm", "hello_wasm", "handler.wasm", log_to_stderr);
     let _hash = build_single_wasm_guest(root, "hash-wasm", "hash_wasm", "hash.wasm", log_to_stderr);
+    let _config =
+        build_single_wasm_guest(root, "config-wasm", "config_wasm", "config.wasm", log_to_stderr);
     handler
 }
 
@@ -1134,6 +1136,12 @@ fn run_benchmark(
         http_post(port, "/fn/hash", b"hello ember cloud").expect("POST /fn/hash failed");
     let fn_hash_get_resp =
         http_get(port, "/fn/hash?a=19&b=23").expect("GET /fn/hash?a=19&b=23 failed");
+    let fn_config_get_resp =
+        http_get(port, "/fn/config?tag=v11").expect("GET /fn/config?tag=v11 failed");
+    let fn_config_block_resp = http_get(port, "/fn/config?asset=/handler.wasm")
+        .expect("GET /fn/config?asset=/handler.wasm failed");
+    let fn_config_post_resp =
+        http_post(port, "/fn/config", b"/about.txt").expect("POST /fn/config failed");
     let fn_missing_resp = http_get(port, "/fn/missing").expect("GET /fn/missing failed");
     let wasm_trap_resp = http_get(port, "/wasm/trap").expect("GET /wasm/trap failed");
     let post_trap_health = http_get(port, "/health").expect("GET /health after trap failed");
@@ -1220,9 +1228,10 @@ fn run_benchmark(
     let (fn_list_hdr, fn_list_body) = split_response(&fn_list_resp);
     assert!(
         fn_list_hdr.starts_with("HTTP/1.1 200 OK")
-            && fn_list_body.contains("\"count\":2")
+            && fn_list_body.contains("\"count\":3")
             && fn_list_body.contains("\"name\":\"handler\"")
-            && fn_list_body.contains("\"name\":\"hash\""),
+            && fn_list_body.contains("\"name\":\"hash\"")
+            && fn_list_body.contains("\"name\":\"config\""),
         "unexpected GET /fn response: {fn_list_resp:?}"
     );
     let expected_fnv1a = {
@@ -1256,6 +1265,32 @@ fn run_benchmark(
             && fn_hash_get_tok.len() == 16
             && fn_hash_get_tok != "0000000000000000",
         "unexpected GET /fn/hash?a=19&b=23 response: {fn_hash_get_resp:?}"
+    );
+    let (fn_cfg_get_hdr, fn_cfg_get_body) = split_response(&fn_config_get_resp);
+    assert!(
+        fn_cfg_get_hdr.starts_with("HTTP/1.1 200 OK")
+            && fn_cfg_get_body.contains("\"guest\":\"config-wasm\"")
+            && fn_cfg_get_body.contains("\"tag\":\"v11\"")
+            && fn_cfg_get_body.contains("\"asset\":\"/config.json\"")
+            && fn_cfg_get_body.contains("\"bytes\":64")
+            && fn_cfg_get_body.contains("ember-unikernel"),
+        "unexpected GET /fn/config?tag=v11 response: {fn_config_get_resp:?}"
+    );
+    let (fn_cfg_blk_hdr, fn_cfg_blk_body) = split_response(&fn_config_block_resp);
+    assert!(
+        fn_cfg_blk_hdr.starts_with("HTTP/1.1 200 OK")
+            && fn_cfg_blk_body.contains("\"guest\":\"config-wasm\"")
+            && fn_cfg_blk_body.contains("\"status\":-2")
+            && fn_cfg_blk_body.contains("\"bytes\":0"),
+        "unexpected GET /fn/config?asset=/handler.wasm response: {fn_config_block_resp:?}"
+    );
+    let (fn_cfg_post_hdr, fn_cfg_post_body) = split_response(&fn_config_post_resp);
+    assert!(
+        fn_cfg_post_hdr.starts_with("HTTP/1.1 200 OK")
+            && fn_cfg_post_body.contains("\"guest\":\"config-wasm\"")
+            && fn_cfg_post_body.contains("\"asset\":\"/about.txt\"")
+            && fn_cfg_post_body.contains("\"bytes\":108"),
+        "unexpected POST /fn/config response: {fn_config_post_resp:?}"
     );
     let (fn_miss_hdr, fn_miss_body) = split_response(&fn_missing_resp);
     assert!(
@@ -1293,8 +1328,8 @@ fn run_benchmark(
             && prom_body.contains("ember_rng_calls_total")
             && prom_body.contains(&expected_prom_initfs)
             && prom_body.contains("ember_wasm_compile_us")
-            && prom_body.contains("ember_wasm_invocations_total 4")
-            && prom_body.contains("ember_wasm_functions 2")
+            && prom_body.contains("ember_wasm_invocations_total 7")
+            && prom_body.contains("ember_wasm_functions 3")
             && prom_body.contains("ember_wasm_traps_total 1")
             && prom_body.contains("ember_wasm_host_calls_total"),
         "unexpected /metrics/prometheus response: {prom_resp:?}"
@@ -1379,6 +1414,12 @@ fn run_benchmark(
         fn_hash_get_body.trim(),
         fn_hash_body.trim()
     );
+    println!(
+        "FN CONFIG:    GET /fn/config?tag=v11 -> {}, GET /fn/config?asset=/handler.wasm -> {}, POST /fn/config -> {}",
+        fn_cfg_get_body.trim(),
+        fn_cfg_blk_body.trim(),
+        fn_cfg_post_body.trim()
+    );
     println!("WASM TRAP:    /wasm/trap -> 429 {trap_body}");
     println!("Metrics:      {metrics_body}");
     println!("\n=== /metrics/prometheus ===\n{}", prom_body.trim());
@@ -1397,9 +1438,9 @@ fn run_benchmark(
         || boot_ready_us == 0
         || wasm_compile_us == 0
         || initfs_files != expected_initfs_files as u64
-        || wasm_invocations < 4
+        || wasm_invocations < 7
         || wasm_host_calls < 2
-        || wasm_functions < 2
+        || wasm_functions < 3
         || wasm_traps < 1
         || virtio_net_irqs == 0
         || rng_bytes_generated < 56

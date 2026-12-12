@@ -49,8 +49,15 @@ impl PacketPool {
         // 4 KiB alignment guarantees 64-byte cache-line alignment for every 2048-byte slot.
         debug_assert!(base_paddr % 64 == 0);
 
+        // Zero only TX slots and the first cache line of each RX slot (RX payloads beyond
+        // hdr_len + pkt_len are never read before device DMA writes them), avoiding a ~2.2 MiB memset at boot.
         unsafe {
-            core::ptr::write_bytes(base_paddr as *mut u8, 0, POOL_BYTES);
+            for slot in 0..RX_SLOTS {
+                let ptr = (base_paddr as usize + slot * RX_SLOT_SIZE) as *mut u8;
+                core::ptr::write_bytes(ptr, 0, 64);
+            }
+            let tx_base = (base_paddr as usize + RX_POOL_BYTES) as *mut u8;
+            core::ptr::write_bytes(tx_base, 0, TX_POOL_BYTES);
         }
 
         let mut rx_free = [0u8; RX_SLOTS];

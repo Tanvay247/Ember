@@ -1,4 +1,4 @@
 [workspace]
 resolver = "2"
 members = ["tools/cargo-unikernel"]
-exclude = ["kernel", "guests/hello-wasm", "guests/hash-wasm"]
+exclude = ["kernel", "guests/hello-wasm", "guests/hash-wasm", "guests/config-wasm"]

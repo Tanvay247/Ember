@@ -217,7 +217,8 @@ fn build_named_wasm_get_response(
     close: bool,
 ) -> (&'static str, Vec<u8>) {
     let (a, b) = parse_wasm_args(raw_path);
-    match wasm::run_named_get(name, req_id as u32, a, b) {
+    let query = raw_path.split_once('?').map(|(_, q)| q).unwrap_or("");
+    match wasm::run_named_get(name, req_id as u32, a, b, query) {
         Ok(res) => {
             let body = if res.body.starts_with('{') {
                 let mut out = res.body;
@@ -254,11 +255,13 @@ fn build_named_wasm_get_response(
 
 fn build_named_wasm_post_response(
     name: &str,
+    raw_path: &str,
     body_bytes: &[u8],
     req_id: u64,
     close: bool,
 ) -> (&'static str, Vec<u8>) {
-    match wasm::run_named_post(name, req_id as u32, body_bytes) {
+    let query = raw_path.split_once('?').map(|(_, q)| q).unwrap_or("");
+    match wasm::run_named_post(name, req_id as u32, query, body_bytes) {
         Ok(res) => {
             let fuel_hdr = format!("X-Wasm-Fuel: {}\r\n", res.fuel_consumed);
             let mut out_body = res.json_body;
@@ -672,6 +675,7 @@ async fn http_worker(worker_id: usize, http_port: u16, sockets: [AsyncTcpSocket;
                             } else {
                                 build_named_wasm_post_response(
                                     name,
+                                    raw_path,
                                     body_slice,
                                     req_id,
                                     wants_close,
@@ -687,6 +691,7 @@ async fn http_worker(worker_id: usize, http_port: u16, sockets: [AsyncTcpSocket;
                         ("POST", "/wasm") => {
                             let (status, body) = build_named_wasm_post_response(
                                 "handler",
+                                raw_path,
                                 body_slice,
                                 req_id,
                                 wants_close,

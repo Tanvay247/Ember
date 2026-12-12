@@ -15,6 +15,10 @@ pub const MAX_WASM_MEMORY_BYTES: usize = 2 * 65_536; // 128 KiB (2 Wasm pages)
 const MAX_WASM_TABLE_ELEMENTS: usize = 256;
 const MAX_LOG_BYTES: usize = 256;
 const MAX_WASM_RANDOM_BYTES: usize = 256;
+const MAX_ASSET_PATH_BYTES: usize = 64;
+const MAX_ASSET_OUT_BYTES: usize = 4096;
+const MAX_QUERY_KEY_BYTES: usize = 64;
+const MAX_QUERY_VAL_BYTES: usize = 1024;
 const MAX_OUTPUT_BYTES: usize = 8192;
 const WASM_HEADER: &[u8; 8] = b"\x00asm\x01\x00\x00\x00";
 
@@ -40,7 +44,7 @@ struct WasmFunctionEntry {
 
 struct WasmRegistry {
     engine: Engine,
-    linker: Linker<WasmLimiter>,
+    linker: Linker<WasmStoreState>,
     functions: Vec<WasmFunctionEntry>,
 }
 
@@ -50,6 +54,11 @@ enum WasmRuntimeState {
 }
 
 struct WasmLimiter;
+
+struct WasmStoreState {
+    limiter: WasmLimiter,
+    query: String,
+}
 
 impl ResourceLimiter for WasmLimiter {
     fn memory_growing(
@@ -195,12 +204,6 @@ pub fn init_from_initfs() {
         MAX_FUEL,
         MAX_WASM_MEMORY_BYTES / 1024
     );
-    for entry in &entries {
-        println!(
-            "[WASM]   fn '{}' <- /{} ({} bytes)",
-            entry.name, entry.path, entry.bytes.len()
-        );
-    }
 
     *WASM_STATE.lock() = WasmRuntimeState::Ready(WasmRegistry {
         engine,
@@ -213,13 +216,61 @@ pub fn init_from_initfs() {
     WASM_COMPILE_US.store(0, Ordering::Relaxed);
 }
 
-fn build_host_linker(engine: &Engine) -> Linker<WasmLimiter> {
-    let mut linker = Linker::<WasmLimiter>::new(engine);
+fn read_guest_str<'a>(
+    caller: &Caller<'_, WasmStoreState>,
+    ptr: i32,
+    len: i32,
+    max_len: usize,
+    scratch: &'a mut [u8],
+) -> Option<&'a str> {
+    let start = usize::try_from(ptr).ok()?;
+    let n = usize::try_from(len).ok()?;
+    if n == 0 || n > max_len || n > scratch.len() {
+        return None;
+    }
+    let end = start.checked_add(n)?;
+    let Extern::Memory(mem) = caller.get_export("memory")? else {
+        return None;
+    };
+    let slice = mem.data(caller).get(start..end)?;
+    scratch[..n].copy_from_slice(slice);
+    core::str::from_utf8(&scratch[..n]).ok()
+}
+
+fn write_guest_bytes(
+    caller: &mut Caller<'_, WasmStoreState>,
+    out_ptr: i32,
+    out_cap: i32,
+    max_cap: usize,
+    src: &[u8],
+) -> Option<i32> {
+    let start = usize::try_from(out_ptr).ok()?;
+    let cap = usize::try_from(out_cap).ok()?;
+    if cap > max_cap {
+        return None;
+    }
+    let n = src.len().min(cap);
+    let end = start.checked_add(n)?;
+    let Extern::Memory(mem) = caller.get_export("memory")? else {
+        return None;
+    };
+    let dst = mem.data_mut(caller).get_mut(start..end)?;
+    dst.copy_from_slice(&src[..n]);
+    Some(n as i32)
+}
+
+fn is_wasm_asset_path(rel_path: &str) -> bool {
+    let bytes = rel_path.as_bytes();
+    bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".wasm")
+}
+
+fn build_host_linker(engine: &Engine) -> Linker<WasmStoreState> {
+    let mut linker = Linker::<WasmStoreState>::new(engine);
     linker
         .func_wrap(
             "ember",
             "ember_uptime_ms",
-            |_caller: Caller<'_, WasmLimiter>| -> u64 {
+            |_caller: Caller<'_, WasmStoreState>| -> u64 {
                 WASM_HOST_CALLS.fetch_add(1, Ordering::Relaxed);
                 time::now_ms()
             },
@@ -230,7 +281,7 @@ fn build_host_linker(engine: &Engine) -> Linker<WasmLimiter> {
         .func_wrap(
             "ember",
             "ember_log",
-            |caller: Caller<'_, WasmLimiter>, ptr: i32, len: i32| {
+            |caller: Caller<'_, WasmStoreState>, ptr: i32, len: i32| {
                 WASM_HOST_CALLS.fetch_add(1, Ordering::Relaxed);
                 let (Ok(start), Ok(raw_len)) = (usize::try_from(ptr), usize::try_from(len)) else {
                     return;
@@ -242,8 +293,7 @@ fn build_host_linker(engine: &Engine) -> Linker<WasmLimiter> {
                 let Some(Extern::Memory(mem)) = caller.get_export("memory") else {
                     return;
                 };
-                let data = mem.data(&caller);
-                let Some(slice) = data.get(start..end) else {
+                let Some(slice) = mem.data(&caller).get(start..end) else {
                     return;
                 };
                 if let Ok(msg) = core::str::from_utf8(slice) {
@@ -257,9 +307,9 @@ fn build_host_linker(engine: &Engine) -> Linker<WasmLimiter> {
         .func_wrap(
             "ember",
             "ember_random_bytes",
-            |mut caller: Caller<'_, WasmLimiter>, ptr: i32, len: i32| -> i32 {
+            |mut caller: Caller<'_, WasmStoreState>, ptr: i32, len: i32| -> i32 {
                 WASM_HOST_CALLS.fetch_add(1, Ordering::Relaxed);
-                let (Ok(start), Ok(n)) = (usize::try_from(ptr), usize::try_from(len)) else {
+                let Ok(n) = usize::try_from(len) else {
                     return -1;
                 };
                 if n > MAX_WASM_RANDOM_BYTES {
@@ -269,26 +319,102 @@ fn build_host_linker(engine: &Engine) -> Linker<WasmLimiter> {
                 if crate::rng::fill_bytes(&mut tmp[..n]).is_err() {
                     return -1;
                 }
-                let Some(Extern::Memory(mem)) = caller.get_export("memory") else {
-                    return -1;
-                };
-                let Some(end) = start.checked_add(n) else {
-                    return -1;
-                };
-                let data = mem.data_mut(&mut caller);
-                let Some(dst) = data.get_mut(start..end) else {
-                    return -1;
-                };
-                dst.copy_from_slice(&tmp[..n]);
-                n as i32
+                write_guest_bytes(&mut caller, ptr, len, MAX_WASM_RANDOM_BYTES, &tmp[..n])
+                    .unwrap_or(-1)
             },
         )
         .expect("failed to register ember_random_bytes host import");
 
     linker
+        .func_wrap(
+            "ember",
+            "ember_read_asset",
+            |mut caller: Caller<'_, WasmStoreState>,
+             path_ptr: i32,
+             path_len: i32,
+             out_ptr: i32,
+             out_cap: i32|
+             -> i32 {
+                WASM_HOST_CALLS.fetch_add(1, Ordering::Relaxed);
+                if usize::try_from(out_ptr).is_err()
+                    || usize::try_from(out_cap).is_err()
+                    || out_cap as usize > MAX_ASSET_OUT_BYTES
+                {
+                    return -1;
+                }
+                let mut path_buf = [0u8; MAX_ASSET_PATH_BYTES];
+                let Some(path) =
+                    read_guest_str(&caller, path_ptr, path_len, MAX_ASSET_PATH_BYTES, &mut path_buf)
+                else {
+                    return -1;
+                };
+                let rel = path.trim_start_matches('/');
+                if rel.is_empty() {
+                    return -1;
+                }
+                if is_wasm_asset_path(rel) {
+                    return -2;
+                }
+                let Some(asset) = initfs::get(rel) else {
+                    return -1;
+                };
+                write_guest_bytes(&mut caller, out_ptr, out_cap, MAX_ASSET_OUT_BYTES, asset)
+                    .unwrap_or(-1)
+            },
+        )
+        .expect("failed to register ember_read_asset host import");
+
+    linker
+        .func_wrap(
+            "ember",
+            "ember_query_param",
+            |mut caller: Caller<'_, WasmStoreState>,
+             key_ptr: i32,
+             key_len: i32,
+             out_ptr: i32,
+             out_cap: i32|
+             -> i32 {
+                WASM_HOST_CALLS.fetch_add(1, Ordering::Relaxed);
+                let Ok(cap) = usize::try_from(out_cap) else {
+                    return -1;
+                };
+                if usize::try_from(out_ptr).is_err() || cap > MAX_QUERY_VAL_BYTES {
+                    return -1;
+                }
+                let mut key_buf = [0u8; MAX_QUERY_KEY_BYTES];
+                let Some(key) =
+                    read_guest_str(&caller, key_ptr, key_len, MAX_QUERY_KEY_BYTES, &mut key_buf)
+                else {
+                    return -1;
+                };
+                let mut val_buf = [0u8; MAX_QUERY_VAL_BYTES];
+                let copy_len = {
+                    let Some(val) = caller.data().query.split('&').find_map(|pair| {
+                        let (k, v) = pair.split_once('=')?;
+                        (k == key).then_some(v)
+                    }) else {
+                        return -1;
+                    };
+                    let n = val.len().min(cap);
+                    val_buf[..n].copy_from_slice(&val.as_bytes()[..n]);
+                    n
+                };
+                write_guest_bytes(
+                    &mut caller,
+                    out_ptr,
+                    out_cap,
+                    MAX_QUERY_VAL_BYTES,
+                    &val_buf[..copy_len],
+                )
+                .unwrap_or(-1)
+            },
+        )
+        .expect("failed to register ember_query_param host import");
+
+    linker
 }
 
-fn acquire_function(name: &str) -> Result<(Engine, Module, Linker<WasmLimiter>, usize), WasmError> {
+fn acquire_function(name: &str) -> Result<(Engine, Module, Linker<WasmStoreState>, usize), WasmError> {
     let mut guard = WASM_STATE.lock();
     let WasmRuntimeState::Ready(registry) = &mut *guard else {
         return Err(WasmError::Exec("WASM runtime not initialized"));
@@ -371,11 +497,16 @@ pub fn list_functions() -> Vec<WasmFunctionInfo> {
 fn instantiate_with_fuel(
     name: &str,
     fuel_budget: u64,
-) -> Result<(Store<WasmLimiter>, Instance, usize), WasmError> {
+    query: &str,
+) -> Result<(Store<WasmStoreState>, Instance, usize), WasmError> {
     let (engine, module, linker, idx) = acquire_function(name)?;
 
-    let mut store = Store::new(&engine, WasmLimiter);
-    store.limiter(|limiter| limiter);
+    let state = WasmStoreState {
+        limiter: WasmLimiter,
+        query: String::from(query),
+    };
+    let mut store = Store::new(&engine, state);
+    store.limiter(|s| &mut s.limiter);
     store
         .set_fuel(fuel_budget)
         .map_err(|_| WasmError::Exec("failed to set WASM fuel"))?;
@@ -387,7 +518,7 @@ fn instantiate_with_fuel(
 }
 
 fn read_guest_output(
-    store: &mut Store<WasmLimiter>,
+    store: &mut Store<WasmStoreState>,
     instance: &Instance,
     out_len_raw: i32,
 ) -> Result<String, &'static str> {
@@ -422,8 +553,14 @@ fn read_guest_output(
 }
 
 /// Runs optional `add(a, b)` and `handle_request(req_id)` on a registered WASM function `name`.
-pub fn run_named_get(name: &str, req_id: u32, a: i32, b: i32) -> Result<WasmExecResult, WasmError> {
-    let (mut store, instance, idx) = instantiate_with_fuel(name, MAX_FUEL)?;
+pub fn run_named_get(
+    name: &str,
+    req_id: u32,
+    a: i32,
+    b: i32,
+    query: &str,
+) -> Result<WasmExecResult, WasmError> {
+    let (mut store, instance, idx) = instantiate_with_fuel(name, MAX_FUEL, query)?;
 
     let computed = match instance.get_typed_func::<(i32, i32), i32>(&store, "add") {
         Ok(add_fn) => add_fn
@@ -452,8 +589,13 @@ pub fn run_named_get(name: &str, req_id: u32, a: i32, b: i32) -> Result<WasmExec
 }
 
 /// Copies `body` into `input_ptr()` and invokes `handle_post(req_id, len)` on function `name`.
-pub fn run_named_post(name: &str, req_id: u32, body: &[u8]) -> Result<WasmPostResult, WasmError> {
-    let (mut store, instance, idx) = instantiate_with_fuel(name, MAX_FUEL)?;
+pub fn run_named_post(
+    name: &str,
+    req_id: u32,
+    query: &str,
+    body: &[u8],
+) -> Result<WasmPostResult, WasmError> {
+    let (mut store, instance, idx) = instantiate_with_fuel(name, MAX_FUEL, query)?;
 
     let in_ptr_fn = instance
         .get_typed_func::<(), i32>(&store, "input_ptr")
@@ -513,7 +655,7 @@ pub fn run_named_post(name: &str, req_id: u32, body: &[u8]) -> Result<WasmPostRe
 /// Runs `spin_forever()` under a tight fuel budget (`TRAP_TEST_FUEL`) and catches `OutOfFuel`.
 pub fn run_fuel_trap_test() -> Result<(), (&'static str, u64)> {
     let (mut store, instance, idx) =
-        instantiate_with_fuel("handler", TRAP_TEST_FUEL).map_err(|err| (err.as_str(), 0))?;
+        instantiate_with_fuel("handler", TRAP_TEST_FUEL, "").map_err(|err| (err.as_str(), 0))?;
 
     let spin_fn = instance
         .get_typed_func::<(), i32>(&store, "spin_forever")
