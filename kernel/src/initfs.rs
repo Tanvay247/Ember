@@ -2,19 +2,16 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use ember_parse::initfs::{checked_align_up_sector, parse_dir_entry, parse_superblock, DIR_ENTRY_SIZE};
 use spin::Once;
 use virtio_drivers::device::blk::SECTOR_SIZE;
 
 use crate::println;
 use crate::virtio::EmberVirtioBlk;
 
-pub const EMBERFS_MAGIC: &[u8; 8] = b"EMBERFS1";
-pub const EMBERFS_VERSION: u32 = 1;
-pub const MAX_INITFS_FILES: usize = 16;
-const DIR_ENTRY_SIZE: usize = 64;
-const DIR_NAME_LEN: usize = 48;
-const DIR_SECTORS: usize = (MAX_INITFS_FILES * DIR_ENTRY_SIZE) / SECTOR_SIZE;
-const DATA_START_OFFSET: usize = (1 + DIR_SECTORS) * SECTOR_SIZE;
+pub use ember_parse::initfs::MAX_INITFS_FILES;
+
+const _: () = assert!(SECTOR_SIZE == ember_parse::initfs::SECTOR_SIZE);
 
 pub struct InitFsEntry {
     name: String,
@@ -39,98 +36,43 @@ struct InitFs {
 
 static INITFS: Once<InitFs> = Once::new();
 
-fn read_u32_le(bytes: &[u8]) -> u32 {
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-}
-
-fn align_up_sector(bytes: usize) -> usize {
-    (bytes + SECTOR_SIZE - 1) & !(SECTOR_SIZE - 1)
-}
-
 /// Mounts the read-only `EMBERFS1` flat filesystem from `virtio-blk` once at boot.
 pub fn mount(blk: &mut EmberVirtioBlk) {
     let mut header = [0u8; SECTOR_SIZE];
     blk.read_blocks(0, &mut header)
         .expect("failed to read EMBERFS1 superblock sector 0");
 
-    assert_eq!(
-        &header[0..8], EMBERFS_MAGIC,
-        "invalid EMBERFS1 magic on virtio-blk"
-    );
-    let version = read_u32_le(&header[8..12]);
-    assert_eq!(version, EMBERFS_VERSION, "unsupported EMBERFS1 version");
-
-    let file_count = read_u32_le(&header[12..16]) as usize;
-    assert!(
-        file_count <= MAX_INITFS_FILES,
-        "EMBERFS1 file_count {} exceeds max {}",
-        file_count,
-        MAX_INITFS_FILES
-    );
-
-    let total_bytes = read_u32_le(&header[16..20]) as usize;
-    assert!(
-        total_bytes >= DATA_START_OFFSET && total_bytes.is_multiple_of(SECTOR_SIZE),
-        "invalid EMBERFS1 total_bytes {}",
-        total_bytes
-    );
+    let sb = parse_superblock(&header)
+        .unwrap_or_else(|e| panic!("invalid EMBERFS1 superblock: {:?}", e));
 
     let mut dir_buf = [0u8; MAX_INITFS_FILES * DIR_ENTRY_SIZE];
     blk.read_blocks(1, &mut dir_buf)
         .expect("failed to read EMBERFS1 directory sectors");
 
-    let mut entries = Vec::with_capacity(file_count);
+    let mut entries = Vec::with_capacity(sb.file_count);
     let mut payload_total = 0usize;
 
-    for idx in 0..file_count {
+    for idx in 0..sb.file_count {
         let entry_raw = &dir_buf[idx * DIR_ENTRY_SIZE..(idx + 1) * DIR_ENTRY_SIZE];
-        let name_field = &entry_raw[0..DIR_NAME_LEN];
-        let nul_pos = name_field
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(DIR_NAME_LEN);
-        let name_str = core::str::from_utf8(&name_field[..nul_pos])
-            .expect("invalid UTF-8 filename in EMBERFS1")
-            .trim_start_matches('/');
-        assert!(!name_str.is_empty(), "empty filename in EMBERFS1");
+        let entry = parse_dir_entry(entry_raw, sb.total_bytes)
+            .unwrap_or_else(|e| panic!("invalid EMBERFS1 dir entry {}: {:?}", idx, e));
 
-        let offset = read_u32_le(&entry_raw[48..52]) as usize;
-        let size = read_u32_le(&entry_raw[52..56]) as usize;
-        let _flags = read_u32_le(&entry_raw[56..60]);
-        let _reserved = read_u32_le(&entry_raw[60..64]);
-
-        assert!(
-            offset >= DATA_START_OFFSET && offset.is_multiple_of(SECTOR_SIZE),
-            "EMBERFS1 file '{}' offset {} is misaligned or overlaps metadata",
-            name_str,
-            offset
-        );
-        let end = offset
-            .checked_add(size)
-            .expect("EMBERFS1 file offset+size overflow");
-        assert!(
-            end <= total_bytes,
-            "EMBERFS1 file '{}' exceeds image bounds ({} > {})",
-            name_str,
-            end,
-            total_bytes
-        );
-
-        let data = if size == 0 {
+        let data = if entry.size == 0 {
             Box::from(&[][..])
         } else {
-            let aligned_size = align_up_sector(size);
+            let aligned_size = checked_align_up_sector(entry.size)
+                .expect("EMBERFS1 sector align overflow");
             let mut sector_buf = vec![0u8; aligned_size];
-            let start_sector = offset / SECTOR_SIZE;
+            let start_sector = entry.offset / SECTOR_SIZE;
             blk.read_blocks(start_sector, &mut sector_buf)
                 .expect("failed to read EMBERFS1 file payload from virtio-blk");
-            sector_buf.truncate(size);
+            sector_buf.truncate(entry.size);
             sector_buf.into_boxed_slice()
         };
 
-        payload_total += size;
+        payload_total += entry.size;
         entries.push(InitFsEntry {
-            name: String::from(name_str),
+            name: String::from(entry.name),
             data,
         });
     }

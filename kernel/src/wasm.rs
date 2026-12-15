@@ -27,7 +27,6 @@ const MAX_OUTPUT_BYTES: usize = 8192;
 const MAX_WASI_STDOUT_BYTES: usize = 4096;
 const MAX_WASI_STDERR_BYTES: usize = 512;
 const MAX_WASI_IOVS: usize = 1024;
-const WASM_HEADER: &[u8; 8] = b"\x00asm\x01\x00\x00\x00";
 
 const WASI_ESUCCESS: i32 = 0;
 const WASI_EBADF: i32 = 8;
@@ -192,18 +191,14 @@ pub fn init_from_initfs() {
     let mut entries = Vec::new();
     for entry in initfs::entries() {
         let rel = entry.name().trim_start_matches('/');
-        if !rel.ends_with(".wasm") {
-            continue;
-        }
         let data = entry.data();
-        if data.len() < WASM_HEADER.len() || &data[..WASM_HEADER.len()] != WASM_HEADER {
+        if !ember_parse::wasm::has_valid_wasm_header(data) {
             continue;
         }
-        let Some(stem) = rel.strip_suffix(".wasm") else {
+        let Some(fn_name) = ember_parse::wasm::extract_wasm_fn_name(rel) else {
             continue;
         };
-        let fn_name = stem.rsplit('/').next().unwrap_or(stem);
-        if fn_name.is_empty() || entries.iter().any(|e: &WasmFunctionEntry| e.name == fn_name) {
+        if entries.iter().any(|e: &WasmFunctionEntry| e.name == fn_name) {
             continue;
         }
         entries.push(WasmFunctionEntry {
@@ -350,11 +345,6 @@ fn write_guest_bytes(
     Some(n as i32)
 }
 
-fn is_wasm_asset_path(rel_path: &str) -> bool {
-    let bytes = rel_path.as_bytes();
-    bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".wasm")
-}
-
 fn ember_uptime_ms(_caller: Caller<'_, WasmStoreState>) -> u64 {
     WASM_HOST_CALLS.fetch_add(1, Ordering::Relaxed);
     time::now_ms()
@@ -412,17 +402,17 @@ fn ember_read_asset(
     else {
         return -1;
     };
-    let rel = path.trim_start_matches('/');
-    if rel.is_empty() {
-        return -1;
+    match ember_parse::wasm::validate_asset_read_path(path) {
+        Ok(rel) => {
+            let Some(asset) = initfs::get(rel) else {
+                return -1;
+            };
+            write_guest_bytes(&mut caller, out_ptr, out_cap, MAX_ASSET_OUT_BYTES, asset)
+                .unwrap_or(-1)
+        }
+        Err(ember_parse::wasm::AssetPathError::WasmForbidden) => -2,
+        Err(ember_parse::wasm::AssetPathError::InvalidPath) => -1,
     }
-    if is_wasm_asset_path(rel) {
-        return -2;
-    }
-    let Some(asset) = initfs::get(rel) else {
-        return -1;
-    };
-    write_guest_bytes(&mut caller, out_ptr, out_cap, MAX_ASSET_OUT_BYTES, asset).unwrap_or(-1)
 }
 
 fn ember_query_param(
@@ -446,10 +436,7 @@ fn ember_query_param(
     };
     let mut val_buf = [0u8; MAX_QUERY_VAL_BYTES];
     let copy_len = {
-        let Some(val) = caller.data().query.split('&').find_map(|pair| {
-            let (k, v) = pair.split_once('=')?;
-            (k == key).then_some(v)
-        }) else {
+        let Some(val) = ember_parse::wasm::query_param(&caller.data().query, key) else {
             return -1;
         };
         let n = val.len().min(cap);

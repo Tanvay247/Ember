@@ -1,0 +1,40 @@
+[package]
+name = "ember-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ember-parse = { path = "../crates/ember-parse" }
+
+[[bin]]
+name = "fuzz_http_request"
+path = "fuzz_targets/fuzz_http_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_initfs_image"
+path = "fuzz_targets/fuzz_initfs_image.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_cmdline_config"
+path = "fuzz_targets/fuzz_cmdline_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_wasm_guard"
+path = "fuzz_targets/fuzz_wasm_guard.rs"
+test = false
+doc = false
+bench = false

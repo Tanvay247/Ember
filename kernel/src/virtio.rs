@@ -176,13 +176,7 @@ pub struct VirtioDevices {
     pub rng: Option<EmberVirtioRng>,
 }
 
-/// Parsed VirtIO-MMIO device descriptor from the kernel command line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VirtioMmioDeviceInfo {
-    pub base: u64,
-    pub size: usize,
-    pub irq: u32,
-}
+pub use ember_parse::cmdline::VirtioMmioDeviceInfo;
 
 /// Hardware Abstraction Layer for `virtio-drivers` over Ember's 4 GiB identity-mapped RAM.
 pub struct EmberHal;
@@ -267,50 +261,9 @@ unsafe impl Hal for EmberHal {
     }
 }
 
-fn parse_size(s: &str) -> Option<usize> {
-    if let Some(num) = s.strip_suffix('K').or_else(|| s.strip_suffix('k')) {
-        num.parse::<usize>().ok()?.checked_mul(1024)
-    } else if let Some(num) = s.strip_suffix('M').or_else(|| s.strip_suffix('m')) {
-        num.parse::<usize>().ok()?.checked_mul(1024 * 1024)
-    } else {
-        s.parse::<usize>().ok()
-    }
-}
-
-fn parse_addr(s: &str) -> Option<u64> {
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).ok()
-    } else {
-        s.parse::<u64>().ok()
-    }
-}
-
 /// Parses all `virtio_mmio.device=<size>@<base>:<irq>[:<id>]` parameters from `cmdline`.
 pub fn parse_cmdline_devices(cmdline: &str) -> Vec<VirtioMmioDeviceInfo> {
-    let mut devices = Vec::new();
-
-    for token in cmdline.split_ascii_whitespace() {
-        let Some(spec) = token.strip_prefix("virtio_mmio.device=") else {
-            continue;
-        };
-        let Some((size_str, rest)) = spec.split_once('@') else {
-            continue;
-        };
-        let Some((base_str, irq_rest)) = rest.split_once(':') else {
-            continue;
-        };
-        let Some(irq_str) = irq_rest.split(':').next() else {
-            continue;
-        };
-
-        if let (Some(size), Some(base), Ok(irq)) =
-            (parse_size(size_str), parse_addr(base_str), irq_str.parse::<u32>())
-        {
-            devices.push(VirtioMmioDeviceInfo { base, size, irq });
-        }
-    }
-
-    devices
+    ember_parse::cmdline::parse_cmdline_devices_iter(cmdline).collect()
 }
 
 /// Probes all VirtIO-MMIO devices from `cmdline`, initializing `virtio-net` and `virtio-blk`.

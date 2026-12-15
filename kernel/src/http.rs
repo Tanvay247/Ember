@@ -68,54 +68,7 @@ pub fn spawn_server(executor: &mut Executor, cfg: &RuntimeConfig) {
     );
 }
 
-fn find_headers_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|pos| pos + 4)
-}
-
-fn parse_request_line(raw: &[u8]) -> Option<(&str, &str)> {
-    let text = core::str::from_utf8(raw).ok()?;
-    let line = text.lines().next()?.trim_end_matches('\r');
-    let mut parts = line.split_ascii_whitespace();
-    let method = parts.next()?;
-    let path = parts.next()?;
-    let version = parts.next()?;
-    if !version.starts_with("HTTP/1.") {
-        return None;
-    }
-    Some((method, path))
-}
-
-fn request_wants_close(headers: &[u8]) -> bool {
-    let Ok(text) = core::str::from_utf8(headers) else {
-        return true;
-    };
-    let mut lines = text.lines();
-    let is_http_10 = lines
-        .next()
-        .is_some_and(|line| line.trim_end_matches('\r').ends_with("HTTP/1.0"));
-
-    let mut saw_keep_alive = false;
-    for line in lines {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("connection") {
-                let val = value.trim();
-                if val.eq_ignore_ascii_case("close") {
-                    return true;
-                }
-                if val.eq_ignore_ascii_case("keep-alive") {
-                    saw_keep_alive = true;
-                }
-            }
-        }
-    }
-    is_http_10 && !saw_keep_alive
-}
+use ember_parse::http as http_parse;
 
 fn select_static(
     close: bool,
@@ -123,22 +76,6 @@ fn select_static(
     on_keep: &'static [u8],
 ) -> Cow<'static, [u8]> {
     Cow::Borrowed(if close { on_close } else { on_keep })
-}
-
-fn parse_content_length(headers: &[u8]) -> Result<usize, ()> {
-    let text = core::str::from_utf8(headers).map_err(|_| ())?;
-    for line in text.lines().skip(1) {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                return value.trim().parse::<usize>().map_err(|_| ());
-            }
-        }
-    }
-    Ok(0)
 }
 
 fn build_dynamic_status_response(
@@ -170,31 +107,6 @@ fn build_dynamic_response(content_type: &str, body: &[u8], req_id: u64, close: b
     build_dynamic_status_response("200 OK", content_type, body, req_id, None, close)
 }
 
-fn parse_wasm_args(raw_path: &str) -> (i32, i32) {
-    let mut a = 19i32;
-    let mut b = 23i32;
-    if let Some((_, query)) = raw_path.split_once('?') {
-        for pair in query.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                match k {
-                    "a" => {
-                        if let Ok(parsed) = v.parse::<i32>() {
-                            a = parsed;
-                        }
-                    }
-                    "b" => {
-                        if let Ok(parsed) = v.parse::<i32>() {
-                            b = parsed;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    (a, b)
-}
-
 fn build_wasm_error_response(
     err: wasm::WasmError,
     fn_name: &str,
@@ -223,8 +135,8 @@ fn build_named_wasm_get_response(
     req_id: u64,
     close: bool,
 ) -> (&'static str, Vec<u8>) {
-    let (a, b) = parse_wasm_args(raw_path);
-    let query = raw_path.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let (a, b) = http_parse::parse_wasm_args(raw_path);
+    let (_, query) = http_parse::split_target(raw_path);
     match wasm::run_named_get(name, req_id as u32, a, b, query) {
         Ok(res) => {
             let body = if res.body.starts_with('{') {
@@ -267,7 +179,7 @@ fn build_named_wasm_post_response(
     req_id: u64,
     close: bool,
 ) -> (&'static str, Vec<u8>) {
-    let query = raw_path.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let (_, query) = http_parse::split_target(raw_path);
     match wasm::run_named_post(name, req_id as u32, query, body_bytes) {
         Ok(res) => {
             let fuel_hdr = format!("X-Wasm-Fuel: {}\r\n", res.fuel_consumed);
@@ -569,7 +481,7 @@ async fn http_worker(
             let req_deadline_us =
                 time::now_us().saturating_add(http_timeout_ms.saturating_mul(1000));
             let mut timed_out = false;
-            let mut end = find_headers_end(&req_buf[..filled]);
+            let mut end = http_parse::find_headers_end(&req_buf[..filled]);
             while end.is_none() && filled < req_buf.len() {
                 match socket
                     .read_until_deadline(&mut req_buf[filled..], req_deadline_us)
@@ -578,7 +490,7 @@ async fn http_worker(
                     Ok(0) => break,
                     Ok(n) => {
                         filled += n;
-                        end = find_headers_end(&req_buf[..filled]);
+                        end = http_parse::find_headers_end(&req_buf[..filled]);
                     }
                     Err(net::ReadTimeout) => {
                         timed_out = true;
@@ -614,7 +526,7 @@ async fn http_worker(
                 break;
             };
 
-            let Ok(content_length) = parse_content_length(&req_buf[..headers_end]) else {
+            let Ok(content_length) = http_parse::parse_content_length(&req_buf[..headers_end]) else {
                 let req_id = REQUESTS_SERVED.fetch_add(1, Ordering::Relaxed) + 1;
                 let _ = socket.write_all(RESP_BAD_REQUEST_CLOSE).await;
                 println!(
@@ -668,7 +580,7 @@ async fn http_worker(
 
             let header_slice = &req_buf[..headers_end];
             let body_slice = &req_buf[headers_end..total_req_len];
-            let wants_close = request_wants_close(header_slice);
+            let wants_close = http_parse::request_wants_close(header_slice);
             let req_id = REQUESTS_SERVED.fetch_add(1, Ordering::Relaxed) + 1;
             let mut trigger_shutdown = false;
 
@@ -678,9 +590,9 @@ async fn http_worker(
                 Cow<'static, [u8]>,
                 &str,
                 &str,
-            ) = match parse_request_line(header_slice) {
+            ) = match http_parse::parse_request_line(header_slice) {
                 Some((method, raw_path)) => {
-                    let path = raw_path.split('?').next().unwrap_or(raw_path);
+                    let (path, _) = http_parse::split_target(raw_path);
                     match (method, path) {
                         ("GET", "/") => (
                             "200 OK",

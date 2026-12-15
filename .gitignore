@@ -1,6 +1,9 @@
 /target/
 /kernel/target/
 /guests/*/target/
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/
 /dist/
 /boot-bios.img
 *.img

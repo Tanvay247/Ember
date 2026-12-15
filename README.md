@@ -1,5 +1,7 @@
 # Ember
 
+[![CI](https://github.com/Tanvay247/Ember/actions/workflows/ci.yml/badge.svg)](https://github.com/Tanvay247/Ember/actions/workflows/ci.yml)
+
 **A tiny `1 MiB` Rust unikernel that boots on AWS Firecracker in ~24–30 ms (`11 ms` from snapshot) and runs each HTTP, WASM, or WASI request inside its own disposable microVM.**
 
 > **`1019.7 KiB` Kernel ELF** · **`24.4–30.1 ms` Firecracker Cold Boot** · **`11.2 ms` Snapshot Clone (`5.02×`)** · **`0.00 ms` Warm-Pool Boot** · **`0` DMA Bounce Copies** · **`14/14` Clean Firecracker Exits**
@@ -63,10 +65,13 @@ curl -s http://127.0.0.1:8080/gateway/metrics
 **Run the automated local checks:**
 
 ```sh
+cargo test --workspace                  # Host CLI & no_std parser unit tests (crates/ember-parse)
 cargo run -- test-invoke --no-build     # 4-case one-shot microVM lifecycle check
 cargo run -- test-gateway --no-build    # 6-case gateway isolation + /shutdown 403 check
 cargo run -- test-sandbox --no-build    # Auth (401), magic check (400), POST /run, warm pool, 0 zombies
 cargo run -- bench                      # 200-req concurrent HTTP + zero-copy DMA + WASM/WASI benchmark
+# Optional: fuzz the kernel's Ring-0 parsers locally with cargo-fuzz
+cargo fuzz run --fuzz-dir fuzz fuzz_http_request -- -max_total_time=10
 ```
 
 ### 2. Run on Linux + AWS Firecracker (`/dev/kvm`)
@@ -165,8 +170,10 @@ Bringing up a custom kernel on **real AWS Firecracker `/dev/kvm`** (not just QEM
 
 ```text
 .
-├── Cargo.toml                  # Workspace config for cargo-unikernel (excludes kernel & guests)
+├── Cargo.toml                  # Workspace config for cargo-unikernel & ember-parse (excludes kernel, guests, fuzz)
 ├── rust-toolchain.toml         # Pins nightly toolchain + x86_64-unknown-none, wasm32-unknown-unknown, wasm32-wasip1
+├── crates/ember-parse/         # Pure #![no_std] Ring-0 parsers (HTTP/1.1, EMBERFS1, cmdline, WASM/asset guards)
+├── fuzz/                       # libFuzzer harnesses (fuzz_http_request, fuzz_initfs_image, fuzz_cmdline_config, fuzz_wasm_guard)
 ├── assets/                     # Static runtime & compiled WASM/WASI files packed into EMBERFS1 (initfs.img)
 │   ├── about.txt, config.json, index.html
 │   └── handler.wasm, hash.wasm, config.wasm, wasi-echo.wasm
@@ -223,6 +230,7 @@ Bringing up a custom kernel on **real AWS Firecracker `/dev/kvm`** (not just QEM
 - [x] **Stage 6A & Phase 14 (KVM Clock, Timeouts, Host ABI & WASI):** Zero-wait `kvm-pvclock` (`2300 ticks/us`), Slowloris `408` + idle timeouts (`test-timeouts`), `ember_read_asset` / `ember_query_param`, and zero-crate `wasi_snapshot_preview1` (`guests/wasi-echo` on `wasm32-wasip1`).
 - [x] **Phase 15 (Firecracker Snapshot & Restore):** Zero-dependency Unix socket API client, `snapshot-create`, and `test-snapshot` (`5.02×` speedup to `11.20–11.60 ms` clone ready, verified `virtio-rng` divergence & CoW memory isolation).
 - [x] **Phase 16 (Dynamic `.wasm`/WASI Sandbox & Hardened Gateway):** Arbitrary `POST /run` `.wasm`/WASI uploads (`/user.wasm` isolation, `512 KiB` cap, magic check), single-use `--warm-pool`, constant-time Bearer auth (`--auth-token` / `EMBER_AUTH_TOKEN`), `--max-concurrency` guard, zero-zombie `SIGINT`/`SIGTERM` teardown, KVM `i8042` shutdown race fix, and `test-sandbox` verified on QEMU TCG & AWS Firecracker KVM (`14/14` clean exits).
+- [x] **Phase 17 (Automatic Push/PR CI & Ring-0 Parser Fuzzing):** Extracted single-source `#![no_std]` parsers into [`crates/ember-parse`](crates/ember-parse), wired `kernel/` directly to them, added 4 `libFuzzer` harnesses under [`fuzz/`](fuzz), and added push/PR CI + 10s fuzz smoke checks in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 - [ ] **Next Milestone:** OCI container push integration for `dist/Containerfile`.
 
 </details>

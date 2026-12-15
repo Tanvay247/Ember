@@ -67,6 +67,7 @@ dependencies = [
 name = "ember"
 version = "0.1.0"
 dependencies = [
+ "ember-parse",
  "lazy_static",
  "linked_list_allocator",
  "smoltcp",
@@ -77,6 +78,10 @@ dependencies = [
  "x86_64",
  "zerocopy",
 ]
+
+[[package]]
+name = "ember-parse"
+version = "0.1.0"
 
 [[package]]
 name = "enumn"

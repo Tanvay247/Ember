@@ -1,0 +1,151 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Sync Pinned Rust Toolchain
+        run: |
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo Dependencies & Targets
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            kernel/target
+            guests/hello-wasm/target
+            guests/hash-wasm/target
+            guests/config-wasm/target
+            guests/wasi-echo/target
+          key: ${{ runner.os }}-ci-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-ci-
+
+      - name: Zero-Warning Checks (Guests, Kernel Modes & Workspace)
+        run: |
+          set -euo pipefail
+
+          check_zero_warn() {
+            local dir="$1"
+            shift
+            echo "==> (${dir}) cargo $*"
+            python3 - "$dir" "$@" <<'PY'
+          import json
+          import subprocess
+          import sys
+
+          cwd, *args = sys.argv[1:]
+          proc = subprocess.Popen(
+              ["cargo", *args, "--message-format=json"],
+              cwd=cwd,
+              stdout=subprocess.PIPE,
+              text=True,
+          )
+          warns = []
+          assert proc.stdout is not None
+          for line in proc.stdout:
+              try:
+                  obj = json.loads(line)
+              except json.JSONDecodeError:
+                  continue
+              if obj.get("reason") == "compiler-message":
+                  msg = obj["message"]
+                  level = msg.get("level")
+                  if level in ("warning", "error"):
+                      rendered = msg.get("rendered") or msg.get("message", "")
+                      sys.stderr.write(rendered)
+                      if level == "warning":
+                          warns.append(rendered)
+          rc = proc.wait()
+          if rc != 0:
+              sys.exit(rc)
+          if warns:
+              sys.stderr.write(
+                  f"\nERROR: {len(warns)} compiler warning(s) emitted in {cwd} (cargo {' '.join(args)})\n"
+              )
+              sys.exit(1)
+          PY
+          }
+
+          check_zero_warn guests/hello-wasm check
+          check_zero_warn guests/hash-wasm check
+          check_zero_warn guests/config-wasm check
+          check_zero_warn guests/wasi-echo check
+
+          check_zero_warn kernel check
+          check_zero_warn kernel check --features selftest
+          check_zero_warn kernel check --features guard-page-test
+          check_zero_warn kernel check --features wx-test
+          check_zero_warn kernel check --features panic-test
+          check_zero_warn kernel build --release
+
+          check_zero_warn . check --workspace --all-targets
+
+      - name: Run Workspace Unit Tests
+        run: cargo test --workspace
+
+      - name: Verify Kernel ELF Stays Under 1 MiB
+        run: |
+          ELF_PATH="kernel/target/x86_64-unknown-none/release/ember"
+          ELF_BYTES=$(stat -c%s "$ELF_PATH")
+          echo "Kernel release ELF: ${ELF_BYTES} bytes ($(awk "BEGIN {printf \"%.1f\", ${ELF_BYTES}/1024}") KiB)"
+          if [ "$ELF_BYTES" -ge 1048576 ]; then
+            echo "ERROR: ${ELF_PATH} (${ELF_BYTES} bytes) exceeds 1 MiB (1048576 bytes)!"
+            exit 1
+          fi
+
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Sync Pinned Rust Toolchain
+        run: |
+          rustup show active-toolchain
+          rustc --version
+
+      - name: Cache cargo-fuzz & Fuzz Targets
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-fuzz
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            fuzz/target
+          key: ${{ runner.os }}-fuzz-${{ hashFiles('rust-toolchain.toml', 'fuzz/Cargo.toml', 'crates/ember-parse/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-
+
+      - name: Install cargo-fuzz
+        run: |
+          if ! command -v cargo-fuzz >/dev/null 2>&1; then
+            cargo install cargo-fuzz --locked
+          fi
+          cargo fuzz --version
+
+      - name: Fuzz Smoke Pass (10s per Parser Harness)
+        run: |
+          set -euo pipefail
+          (cd fuzz && cargo check)
+          for target in fuzz_http_request fuzz_initfs_image fuzz_cmdline_config fuzz_wasm_guard; do
+            echo "=== Fuzz smoke: ${target} (10s) ==="
+            cargo fuzz run --fuzz-dir fuzz "${target}" -- -max_total_time=10 -print_final_stats=1
+          done
